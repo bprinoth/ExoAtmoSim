@@ -95,3 +95,29 @@ class PhoenixSpectrumProvider:
                 raise ValueError('Requested wavelength interval has fewer than two PHOENIX samples')
             wave, flux = wave[select], flux[select]
         return StellarSpectrum(wave, flux, 'vacuum' if self.vacuum else 'air', 'phoenix')
+
+
+def blackbody_stellar_spectrum(temperature_k: float, wavelength_air_nm):
+    """Planck continuum at air wavelengths, in erg/s/cm²/nm at stellar surface.
+
+    Convert air samples to vacuum before applying Planck's law. A blackbody
+    has no stellar absorption lines; use for controlled continuum experiments,
+    not stellar line cross-correlation or realistic line contamination.
+    """
+    from .observing.telluric_utils import air_to_vacuum_nm
+    import scipy.constants as constants
+    temp = float(temperature_k)
+    wave = np.asarray(wavelength_air_nm, dtype=float)
+    if not np.isfinite(temp) or temp <= 0:
+        raise ValueError('Blackbody requires positive finite Teff in K')
+    if (wave.ndim != 1 or len(wave) < 8 or not np.isfinite(wave).all()
+            or np.any(wave <= 0) or np.any(np.diff(wave) <= 0)):
+        raise ValueError('Blackbody wavelength grid must be finite increasing air nm')
+    # Pi B_lambda [W/m²/m], converted to erg/s/cm²/nm.
+    vac_m = air_to_vacuum_nm(wave) * 1e-9
+    exponent = constants.h * constants.c / (vac_m * constants.k * temp)
+    radiance = (2 * constants.h * constants.c**2 / vac_m**5) / np.expm1(exponent)
+    flux = np.pi * radiance * 1e-6
+    if not np.isfinite(flux).all() or np.any(flux <= 0):
+        raise ValueError('Blackbody continuum underflow or invalid flux')
+    return StellarSpectrum(wave, flux, wavelength_medium='air', source='blackbody')
