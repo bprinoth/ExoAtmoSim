@@ -399,3 +399,16 @@ this is a first-pass relative-noise simulation, **not** yet a validated
 joint photon/noise/telluric forward model. The interpolator uses ETC
 source electrons and noise variances, but currently assumes matching
 ETC and simulated integration times and independent spectral samples.
+
+### ANDES blackbody stellar source
+
+Set `stellar_source blackbody` in the ANDES planet config to use a smooth
+Planck continuum evaluated at `Teff` (K), rather than retrieving PHOENIX.
+`stellar_source PHOENIX` remains the default. The continuum is generated
+on an oversampled wavelength grid in air nm and passes through the existing
+stellar rotational/instrumental broadening and telluric/noise pipeline.
+This can isolate telluric or planet-injection contamination in a controlled
+experiment; unlike PHOENIX it contains **no photospheric absorption lines**.
+The ETC noise predictions remain those exported for the selected source
+properties and are **not recalculated** to reflect the blackbody spectrum.
+Blackbody is supported for ANDES and ANDES_K observation backends only.
