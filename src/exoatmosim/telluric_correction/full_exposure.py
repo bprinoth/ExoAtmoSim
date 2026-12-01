@@ -79,7 +79,7 @@ def fit_unsaturated(order,wave,tau,*,fit_mask,cutoff=0.,**options):
         train=revised
     raise RuntimeError('Saturation selection did not stabilize')
 
-def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff=0.):
+def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff=0.,continuum_model='C0',envelope_weight=.2,envelope_degree=4):
     # Use the established benchmark, rather than pooling poorly identified
     # per-order columns. Unconstrained species retain their MIPAS values.
     order=next((o for o in orders if key(o)==reference),None)
@@ -100,19 +100,20 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
         train &= ~((order.wavelength_nm>=lo)&(order.wavelength_nm<=hi))
     result=fit_unsaturated(order,wave,tau[active],airmass=airmass,stage=2,cutoff=cutoff,
         fit_mask=train,spline_spacing_nm=1.,robust=True,
+        continuum_model=continuum_model,envelope_weight=envelope_weight,envelope_degree=envelope_degree,
         column_bounds=(np.full(active.sum(),.25),np.full(active.sum(),3.)),
         resolution_bounds=(80000.,130000.))
     if not result['success']:
         raise RuntimeError('Reference atmospheric fit did not converge')
     columns=dict(zip(fit_names.tolist(),result['parameters'][:active.sum()].tolist()))
-    return dict(reference=reference,columns=columns,
+    return dict(reference=reference,continuum_model=continuum_model,columns=columns,
         unconstrained_species=[name for name in names if name not in columns],
         default_scale=1.,train_rms=result['train_rms'],
         outer_converged=result['outer_converged'],
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -120,7 +121,7 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
     fit_cutoff=saturation_cutoff if fit_cutoff is None else fit_cutoff
     if not 0<=saturation_cutoff<=fit_cutoff<1:
         raise ValueError('Require 0 <= correction cutoff <= fit cutoff < 1')
-    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff) if shared else None
+    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree) if shared else None
     if solution is not None:
         (output/'atmosphere_solution.json').write_text(json.dumps(solution,indent=2))
         print(json.dumps(solution,indent=2),flush=True)
@@ -146,13 +147,14 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                 raise ValueError('No active molecular components')
             # Try coarser splines if transparent anchor coverage is insufficient.
             errors=[]
-            for spacing in ((1.,2.,4.,8.) if shared else (1.,2.,4.)):
+            for spacing in ((1.,) if continuum_model=='C2' else ((1.,2.,4.,8.) if shared else (1.,2.,4.))):
                 try:
                     options={} if not shared else dict(fixed_columns=[solution['columns'].get(n,1.) for n in names],
                         adaptive_anchors=True,robust=True,resolution_bounds=(80000.,130000.),
                         resolution=solution['resolution'],spline_penalty=100.)
                     result=fit_unsaturated(order,wave,tau,airmass=airmass,stage=2,cutoff=fit_cutoff,
-                         fit_mask=train,spline_spacing_nm=spacing,**options)
+                         fit_mask=train,spline_spacing_nm=spacing,continuum_model=continuum_model,
+                         envelope_weight=envelope_weight,envelope_degree=envelope_degree,**options)
                     if not result['success']:
                         raise RuntimeError('Atmospheric fit did not converge')
                     break
@@ -166,7 +168,8 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
             prediction=valid&~train&~protected&(tr>=saturation_cutoff)&(tr<fit_cutoff)
             flags=None if fit_only else quality_mask(w,valid,tr,r,protected=protected,**thresholds)
             keep=valid if fit_only else flags==0
-            stats=dict(order=name,status='ok',library=str(library),spacing_nm=spacing,
+            stats=dict(order=name,status='ok',library=str(library),spacing_nm=None if continuum_model=='C2' else spacing,
+                       continuum_model=continuum_model,envelope_weight=envelope_weight,envelope_degree=envelope_degree,
                        seconds=result['seconds'],train_rms=result['train_rms'],
                        shared_atmosphere=shared,anchor_threshold=result['anchor_threshold'],
                        outer_converged=result['outer_converged'],
@@ -204,6 +207,7 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
             norm=np.median(order.flux[train])
             ax[0].plot(w[valid],order.flux[valid],lw=.6,label='Data')
             ax[0].plot(w[valid],result['model'][valid],lw=.7,label='Best-fit telluric + continuum model')
+            ax[0].plot(w,result['continuum'],lw=.8,ls='--',label='Fitted continuum (diagnostic only)')
             ax[0].set_ylabel('Original flux units')
             ax[0].legend()
             ax[1].plot(w,result['corrected_flux'],lw=.6,label='Telluric-only corrected flux')
@@ -237,7 +241,7 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                 ax[3].set_ylabel('Transmission')
                 ax[3].legend(ncol=3,fontsize=8)
             ax[-1].set_xlabel('Vacuum wavelength [nm]')
-            fig.suptitle(f'{name}: fit T >= {fit_cutoff:.0%}; correct T >= {saturation_cutoff:.0%}' if fit_only else f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
+            fig.suptitle(f'{name} {continuum_model}: fit T >= {fit_cutoff:.0%}; correct T >= {saturation_cutoff:.0%}' if fit_only else f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
             fig.tight_layout()
             fig.savefig(output/f'{name}.png',dpi=150)
             plt.close(fig)
@@ -274,6 +278,9 @@ def main():
     p.add_argument('--fit-only',action='store_true',help='Save best fit and unmasked correction without quality flags or transmission cuts')
     p.add_argument('--saturation-cutoff',type=float,default=0.,help='Exclude model transmission below this value from fitting and fit-only corrected spectra')
     p.add_argument('--fit-min-transmission',type=float,default=None,help='Independent minimum transmission for fitting; defaults to saturation cutoff')
+    p.add_argument('--continuum-model',choices=['C0','C1','C2'],default='C0')
+    p.add_argument('--envelope-weight',type=float,default=.2)
+    p.add_argument('--envelope-degree',type=int,default=4)
     a=p.parse_args()
     if a.fit_min_transmission is not None and (not a.fit_only or not a.saturation_cutoff<=a.fit_min_transmission<1):
         p.error('Require --fit-only and correction cutoff <= fit minimum < 1')
@@ -292,7 +299,8 @@ def main():
         fit_exposure(orders,profile,a.libraries,a.output,a.airmass,exclude,
                      dict(min_transmission=a.min_transmission,telluric_threshold=a.telluric_threshold,
                           residual_sigma=a.residual_sigma,grow_kms=a.grow_kms),
-                     shared=a.shared_atmosphere,reference=a.reference,fit_only=a.fit_only,saturation_cutoff=a.saturation_cutoff,fit_cutoff=a.fit_min_transmission)
+                     shared=a.shared_atmosphere,reference=a.reference,fit_only=a.fit_only,saturation_cutoff=a.saturation_cutoff,fit_cutoff=a.fit_min_transmission,continuum_model=a.continuum_model,
+                     envelope_weight=a.envelope_weight,envelope_degree=a.envelope_degree)
 
 if __name__=='__main__':
     main()
