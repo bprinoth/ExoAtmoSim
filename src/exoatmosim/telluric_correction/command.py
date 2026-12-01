@@ -10,6 +10,7 @@ from .conditions import exposure_conditions, night_value
 from .full_exposure import prepare, library_catalog, find_library, key
 from .io import read_orders, Order
 from .night import main as night_main
+from .native_export import validate_destination
 
 def add_arguments(p):
     p.add_argument('--overwrite',action='store_true',help='Archive existing night products locally and restart; reuse matching profile and caches')
@@ -18,6 +19,7 @@ def add_arguments(p):
     p.add_argument('--planet',required=True)
     p.add_argument('--date',required=True)
     p.add_argument('--input',required=True,type=Path)
+    p.add_argument('--output',type=Path,help='Additional corrected FITS copies with original filenames and layout')
     p.add_argument('--data-dir',type=Path,default=Path('data'))
     p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__STARE_*.fits')
     p.add_argument('--fits-target',help='Override FITS OBJECT name; default accepts planet or host name')
@@ -50,6 +52,8 @@ def run(a):
     files=sorted(a.input.glob(a.pattern))
     if not files:
         raise FileNotFoundError(f'No extracted FITS matching {a.pattern} in {a.input}')
+    if a.output is not None:
+        validate_destination(a.output,files,a.overwrite)
     root=a.data_dir/target/'observations'/a.date
     if not a.overwrite and ((root/'manifest.json').exists() or list(root.glob('order_*.fits'))):
         raise FileExistsError(f'Night export already exists: {root}')
@@ -148,9 +152,12 @@ def run(a):
         pressure_override_hpa=a.pressure_hpa,pwv_override_mm=a.pwv_mm,
         exposures=[dict(filename=f.name,**row) for f,row in zip(files,rows)]),indent=2))
 
+    export_args=[] if a.output is None else ['--output',str(a.output)]
+    if a.output is not None and a.overwrite:
+        export_args.append('--overwrite-native-export')
     return night_main([str(a.input),'--target',a.planet,'--fits-target',fits_target,
         '--date',a.date,'--data-dir',str(a.data_dir),'--profile',str(profile_path),
         '--libraries',str(libraries),'--pattern',a.pattern,'--reference',reference,
         '--adaptive-iterations',str(a.adaptive_iterations),'--adaptive-tolerance',str(a.adaptive_tolerance),
         '--min-order-fraction',str(a.min_order_fraction),'--min-order-pixels',str(a.min_order_pixels),
-        '--fit-min-transmission',str(a.fit_min_transmission),'--saturation-cutoff',str(a.saturation_cutoff)])
+        '--fit-min-transmission',str(a.fit_min_transmission),'--saturation-cutoff',str(a.saturation_cutoff)]+export_args)
