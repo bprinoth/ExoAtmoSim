@@ -121,7 +121,7 @@ def export_orders(root,exposures,meta,minimum_fraction,minimum_pixels):
         records.append(record)
     return records
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('input',type=Path)
     p.add_argument('--target',required=True)
@@ -136,7 +136,8 @@ def main():
     p.add_argument('--fit-min-transmission',type=float,default=.4)
     p.add_argument('--saturation-cutoff',type=float,default=.3)
     p.add_argument('--export-only',action='store_true',help='Reuse completed native fits; do not refit')
-    a=p.parse_args()
+    p.add_argument('--fits-target',help='Actual FITS OBJECT name, if different from planet folder')
+    a=p.parse_args(argv)
     if datetime.date.fromisoformat(a.date).isoformat()!=a.date:
         p.error('Expected date YYYY-MM-DD')
     target='_'.join(a.target.split())
@@ -158,7 +159,7 @@ def main():
         pairs.append((metadata(f),f))
     pairs.sort(key=lambda x:x[0]['mjd_utc'])
     meta=[m for m,f in pairs]
-    if any(normalized(m['object'])!=normalized(a.target) for m in meta):
+    if any(normalized(m['object'])!=normalized(a.fits_target or a.target) for m in meta):
         raise ValueError('Mixed or mismatched OBJECT headers; restrict --pattern')
     if len({m['setting'] for m in meta})!=1:
         raise ValueError('Mixed wavelength settings; restrict --pattern')
@@ -227,6 +228,7 @@ def main():
     print(f'{len(meta)} real exposures; {n}/{len(records)} common-grid segments retained: {root}')
     if not n:
         raise RuntimeError('No segments pass night-wide retention requirements; native fits preserved')
+    return root
 
 if __name__=='__main__':
     main()
