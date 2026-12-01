@@ -106,16 +106,32 @@ def parameters_from_row(row: Any, *, resolution: int = 300_000,
     # orbits the argument of periastron is undefined; use 90 degrees.
     ecc = val('pl_orbeccen', default=0.0)
     omega = 90.0 if ecc == 0.0 else val('pl_orblper')
+    # Derive only missing catalogue quantities from valid physical inputs.
+    period, semi_major = val('pl_orbper'), val('pl_orbsmax')
+    rs, ms = val('st_rad'), val('st_mass')
+    inclination = val('pl_orbincl')
+    rp_ratio, a_ratio = val('pl_ratror'), val('pl_ratdor')
+    k = val('pl_rvamp', u.km / u.s)
+    if not math.isfinite(rp_ratio) and radius > 0 and rs > 0 and all(map(math.isfinite, (radius, rs))):
+        rp_ratio = ((radius * u.R_jup) / (rs * u.R_sun)).to_value(u.dimensionless_unscaled)
+    if not math.isfinite(a_ratio) and semi_major > 0 and rs > 0 and all(map(math.isfinite, (semi_major, rs))):
+        a_ratio = ((semi_major * u.au) / (rs * u.R_sun)).to_value(u.dimensionless_unscaled)
+    if (not math.isfinite(k) and all(map(math.isfinite, (period, mass, ms, inclination, ecc)))
+            and period > 0 and mass > 0 and ms > 0 and 0 <= inclination <= 180 and 0 <= ecc < 1):
+        mp_q, ms_q = mass * u.M_jup, ms * u.M_sun
+        k = ((2 * math.pi * const.G / (period * u.day))**(1 / 3)
+             * mp_q * math.sin(math.radians(inclination))
+             / (mp_q + ms_q)**(2 / 3) / math.sqrt(1 - ecc**2)).to_value(u.km / u.s)
     duration = val('pl_trandur')
     return {
-        'P': val('pl_orbper'), 'a': val('pl_orbsmax'), 'aRstar': val('pl_ratdor'),
-        'Rp': radius, 'Mp': mass, 'K': val('pl_rvamp', u.km / u.s),
-        'vsini': val('st_vsin', u.km / u.s), 'RpRstar': val('pl_ratror'),
-        'vsys': vsys, 'inclination': val('pl_orbincl'), 'Tc': val('pl_tranmid'),
+        'P': period, 'a': semi_major, 'aRstar': a_ratio,
+        'Rp': radius, 'Mp': mass, 'K': k,
+        'vsini': val('st_vsin', u.km / u.s, default=1.0), 'RpRstar': rp_ratio,
+        'vsys': vsys, 'inclination': inclination, 'Tc': val('pl_tranmid'),
         'Tp': val('pl_orbtper'), 'T14': duration, 'RA': ra_text, 'DEC': dec_text,
         'Teq': val('pl_eqt'), 'Teff': val('st_teff'), 'ecc': ecc,
         'impact': val('pl_imppar'), 'omega': omega,
-        'Rs': val('st_rad'), 'Ms': val('st_mass'), 'logg': val('st_logg'),
+        'Rs': rs, 'Ms': ms, 'logg': val('st_logg'),
         'metallicity': val('st_met'),
         'stellar_type': str(val('st_spectype', default='nan') or 'nan').strip() or 'nan',
         'Hmag': val('sy_hmag'), 'Kmag': val('sy_kmag'), 'Jmag': val('sy_jmag'),
