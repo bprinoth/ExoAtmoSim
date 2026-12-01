@@ -19,6 +19,8 @@ def main():
     p.add_argument('--min-stage',type=int,default=0,choices=range(5))
     p.add_argument('--max-stage',type=int,default=4,choices=range(5))
     p.add_argument('--line-center',type=float,action='append',default=[],help='Diagnostic line center in nm; repeat as needed')
+    p.add_argument('--spline-spacing-nm',type=float,default=None)
+    p.add_argument('--spline-penalty',type=float,default=30.)
     p.add_argument('--continuum-degree',type=int,default=1,choices=range(1,9))
     p.add_argument('--exclude', nargs=2, type=float, action='append', default=[],
                    metavar=('LO_NM','HI_NM'))
@@ -56,7 +58,8 @@ def main():
     for stage in range(a.min_stage,a.max_stage+1):
         result = fit_order(order,wave,tau,airmass=a.airmass,
                            resolution=a.resolution,stage=stage,
-                           fit_mask=train,validation_mask=hold,continuum_degree=a.continuum_degree)
+                           fit_mask=train,validation_mask=hold,continuum_degree=a.continuum_degree,
+                           spline_spacing_nm=a.spline_spacing_nm,spline_penalty=a.spline_penalty)
         n = len(names)
         par = result['parameters']
         stats = {k:result[k] for k in ('success','nfev','seconds','train_rms','validation_rms')}
@@ -66,6 +69,8 @@ def main():
         stats.update(stretch_kms=result['stretch_kms'],
                      lsf_wing_fraction=result['lsf_wing_fraction'],
                      lsf_asymmetry_sigma=result['lsf_asymmetry_sigma'])
+        stats.update(spline_spacing_nm=a.spline_spacing_nm,spline_penalty=a.spline_penalty,
+                     n_continuum_anchors=int(np.nansum(result['continuum_anchor_mask'])))
         tr = result['transmission']
         r = result['standardized_residual']
         stats['transmission_bins'] = []
@@ -144,6 +149,10 @@ def main():
                 cont = result['continuum'][mask]
                 left.plot(v,order.flux[mask]/cont,'.-',ms=2,label='Data')
                 left.plot(v,tr[mask],label='Model')
+                for name,component in zip(names,result['species_transmission']):
+                    if np.nanmax(1-component[mask])>.005:
+                        left.plot(v,component[mask],ls='--',lw=.8,label=name)
+                left.legend(fontsize=7)
                 left.set_ylabel(f'{center:.3f} nm')
                 right.plot(v,r[mask],'.-',ms=2)
                 right.axhspan(-1,1,color='gray',alpha=.2)
@@ -151,7 +160,8 @@ def main():
                 right.set_ylabel('Residual / sigma')
                 line_stats.append(dict(center_nm=center,n=int(mask.sum()),
                     rms=float(np.sqrt(np.mean(r[mask]**2))),
-                    n_train=int((mask&train).sum()),n_validation=int((mask&hold).sum())))
+                    n_train=int((mask&train).sum()),n_validation=int((mask&hold).sum()),
+                    component_max_depth={name:float(np.nanmax(1-comp[mask])) for name,comp in zip(names,result['species_transmission'])}))
             panels[0,0].legend()
             for panel in panels[-1]:
                 panel.set_xlabel('Relative velocity [km/s]')
