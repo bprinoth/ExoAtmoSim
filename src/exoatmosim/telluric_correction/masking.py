@@ -1,6 +1,6 @@
 """Candidate quality masks, not a stellar/planet classifier."""
 import numpy as np
-from scipy.ndimage import binary_dilation
+
 
 INVALID=1
 LOW_TRANSMISSION=2
@@ -20,7 +20,7 @@ def quality_mask(wavelength, valid, transmission, residual, *,
     valid=np.asarray(valid,bool)
     if not (w.shape==t.shape==r.shape==valid.shape) or w.ndim!=1:
         raise ValueError('Expected matching one-dimensional arrays')
-    if not 0<min_transmission<telluric_threshold<=1 or residual_sigma<=0 or grow_kms<0:
+    if not .1<=min_transmission<telluric_threshold<=1 or residual_sigma<=0 or grow_kms<0:
         raise ValueError('Invalid mask settings')
     protected=np.zeros_like(valid) if protected is None else np.asarray(protected,bool)
     if protected.shape!=valid.shape:
@@ -32,8 +32,14 @@ def quality_mask(wavelength, valid, transmission, residual, *,
     # Require proximity to predicted telluric absorption, even for wing residuals.
     def grow(seed):
         out=seed.copy()
-        for center in w[seed]:
-            out |= good & (np.abs(np.log(np.where(good,w,center)/center))*299792.458<=grow_kms)
+        if not seed.any():
+            return out
+        centers=np.sort(np.log(w[seed]))
+        x=np.log(w[good])
+        k=np.searchsorted(centers,x)
+        left=centers[np.maximum(k-1,0)]
+        right=centers[np.minimum(k,len(centers)-1)]
+        out[good]=np.minimum(np.abs(x-left),np.abs(x-right))*299792.458<=grow_kms+1e-8
         return out
     near=grow(good&(t<telluric_threshold))
     seed=near&good&~protected&(np.abs(r)>=residual_sigma)
