@@ -93,6 +93,31 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(params['omega'], 210.0)
         self.assertEqual(params['stellar_type'], 'M3V')
 
+    def test_astropy_masked_catalogue_quantities(self):
+        import astropy.units as u
+        from astropy.utils.masked import Masked
+        import numpy as np
+        from exoatmosim.nasa import _value
+
+        for missing in (Masked(float('nan') * u.deg, mask=True),
+                        Masked(42.0 * u.deg, mask=True),
+                        Masked(float('nan') * u.deg, mask=False)):
+            with self.subTest(missing=repr(missing)):
+                params = parameters_from_row({'pl_projobliq': missing})
+                self.assertEqual(params['lampoo'], 0.0)
+
+        row = {'pl_projobliq': Masked(-15.0 * u.deg, mask=False),
+               'pl_rvamp': Masked(30.0 * u.m / u.s, mask=False),
+               'st_vsin': Masked(42.0 * u.km / u.s, mask=True),
+               'pl_orbeccen': Masked(float('nan') * u.dimensionless_unscaled, mask=True)}
+        params = parameters_from_row(row)
+        self.assertEqual(params['lampoo'], -15.0)
+        self.assertAlmostEqual(params['K'], 0.03)
+        self.assertEqual(params['vsini'], 1.0)
+        self.assertEqual(params['ecc'], 0.0)
+        self.assertEqual(params['omega'], 90.0)
+        self.assertEqual(_value({'x': np.array(float('nan'))}, 'x', default=7), 7)
+
     def test_site_keys(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'site.conf'
