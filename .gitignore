@@ -18,3 +18,8 @@ successful_runs.log
 
 # Machine-specific scientific backend locations
 /config/site_paths.conf
+
+# Private observational inputs, local atmosphere caches and science products
+/DATASET_TELLCORR/
+/telluric_data/
+/observations/
