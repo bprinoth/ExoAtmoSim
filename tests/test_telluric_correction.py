@@ -71,3 +71,31 @@ class TelluricTests(unittest.TestCase):
         self.assertAlmostEqual(results[2]['lsf_wing_fraction'],fraction,delta=.05)
         self.assertAlmostEqual(results[2]['lsf_asymmetry_sigma'],asymmetry,delta=.15)
         self.assertLess(results[2]['train_rms'],.1)
+
+    def test_spline_continuum_and_holdout(self):
+        x = np.linspace(np.log(2158),np.log(2174),24001)
+        wave = np.exp(x)
+        tau = np.array([sum(np.exp(-.5*((x-np.log(center))/0.000004)**2)
+                            for center in (2161,2163,2165,2167,2169,2171))])
+        pixels = x[2000:-2000:20]
+        edges = np.r_[pixels[0]-(pixels[1]-pixels[0])/2,
+                      (pixels[1:]+pixels[:-1])/2,
+                      pixels[-1]+(pixels[-1]-pixels[-2])/2]
+        continuum = 1+.02*np.sin((wave-2158)*np.pi/2)
+        high = continuum*np.exp(-2*1.1*tau[0])
+        blurred = gaussian_filter1d(high,1/(2.35482*100000*np.diff(x).mean()),truncate=5.)
+        integral = np.r_[0.,np.cumsum((blurred[1:]+blurred[:-1])*np.diff(x)/2)]
+        model = np.diff(np.interp(edges,x,integral))/np.diff(edges)
+        sigma = np.full_like(model,.003)
+        w = np.exp(pixels)
+        hold = (w>2166.8)&(w<2167.2)
+        order = Order(2,'05_01',w,model,sigma)
+        kw = dict(airmass=2,stage=0,fit_mask=~hold,validation_mask=hold)
+        base = fit_order(order,wave,tau,**kw)
+        result = fit_order(order,wave,tau,spline_spacing_nm=1.,**kw)
+        self.assertTrue(result['success'])
+        self.assertLess(result['train_rms'],base['train_rms'])
+        self.assertLess(result['validation_rms'],base['validation_rms'])
+        self.assertAlmostEqual(result['parameters'][0],1.1,delta=.03)
+        self.assertFalse(np.any(result['continuum_anchor_mask'][hold]))
+        np.testing.assert_allclose(result['species_transmission'][0],result['transmission'])
