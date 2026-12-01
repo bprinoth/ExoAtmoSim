@@ -50,7 +50,7 @@ def _value(row: Any, key: str, unit: Any = None, default: Any = math.nan) -> Any
         return default
     # Astropy masked columns/quantities; import only on archive use.
     import numpy as np
-    if np.ma.is_masked(value):
+    if np.ma.is_masked(value) or np.any(getattr(value, 'mask', False)):
         return default
     if unit is not None and hasattr(value, 'to'):
         try:
@@ -59,8 +59,12 @@ def _value(row: Any, key: str, unit: Any = None, default: Any = math.nan) -> Any
             return default
     if hasattr(value, 'value'):
         value = value.value
-    if np.ma.is_masked(value):
+    if np.ma.is_masked(value) or np.any(getattr(value, 'mask', False)):
         return default
+    # Astropy MaskedQuantity.value can be a zero-dimensional MaskedNDArray.
+    # After checking its mask, extract the underlying scalar for finite checks.
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = np.asarray(value).item()
     if isinstance(value, bytes):
         value = value.decode('utf-8')
     if isinstance(value, str):
