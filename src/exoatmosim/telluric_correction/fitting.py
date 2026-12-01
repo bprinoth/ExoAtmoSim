@@ -12,7 +12,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
               spline_spacing_nm=None, spline_penalty=30., fixed_columns=None,
               column_bounds=None, adaptive_anchors=False, robust=False,
               resolution_bounds=(50000.,150000.), fit_min_transmission=0., continuum_model='C0', envelope_weight=.2,
-              envelope_degree=4):
+              envelope_degree=4, free_columns=None, diagnose_columns=False):
     """Fit vertical column multipliers, smooth continuum, shift and Gaussian R.
 
     The library must use a uniform log wavelength grid, with padding.
@@ -76,6 +76,10 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         lower[:n], upper[:n] = column_bounds
         if np.any(lower[:n]<0) or np.any(lower[:n]>=upper[:n]):
             raise ValueError('Invalid column bounds')
+    if free_columns is not None:
+        free_columns=np.asarray(free_columns,bool)
+        if free_columns.shape!=(n,) or fixed_columns is not None or spline_spacing_nm is None:
+            raise ValueError('Invalid free column selection')
     if fixed_columns is not None and spline_spacing_nm is None:
         raise ValueError('Fixed columns require spline continuum')
     if stage>=1:
@@ -122,7 +126,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
             # No additional curvature penalty for a low-degree global model.
             roughness=np.zeros((0,len(spline)))
         # Fix unused polynomial parameters by omitting them from optimization.
-        free = np.r_[np.arange(n) if fixed_columns is None else np.array([],int),np.arange(n+2,extra_start)]
+        free = np.r_[(np.arange(n) if free_columns is None else np.flatnonzero(free_columns)) if fixed_columns is None else np.array([],int),np.arange(n+2,extra_start)]
     def evaluate(p, transmission_only=False, optical_depth=None, continuum_override=None):
         shift = p[n+2]/C if stage>=1 else 0.
         R = p[n+3]*100000 if stage>=2 else resolution
@@ -215,7 +219,8 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
                 full[free] = q
                 return full
             fit = least_squares(lambda q:residual(unpack(q)),p[free],
-                                bounds=(lower[free],upper[free]),x_scale='jac',max_nfev=200)
+                                bounds=(lower[free],upper[free]),x_scale='jac',max_nfev=200,
+                                loss=loss if diagnose_columns else 'linear',f_scale=3.)
             p = unpack(fit.x)
             nfev_total += fit.nfev
             if np.max(np.abs(p-previous))<1e-5 and np.max(np.abs(spline-old_spline))<1e-5:
@@ -236,7 +241,40 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     corrected=np.divide(y*scale,trans,out=np.full_like(y,np.nan),where=usable)
     corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
     species_transmission = np.array([expand(evaluate(fit.x,True,optical_depth=fit.x[i]*tau[i])) for i in range(n)])
-    return dict(continuum_model=continuum_model,continuum_basis_degree=envelope_degree if continuum_model=='C2' else 3,fit_train_mask=np.nan_to_num(expand(train.astype(float)),nan=0.).astype(bool),anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
+    diagnostics={}
+    if diagnose_columns:
+        # Project each molecular response against all other free physical
+        # parameters and continuum basis. Conditional information is a
+        # conservative identifiability diagnostic, not a posterior error.
+        p=fit.x
+        base=evaluate(p)
+        indices=np.flatnonzero(free_columns) if free_columns is not None else np.arange(n)
+        nuisance=np.r_[indices,np.arange(n+2,extra_start)]
+        responses=[]
+        for j in nuisance:
+            h=1e-4*max(1.,abs(p[j]))
+            q=p.copy(); q[j]+=h
+            responses.append((evaluate(q)-base)/h/err)
+        if spline is not None:
+            responses.extend(evaluate(p,continuum_override=b)/err for b in spline_basis.T)
+        J=np.column_stack(responses)[train]
+        weight=(1+(residuals[train]/3.)**2)**(-.25)
+        J=J*weight[:,None]
+        for k,j in enumerate(indices):
+            col=J[:,k]
+            other=np.delete(J,k,axis=1)
+            orth=col-other@np.linalg.lstsq(other,col,rcond=1e-6)[0] if other.shape[1] else col
+            info=float(orth@orth)
+            # Evaluate residuals only on pixels with measurable molecular response.
+            raw=np.abs(responses[k])
+            support=train&(raw>=1.)&(raw>=.1*np.max(raw[train]))
+            local=residuals[support]
+            scatter=float(np.sqrt(np.mean(np.minimum(local**2,25.)))) if local.size else np.nan
+            error=max(1.,scatter)/np.sqrt(info) if info>0 and np.isfinite(scatter) else np.nan
+            diagnostics[int(j)]=dict(column=float(p[j]),conditional_error=float(error),
+                support_pixels=int(support.sum()),local_robust_rms=scatter,
+                at_bound=bool(p[j]<=lower[j]+.01*(upper[j]-lower[j]) or p[j]>=upper[j]-.01*(upper[j]-lower[j])))
+    return dict(column_diagnostics_json=__import__('json').dumps(diagnostics),continuum_model=continuum_model,continuum_basis_degree=envelope_degree if continuum_model=='C2' else 3,fit_train_mask=np.nan_to_num(expand(train.astype(float)),nan=0.).astype(bool),anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
                 spline_coefficients=np.array([]) if spline is None else spline,
                 continuum_anchor_mask=expand(anchors.astype(float)) if spline is not None else np.zeros(valid.shape), stretch_kms=float(fit.x[n+4]) if stage>=3 else 0.,
                 lsf_wing_fraction=float(fit.x[n+5]) if stage>=4 else 0.,
