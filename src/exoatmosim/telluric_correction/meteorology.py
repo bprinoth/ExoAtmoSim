@@ -14,9 +14,9 @@ LEVELS = [1,2,3,5,7,10,20,30,50,70,100,125,150,175,200,225,250,300,
 
 def observation_time(fits_path):
     from astropy.io import fits
-    from astropy.time import Time
+    from astropy.time import Time, TimeDelta
     h = fits.getheader(fits_path)
-    return Time(h['DATE-OBS'], scale='utc') + float(h.get('EXPTIME',0))/2/86400
+    return Time(h['DATE-OBS'], scale='utc') + TimeDelta(float(h.get('EXPTIME',0))/2, format='sec')
 
 def retrieve(fits_path, directory):
     import cdsapi
