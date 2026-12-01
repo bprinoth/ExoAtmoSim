@@ -21,6 +21,10 @@ def coverage(order):
     w=w[np.isfinite(w)&(w>0)]
     return float(w.min()-.35),float(w.max()+.35)
 
+def water_boundaries(profile):
+    # Two water groups separated 2 km above the measured site altitude.
+    return [round(float(profile['altitude_km'])+2., 9)]
+
 def library_catalog(directory,profile):
     """Read each library header once; never cache optical depth arrays here."""
     catalog=[]
@@ -33,7 +37,7 @@ def library_catalog(directory,profile):
             if digest(meta.get('profile'))!=profile_id or meta.get('sampling')!=3000000:
                 continue
             bounds=meta.get('water_boundaries_km')
-            if bounds not in (None,[4.635]):
+            if bounds not in (None,water_boundaries(profile)):
                 continue
             w=h['wavelength_nm']
             catalog.append((len(w),str(path),path,float(w[0]),float(w[-1]),bounds is not None))
@@ -60,7 +64,7 @@ def prepare(orders,profile,directory):
             source=directory/f'mipas_{digest(profile)[:12]}_{lo:.0f}_{hi:.0f}.h5'
             precompute(profile,source,lo,hi)
         target=source.with_name(source.stem+'_A1.h5')
-        regroup(source,target,[4.635])
+        regroup(source,target,water_boundaries(profile))
 
 def save_npz(path,**values):
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
