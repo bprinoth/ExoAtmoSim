@@ -134,6 +134,8 @@ def main(argv=None):
     p.add_argument('--libraries',type=Path,required=True)
     p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__STARE_*.fits')
     p.add_argument('--reference',default='D2_05_01')
+    p.add_argument('--adaptive-iterations',type=int,default=4)
+    p.add_argument('--adaptive-tolerance',type=float,default=.02)
     p.add_argument('--min-order-fraction',type=float,default=.2)
     p.add_argument('--min-order-pixels',type=int,default=200)
     p.add_argument('--fit-min-transmission',type=float,default=.4)
@@ -188,6 +190,8 @@ def main(argv=None):
                   fit_min_transmission=a.fit_min_transmission,saturation_cutoff=a.saturation_cutoff,
                   continuum='C1',reference=a.reference,overcorrection_sigma=4.,overcorrection_excess=.02,
                   profile=profile,exposures=meta)
+    if a.reference=='adaptive':
+        settings.update(adaptive_iterations=a.adaptive_iterations,adaptive_tolerance=a.adaptive_tolerance)
     provenance=root/'processing.json'
     if provenance.exists():
         if json.loads(provenance.read_text())!=settings:
@@ -216,7 +220,8 @@ def main(argv=None):
         fit_exposure(orders,profile,a.libraries,folder,m['airmass'],{},
             dict(min_transmission=.3,telluric_threshold=.98,residual_sigma=4.,grow_kms=3.),
             shared=True,reference=a.reference,fit_only=True,saturation_cutoff=a.saturation_cutoff,
-            fit_cutoff=a.fit_min_transmission,continuum_model='C1',mask_overcorrection=True,catalog=catalog)
+            fit_cutoff=a.fit_min_transmission,continuum_model='C1',mask_overcorrection=True,catalog=catalog,adaptive_iterations=a.adaptive_iterations,
+            adaptive_tolerance=a.adaptive_tolerance)
     print('All native fits complete; exporting common-grid orders',flush=True)
     records=export_orders(root,folders,meta,a.min_order_fraction,a.min_order_pixels)
     with (root/'obs_times').open('w') as f:
