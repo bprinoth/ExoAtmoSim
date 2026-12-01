@@ -11,7 +11,7 @@ from .precompute import precompute,digest
 from .vertical import regroup
 from .optical_depth import read_library
 from .fitting import fit_order
-from .masking import quality_mask, INVALID, LOW_TRANSMISSION, TELLURIC_RESIDUAL, FIT_FAILED
+from .masking import overcorrection_mask, quality_mask, INVALID, LOW_TRANSMISSION, TELLURIC_RESIDUAL, FIT_FAILED
 
 def key(order):
     return f'D{order.detector}_{order.segment}'
@@ -113,7 +113,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -201,6 +201,19 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                         result[k]=values
             if fit_only:
                 extra.update(correction_mask=valid&np.isfinite(tr)&(tr>0)&(tr>=saturation_cutoff))
+            base_keep=extra['correction_mask'] if fit_only else keep
+            rejected_positive=np.zeros_like(valid)
+            if mask_overcorrection:
+                rejected_positive=overcorrection_mask(w,base_keep,tr,r,result['corrected_flux'],
+                    result['continuum'],sigma=overcorrection_sigma,excess=overcorrection_excess,
+                    protected=protected)
+            plot_keep=base_keep&~rejected_positive
+            stats.update(overcorrection_pixels=int(rejected_positive.sum()),
+                overcorrection_sigma=overcorrection_sigma,overcorrection_excess=overcorrection_excess,
+                final_retained_pixels=int(plot_keep.sum()),mask_overcorrection=mask_overcorrection)
+            extra.update(overcorrection_mask=rejected_positive,science_keep_mask=plot_keep,
+                         masked_flux=np.where(plot_keep,result['corrected_flux'],np.nan),
+                         masked_sigma=np.where(plot_keep,result['corrected_sigma'],np.nan))
             save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,
                      species=names,train_mask=train,protected_mask=protected,**extra,**result)
             fig,ax=plt.subplots(4 if fit_only else 3,1,figsize=(14,9 if fit_only else 7),sharex=True)
@@ -210,14 +223,10 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
             ax[0].plot(w,result['continuum'],lw=.8,ls='--',label='Fitted continuum (diagnostic only)')
             ax[0].set_ylabel('Original flux units')
             ax[0].legend()
-            ax[1].plot(w,result['corrected_flux'],lw=.6,label='Telluric-only corrected flux')
+            ax[1].plot(w,np.where(plot_keep,result['corrected_flux'],np.nan),lw=.6,label='Telluric-only corrected flux (retained)')
             ax[1].set_ylabel('Original flux units')
-            if not fit_only:
-                ax[1].scatter(w[valid&~keep],result['corrected_flux'][valid&~keep],s=5,color='orange',label='Flagged')
             ax[1].legend()
-            ax[2].plot(w[valid],r[valid],lw=.6)
-            if not fit_only:
-                ax[2].scatter(w[valid&~keep],r[valid&~keep],s=5,color='orange')
+            ax[2].plot(w,np.where(plot_keep,r,np.nan),lw=.6)
             ax[2].axhspan(-1,1,color='gray',alpha=.15)
             ax[2].set_ylabel('Residual / sigma')
             if fit_only:
@@ -228,10 +237,11 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                 rejected=valid&~extra['correction_mask']
                 fit_excluded=valid&~train&extra['correction_mask']
                 for mask,color,label in [(fit_excluded,'tab:orange','Excluded from fit only'),
-                                         (rejected,'tab:red','Excluded from correction')]:
+                                         (rejected,'tab:red','Excluded from correction'),
+                                         (rejected_positive,'tab:purple','Candidate overcorrection')]:
                     runs=np.flatnonzero(np.diff(np.r_[False,mask[pos],False].astype(int)))
                     for j,(start,end) in enumerate(runs.reshape(-1,2)):
-                        for panel in ax:
+                        for panel in (ax[0],ax[3]):
                             panel.axvspan(edges[start],edges[end],color=color,alpha=.16,
                                           lw=0,label=label if panel is ax[3] and j==0 else None)
                 ax[3].plot(w[pos],tr[pos],color='tab:blue',lw=.8,label='Model transmission')
@@ -281,7 +291,12 @@ def main():
     p.add_argument('--continuum-model',choices=['C0','C1','C2'],default='C0')
     p.add_argument('--envelope-weight',type=float,default=.2)
     p.add_argument('--envelope-degree',type=int,default=4)
+    p.add_argument('--mask-overcorrection',action='store_true',help='Post-fit one-sided candidate overcorrection mask')
+    p.add_argument('--overcorrection-sigma',type=float,default=4.)
+    p.add_argument('--overcorrection-excess',type=float,default=.02)
     a=p.parse_args()
+    if not np.isfinite(a.overcorrection_sigma) or a.overcorrection_sigma<=0 or not np.isfinite(a.overcorrection_excess) or a.overcorrection_excess<0:
+        p.error('Invalid overcorrection thresholds')
     if a.fit_min_transmission is not None and (not a.fit_only or not a.saturation_cutoff<=a.fit_min_transmission<1):
         p.error('Require --fit-only and correction cutoff <= fit minimum < 1')
     if not 0<=a.saturation_cutoff<1:
@@ -300,7 +315,9 @@ def main():
                      dict(min_transmission=a.min_transmission,telluric_threshold=a.telluric_threshold,
                           residual_sigma=a.residual_sigma,grow_kms=a.grow_kms),
                      shared=a.shared_atmosphere,reference=a.reference,fit_only=a.fit_only,saturation_cutoff=a.saturation_cutoff,fit_cutoff=a.fit_min_transmission,continuum_model=a.continuum_model,
-                     envelope_weight=a.envelope_weight,envelope_degree=a.envelope_degree)
+                     envelope_weight=a.envelope_weight,envelope_degree=a.envelope_degree,
+                     mask_overcorrection=a.mask_overcorrection,overcorrection_sigma=a.overcorrection_sigma,
+                     overcorrection_excess=a.overcorrection_excess)
 
 if __name__=='__main__':
     main()
