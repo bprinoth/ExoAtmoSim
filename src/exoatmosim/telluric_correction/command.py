@@ -14,6 +14,7 @@ from .night import main as night_main
 from .precompute import digest
 
 def add_arguments(p):
+    p.add_argument('--overwrite',action='store_true',help='Archive existing night products locally and restart; preserve input and caches')
     p.add_argument('--planet',required=True)
     p.add_argument('--date',required=True)
     p.add_argument('--input',required=True,type=Path)
@@ -48,7 +49,7 @@ def run(a):
     if not files:
         raise FileNotFoundError(f'No extracted FITS matching {a.pattern} in {a.input}')
     root=a.data_dir/target/'observations'/a.date
-    if (root/'manifest.json').exists() or list(root.glob('order_*.fits')):
+    if not a.overwrite and ((root/'manifest.json').exists() or list(root.glob('order_*.fits'))):
         raise FileExistsError(f'Night export already exists: {root}')
     if not 0<=a.saturation_cutoff<=a.fit_min_transmission<1:
         raise ValueError('Invalid transmission thresholds')
@@ -66,30 +67,45 @@ def run(a):
     if len({str(h['ESO INS WLEN ID']) for h in headers})!=1:
         raise ValueError('Mixed wavelength settings; select one with --pattern')
     fits_target=str(headers[0]['OBJECT'])
-    root.mkdir(parents=True,exist_ok=True)
-    snapshot=root/'config'
-    if snapshot.exists() and snapshot.read_bytes()!=config.read_bytes():
-        raise ValueError('Existing night config differs from source config')
-    if not snapshot.exists():
-        snapshot.write_bytes(config.read_bytes())
-    profile_path=a.profile or root/'telluric_profile.json'
-    if a.profile is not None and not profile_path.is_file():
-        raise FileNotFoundError(profile_path)
     rows=[exposure_conditions(h) for h in headers]
     pressure=night_value(rows,'pressure_hpa',a.pressure_hpa)
     pwv=night_value(rows,'pwv_mm',a.pwv_mm)
     altitude=night_value(rows,'altitude_m')/1000
     night_value(rows,'airmass')
-    if profile_path.exists():
+    profile_path=a.profile or root/'telluric_profile.json'
+    if a.profile is not None and not profile_path.is_file():
+        raise FileNotFoundError(profile_path)
+    reuse=profile_path.exists() and (not a.overwrite or a.profile is not None)
+    if reuse:
         profile=json.loads(profile_path.read_text())
         for field,value in [('pressure_hpa',pressure),('pwv_mm',pwv),('altitude_km',altitude)]:
             if not np.isclose(profile[field],value):
-                raise ValueError(f'Existing profile differs from measured/explicit {field}; use a fresh profile and output directory')
+                raise ValueError(f'Existing profile differs from measured/explicit {field}; omit --profile and use --overwrite')
     else:
         atm=a.atm or a.cache_dir/'profiles'/'equ.atm'
         if not atm.is_file():
             raise FileNotFoundError(f'Missing local MIPAS profile {atm}; supply --atm')
         profile=convert(atm,altitude_km=altitude,pressure_hpa=pressure,pwv_mm=pwv)
+    # Validate inputs and the replacement profile before moving anything.
+    # Preserve the old directory, including any user-created files.
+    if a.overwrite and root.exists():
+        resolved=root.resolve()
+        for protected in (a.input,a.cache_dir,config,a.atm,a.profile):
+            if protected is not None and protected.resolve().is_relative_to(resolved):
+                raise ValueError('Cannot overwrite: an input/config/cache/profile is inside the night output directory')
+        if root.is_symlink():
+            raise ValueError('Refusing to overwrite a symlinked night directory')
+        stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        backup=root.with_name(root.name+'.backup-'+stamp)
+        root.rename(backup)
+        print(f'Previous night products preserved at {backup}',flush=True)
+    root.mkdir(parents=True,exist_ok=True)
+    snapshot=root/'config'
+    if snapshot.exists() and snapshot.read_bytes()!=config.read_bytes():
+        raise ValueError('Existing night config differs from source config; use --overwrite')
+    if not snapshot.exists():
+        snapshot.write_bytes(config.read_bytes())
+    if not reuse:
         profile_path.write_text(json.dumps(profile,indent=2))
     (root/'header_conditions.json').write_text(json.dumps(dict(
         pressure_override_hpa=a.pressure_hpa,pwv_override_mm=a.pwv_mm,
