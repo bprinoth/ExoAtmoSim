@@ -8,7 +8,7 @@ import datetime
 import json
 from pathlib import Path
 import numpy as np
-from .full_exposure import fit_exposure, find_library, key
+from .full_exposure import fit_exposure, find_library, library_catalog, key
 from .io import read_orders
 
 def metadata(path):
@@ -150,7 +150,13 @@ def main():
         raise FileNotFoundError('No matching extracted FITS files')
     def normalized(s):
         return ''.join(c.lower() for c in s if c.isalnum())
-    pairs=sorted([(metadata(f),f) for f in files],key=lambda x:x[0]['mjd_utc'])
+    print(f'Found {len(files)} extracted exposures; reading metadata and computing BERV/BJD offline',flush=True)
+    pairs=[]
+    for i,f in enumerate(files,1):
+        if i==1 or i%10==0 or i==len(files):
+            print(f'Metadata {i}/{len(files)}',flush=True)
+        pairs.append((metadata(f),f))
+    pairs.sort(key=lambda x:x[0]['mjd_utc'])
     meta=[m for m,f in pairs]
     if any(normalized(m['object'])!=normalized(a.target) for m in meta):
         raise ValueError('Mixed or mismatched OBJECT headers; restrict --pattern')
@@ -160,9 +166,15 @@ def main():
         raise ValueError('Duplicate/non-increasing timestamps')
     profile=json.loads(a.profile.read_text())
     # Do not silently prepare new libraries or send requests while processing.
+    catalog=None
     if not a.export_only:
-        for m,f in pairs:
-            missing=[key(o) for o in read_orders(f) if find_library(a.libraries,o,profile,True) is None]
+        print('Indexing existing optical-depth libraries',flush=True)
+        catalog=library_catalog(a.libraries,profile)
+        print(f'Indexed {len(catalog)} matching libraries; checking detector coverage',flush=True)
+        for i,(m,f) in enumerate(pairs,1):
+            if i==1 or i%10==0 or i==len(pairs):
+                print(f'Coverage {i}/{len(pairs)}',flush=True)
+            missing=[key(o) for o in read_orders(f) if find_library(a.libraries,o,profile,True,catalog=catalog) is None]
             if missing:
                 raise ValueError(f'Missing library coverage in {f.name}: {missing}')
     if (root/'manifest.json').exists() or list(root.glob('order_*.fits')):
@@ -200,7 +212,8 @@ def main():
         fit_exposure(orders,profile,a.libraries,folder,m['airmass'],{},
             dict(min_transmission=.3,telluric_threshold=.98,residual_sigma=4.,grow_kms=3.),
             shared=True,reference=a.reference,fit_only=True,saturation_cutoff=a.saturation_cutoff,
-            fit_cutoff=a.fit_min_transmission,continuum_model='C1',mask_overcorrection=True)
+            fit_cutoff=a.fit_min_transmission,continuum_model='C1',mask_overcorrection=True,catalog=catalog)
+    print('All native fits complete; exporting common-grid orders',flush=True)
     records=export_orders(root,folders,meta,a.min_order_fraction,a.min_order_pixels)
     with (root/'obs_times').open('w') as f:
         for m in meta:
