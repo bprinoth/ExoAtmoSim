@@ -63,11 +63,48 @@ def save_npz(path,**values):
         np.savez_compressed(temp,**values)
         os.replace(temp,path)
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds):
+def reference_solution(orders,profile,directory,airmass,exclude,reference):
+    # Use the established benchmark, rather than pooling poorly identified
+    # per-order columns. Unconstrained species retain their MIPAS values.
+    order=next((o for o in orders if key(o)==reference),None)
+    if order is None:
+        raise ValueError(f'Reference segment {reference} not found')
+    library=find_library(directory,order,profile,True)
+    if library is None:
+        raise FileNotFoundError('Missing reference library')
+    lo,hi=coverage(order)
+    wave,names,tau,_=read_library(library,lo+.1,hi-.1)
+    # A component with negligible peak opacity cannot constrain a column.
+    active=np.max(tau,axis=1)*airmass>=.005
+    fit_names=np.asarray(names)[active]
+    if not active.any():
+        raise ValueError('No measurable atmospheric components in reference')
+    train=order.valid.copy()
+    for lo,hi in exclude.get(reference,[]):
+        train &= ~((order.wavelength_nm>=lo)&(order.wavelength_nm<=hi))
+    result=fit_order(order,wave,tau[active],airmass=airmass,stage=2,
+        fit_mask=train,spline_spacing_nm=1.,robust=True,
+        column_bounds=(np.full(active.sum(),.25),np.full(active.sum(),3.)),
+        resolution_bounds=(80000.,130000.))
+    if not result['success']:
+        raise RuntimeError('Reference atmospheric fit did not converge')
+    columns=dict(zip(fit_names.tolist(),result['parameters'][:active.sum()].tolist()))
+    return dict(reference=reference,columns=columns,
+        unconstrained_species=[name for name in names if name not in columns],
+        default_scale=1.,train_rms=result['train_rms'],
+        outer_converged=result['outer_converged'],
+        resolution=float(result['parameters'][active.sum()+3]*100000),
+        shift_kms=float(result['parameters'][active.sum()+2]))
+
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     output.mkdir(parents=True,exist_ok=True)
+    solution=reference_solution(orders,profile,directory,airmass,exclude,reference) if shared else None
+    if solution is not None:
+        (output/'atmosphere_solution.json').write_text(json.dumps(solution,indent=2))
+        print(json.dumps(solution,indent=2),flush=True)
     summary=[]
     for order in orders:
         name=key(order)
@@ -90,10 +127,13 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds):
                 raise ValueError('No active molecular components')
             # Try coarser splines if transparent anchor coverage is insufficient.
             errors=[]
-            for spacing in (1.,2.,4.):
+            for spacing in ((1.,2.,4.,8.) if shared else (1.,2.,4.)):
                 try:
+                    options={} if not shared else dict(fixed_columns=[solution['columns'].get(n,1.) for n in names],
+                        adaptive_anchors=True,robust=True,resolution_bounds=(80000.,130000.),
+                        resolution=solution['resolution'],spline_penalty=100.)
                     result=fit_order(order,wave,tau,airmass=airmass,stage=2,
-                         fit_mask=train,spline_spacing_nm=spacing)
+                         fit_mask=train,spline_spacing_nm=spacing,**options)
                     if not result['success']:
                         raise RuntimeError('Atmospheric fit did not converge')
                     break
@@ -107,6 +147,9 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds):
             keep=flags==0
             stats=dict(order=name,status='ok',library=str(library),spacing_nm=spacing,
                        seconds=result['seconds'],train_rms=result['train_rms'],
+                       shared_atmosphere=shared,anchor_threshold=result['anchor_threshold'],
+                       outer_converged=result['outer_converged'],
+                       n_anchors=int(np.nansum(result['continuum_anchor_mask'])),
                        valid_pixels=int(valid.sum()),retained_pixels=int(keep.sum()),
                        invalid=int(np.sum((flags&INVALID)!=0)),
                        low_transmission=int(np.sum((flags&LOW_TRANSMISSION)!=0)),
@@ -160,6 +203,8 @@ def main():
     p.add_argument('--telluric-threshold',type=float,default=.98)
     p.add_argument('--residual-sigma',type=float,default=4.)
     p.add_argument('--grow-kms',type=float,default=3.)
+    p.add_argument('--shared-atmosphere',action='store_true')
+    p.add_argument('--reference',default='D2_05_01')
     a=p.parse_args()
     orders=read_orders(a.fits)
     profile=json.loads(a.profile.read_text())
@@ -171,7 +216,8 @@ def main():
         exclude=json.loads(a.exclude_json.read_text()) if a.exclude_json else {}
         fit_exposure(orders,profile,a.libraries,a.output,a.airmass,exclude,
                      dict(min_transmission=a.min_transmission,telluric_threshold=a.telluric_threshold,
-                          residual_sigma=a.residual_sigma,grow_kms=a.grow_kms))
+                          residual_sigma=a.residual_sigma,grow_kms=a.grow_kms),
+                     shared=a.shared_atmosphere,reference=a.reference)
 
 if __name__=='__main__':
     main()
