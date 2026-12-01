@@ -1,0 +1,84 @@
+"""Initial flat-source, Gaussian-LSF benchmark on native detector pixels."""
+import numpy as np
+from scipy.ndimage import gaussian_filter1d
+from scipy.optimize import least_squares
+from time import perf_counter
+
+C = 299792.458
+
+def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
+              fit_mask=None, validation_mask=None, initial_columns=None):
+    """Fit vertical column multipliers, linear continuum, shift and Gaussian R.
+
+    The library must use a uniform log wavelength grid, with padding.
+    No stellar/planet model; use only known telluric/continuum regions.
+    Masks are on original pixels. Returned errors exclude model uncertainty.
+    """
+    wave, tau = np.asarray(wave,float), np.asarray(tau,float)
+    x = np.log(wave)
+    dx = np.diff(x)
+    if not np.allclose(dx, dx.mean(), rtol=1e-5, atol=1e-12):
+        raise ValueError('Library must have uniform log wavelength spacing')
+    if tau.ndim != 2 or tau.shape[1] != len(wave) or np.any(tau<0) or not np.all(np.isfinite(tau)):
+        raise ValueError('Invalid optical depth grid')
+    if stage not in (0,1,2) or not np.isfinite(airmass) or airmass < 1 or not 50000 <= resolution <= 150000:
+        raise ValueError('Invalid fit settings')
+    valid = order.valid
+    train = valid.copy() if fit_mask is None else valid & np.asarray(fit_mask,bool)
+    hold = np.zeros_like(valid) if validation_mask is None else valid & np.asarray(validation_mask,bool)
+    if np.any(train & hold):
+        raise ValueError('Training and validation masks overlap')
+    w = np.log(order.wavelength_nm[valid])
+    if len(w)<3 or not (np.all(np.diff(w)>0) or np.all(np.diff(w)<0)):
+        raise ValueError('Non-monotonic detector wavelengths')
+    # Pixel boundaries in log wavelength; integrate convolved spectrum per pixel.
+    edges = np.r_[w[0]-(w[1]-w[0])/2, (w[1:]+w[:-1])/2, w[-1]+(w[-1]-w[-2])/2]
+    pad = 5/C + 6/(50000*2.35482)
+    if edges.min()-pad < x[0] or edges.max()+pad > x[-1]:
+        raise ValueError('Library requires padding around detector pixels')
+    y = order.flux[valid]
+    err = order.sigma[valid]
+    train = train[valid]; hold = hold[valid]
+    n = tau.shape[0]
+    if train.sum() <= n+4:
+        raise ValueError('Insufficient fitting pixels')
+    scale = np.median(y[train])
+    if scale <= 0:
+        raise ValueError('Nonpositive median flux')
+    y, err = y/scale, err/scale
+    z = (x-w.mean())/np.ptp(w)
+    columns = np.ones(n) if initial_columns is None else np.asarray(initial_columns,float)
+    p0 = np.r_[columns, 1., 0.]
+    lower = np.r_[np.zeros(n), .01, -2.]
+    upper = np.r_[np.full(n,30.), 10., 2.]
+    if stage>=1:
+        p0=np.r_[p0,0.]; lower=np.r_[lower,-5.]; upper=np.r_[upper,5.]
+    if stage>=2:
+        p0=np.r_[p0,resolution/100000]; lower=np.r_[lower,.5]; upper=np.r_[upper,1.5]
+    def evaluate(p, transmission_only=False):
+        shift = p[n+2]/C if stage>=1 else 0.
+        R = p[n+3]*100000 if stage>=2 else resolution
+        t = np.exp(-airmass*np.sum(p[:n,None]*tau,axis=0))
+        high = t if transmission_only else t*(p[n]+p[n+1]*z)
+        blurred = gaussian_filter1d(high, 1/(2.35482*R*dx.mean()), mode='nearest', truncate=5.)
+        integral = np.r_[0.,np.cumsum((blurred[1:]+blurred[:-1])*dx/2)]
+        return np.diff(np.interp(edges-shift,x,integral))/np.diff(edges)
+    def residual(p):
+        return ((evaluate(p)-y)/err)[train]
+    start = perf_counter()
+    fit = least_squares(residual,p0,bounds=(lower,upper),x_scale='jac',max_nfev=200)
+    elapsed = perf_counter()-start
+    pred = evaluate(fit.x)
+    trans = evaluate(fit.x,True)
+    residuals = (y-pred)/err
+    def expand(a):
+        out=np.full(valid.shape,np.nan); out[valid]=a; return out
+    def rms(mask):
+        return float(np.sqrt(np.mean(residuals[mask]**2))) if mask.any() else None
+    usable = trans>=.1
+    corrected=np.divide(y*scale,trans,out=np.full_like(y,np.nan),where=usable)
+    corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
+    return dict(parameters=fit.x, success=fit.success, nfev=fit.nfev, seconds=elapsed,
+                train_rms=rms(train), validation_rms=rms(hold), model=expand(pred*scale),
+                transmission=expand(trans), standardized_residual=expand(residuals),
+                corrected_flux=expand(corrected), corrected_sigma=expand(corrected_sigma))
