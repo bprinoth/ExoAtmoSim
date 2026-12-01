@@ -13,7 +13,7 @@ class Order:
     @property
     def valid(self):
         return (np.isfinite(self.wavelength_nm) & (self.wavelength_nm > 0)
-                & np.isfinite(self.flux) & np.isfinite(self.sigma) & (self.sigma > 0))
+                & np.isfinite(self.flux) & (self.flux != 0) & np.isfinite(self.sigma) & (self.sigma > 0))
 
 def read_orders(path):
     from astropy.io import fits
