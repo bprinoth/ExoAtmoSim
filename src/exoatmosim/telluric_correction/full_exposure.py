@@ -21,25 +21,30 @@ def coverage(order):
     w=w[np.isfinite(w)&(w>0)]
     return float(w.min()-.35),float(w.max()+.35)
 
-def find_library(directory,order,profile,grouped):
-    lo,hi=coverage(order)
-    candidates=[]
-    for path in directory.glob('*.h5'):
+def library_catalog(directory,profile):
+    """Read each library header once; never cache optical depth arrays here."""
+    catalog=[]
+    profile_id=digest(profile)
+    for path in sorted(directory.glob('*.h5')):
         with h5py.File(path,'r') as h:
             if h.attrs.get('schema')!=1:
                 continue
             meta=json.loads(h.attrs['metadata'])
-            if digest(meta.get('profile'))!=digest(profile):
-                continue
-            if meta.get('sampling')!=3000000:
+            if digest(meta.get('profile'))!=profile_id or meta.get('sampling')!=3000000:
                 continue
             bounds=meta.get('water_boundaries_km')
-            if (grouped and bounds!=[4.635]) or (not grouped and bounds is not None):
+            if bounds not in (None,[4.635]):
                 continue
             w=h['wavelength_nm']
-            # Existing benchmark coverage is sufficient for M2 (0.25 nm).
-            if w[0]<=lo+.1 and w[-1]>=hi-.1:
-                candidates.append((len(w),str(path),path))
+            catalog.append((len(w),str(path),path,float(w[0]),float(w[-1]),bounds is not None))
+    return tuple(catalog)
+
+def find_library(directory,order,profile,grouped,catalog=None):
+    lo,hi=coverage(order)
+    if catalog is None:
+        catalog=library_catalog(directory,profile)
+    candidates=[(n,label,path) for n,label,path,wlo,whi,is_grouped in catalog
+                if is_grouped==grouped and wlo<=lo+.1 and whi>=hi-.1]
     return min(candidates)[2] if candidates else None
 
 def prepare(orders,profile,directory):
@@ -79,13 +84,13 @@ def fit_unsaturated(order,wave,tau,*,fit_mask,cutoff=0.,**options):
         train=revised
     raise RuntimeError('Saturation selection did not stabilize')
 
-def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff=0.,continuum_model='C0',envelope_weight=.2,envelope_degree=4):
+def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff=0.,continuum_model='C0',envelope_weight=.2,envelope_degree=4,catalog=None):
     # Use the established benchmark, rather than pooling poorly identified
     # per-order columns. Unconstrained species retain their MIPAS values.
     order=next((o for o in orders if key(o)==reference),None)
     if order is None:
         raise ValueError(f'Reference segment {reference} not found')
-    library=find_library(directory,order,profile,True)
+    library=find_library(directory,order,profile,True,catalog=catalog)
     if library is None:
         raise FileNotFoundError('Missing reference library')
     lo,hi=coverage(order)
@@ -113,7 +118,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02,catalog=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -121,7 +126,9 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
     fit_cutoff=saturation_cutoff if fit_cutoff is None else fit_cutoff
     if not 0<=saturation_cutoff<=fit_cutoff<1:
         raise ValueError('Require 0 <= correction cutoff <= fit cutoff < 1')
-    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree) if shared else None
+    if catalog is None:
+        catalog=library_catalog(directory,profile)
+    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree,catalog=catalog) if shared else None
     if solution is not None:
         (output/'atmosphere_solution.json').write_text(json.dumps(solution,indent=2))
         print(json.dumps(solution,indent=2),flush=True)
