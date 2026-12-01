@@ -16,6 +16,7 @@ def main():
     p.add_argument('--segment', default='05_01')
     p.add_argument('--airmass', type=float, required=True)
     p.add_argument('--resolution', type=float, default=100000.)
+    p.add_argument('--min-stage',type=int,default=0,choices=range(5))
     p.add_argument('--max-stage',type=int,default=4,choices=range(5))
     p.add_argument('--line-center',type=float,action='append',default=[],help='Diagnostic line center in nm; repeat as needed')
     p.add_argument('--continuum-degree',type=int,default=1,choices=range(1,9))
@@ -24,6 +25,8 @@ def main():
     p.add_argument('--holdout', nargs=2, type=float, action='append', default=[],
                    metavar=('LO_NM','HI_NM'))
     a = p.parse_args()
+    if a.min_stage>a.max_stage:
+        p.error('--min-stage must not exceed --max-stage')
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -50,7 +53,7 @@ def main():
     train &= ~hold
     a.output.mkdir(parents=True,exist_ok=True)
     summary = []
-    for stage in range(a.max_stage+1):
+    for stage in range(a.min_stage,a.max_stage+1):
         result = fit_order(order,wave,tau,airmass=a.airmass,
                            resolution=a.resolution,stage=stage,
                            fit_mask=train,validation_mask=hold,continuum_degree=a.continuum_degree)
@@ -76,6 +79,22 @@ def main():
             m = hold&(tr>=lo)&(tr<hi)
             stats['validation_transmission_bins'].append(dict(lo=lo,hi=hi,n=int(m.sum()),
                  rms=float(np.sqrt(np.mean(r[m]**2))) if m.any() else None))
+        # Adjacent-pixel residual differences in near-transparent training regions.
+        # This is a diagnostic only: correlated noise or unresolved lines can bias it.
+        quiet = train & (tr >= .99)
+        adjacent = quiet[:-1] & quiet[1:]
+        diff = np.diff(order.flux-result['model'])
+        denom = np.hypot(order.sigma[:-1],order.sigma[1:])
+        d = diff[adjacent]/denom[adjacent]
+        stats['noise_diagnostic'] = dict(n_pairs=int(len(d)),
+            robust_adjacent_sigma=float(1.4826*np.median(np.abs(d-np.median(d)))) if len(d) else None,
+            transparent_rms=float(np.sqrt(np.mean(r[quiet]**2))) if quiet.any() else None)
+        if 'water_groups' in meta:
+            stats['water_groups'] = [dict(g, fitted_pwv_mm=g['reference_pwv_mm']*stats['columns'].get(g['name'],0.))
+                                     for g in meta['water_groups']]
+            stats['total_pwv_mm'] = sum(g['fitted_pwv_mm'] for g in stats['water_groups'])
+        elif 'H2O' in names and 'pwv_mm' in meta.get('profile',{}):
+            stats['total_pwv_mm'] = meta['profile']['pwv_mm']*stats['columns']['H2O']
         summary.append(stats)
         print(json.dumps(stats,indent=2),flush=True)
         np.savez_compressed(a.output/f'M{stage}.npz',wavelength_nm=w,flux=order.flux,
