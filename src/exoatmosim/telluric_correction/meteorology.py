@@ -18,9 +18,7 @@ def observation_time(fits_path):
     h = fits.getheader(fits_path)
     return Time(h['DATE-OBS'], scale='utc') + TimeDelta(float(h.get('EXPTIME',0))/2, format='sec')
 
-def retrieve(fits_path, directory):
-    import cdsapi
-    from astropy.time import Time
+def retrieve(fits_path, directory, nearest_hour=False):
     from datetime import timedelta
     stamp = observation_time(fits_path).to_datetime()
     hour = stamp.replace(minute=0,second=0,microsecond=0)
@@ -36,6 +34,9 @@ def retrieve(fits_path, directory):
         key = hashlib.sha256(json.dumps(request,sort_keys=True).encode()).hexdigest()[:16]
         target = directory/f'era5_{dt:%Y%m%dT%H}_{key}.nc'
         if not target.exists():
+            if nearest_hour:
+                continue
+            import cdsapi
             with tempfile.TemporaryDirectory(dir=directory) as tmp:
                 temp = Path(tmp)/'profile.nc'
                 cdsapi.Client().retrieve('reanalysis-era5-pressure-levels',request,str(temp))
@@ -43,6 +44,16 @@ def retrieve(fits_path, directory):
         else:
             print(f'Reusing {target}')
         paths.append(target)
+    if nearest_hour:
+        if not paths:
+            raise FileNotFoundError('No cached ERA5 profile for either bracketing hour; run without --nearest-hour to download')
+        from datetime import datetime
+        def timestamp(path):
+            return datetime.strptime(path.name.split('_')[1],'%Y%m%dT%H')
+        chosen = min(paths,key=lambda path:abs((timestamp(path)-stamp).total_seconds()))
+        offset = (timestamp(chosen)-stamp).total_seconds()
+        print(f'Using nearest cached ERA5 profile: {chosen}; offset {offset/60:+.2f} min; no CDS requests')
+        return [chosen],None
     return paths,(stamp-hour).total_seconds()/3600
 
 def read_column(path):
@@ -130,6 +141,7 @@ def main():
     p.add_argument('reference',type=Path)
     p.add_argument('output',type=Path)
     p.add_argument('--cache-dir',type=Path,required=True)
+    p.add_argument('--nearest-hour',action='store_true',help='Use nearest available cached bracketing hour only; never download')
     p.add_argument('--dz-km',type=float,default=1.)
     p.add_argument('--pressure-hpa',type=float,default=744.9)
     p.add_argument('--temperature-K',type=float,default=285.69)
@@ -137,16 +149,20 @@ def main():
     a=p.parse_args()
     if a.output.exists():
         raise FileExistsError(a.output)
-    files,f=retrieve(a.fits,a.cache_dir)
-    c0,c1=map(read_column,files)
-    if not np.array_equal(c0[0],c1[0]):
-        raise ValueError('ERA5 pressure levels differ')
-    column=[c0[0]]+[(1-f)*x+f*y for x,y in zip(c0[1:],c1[1:])]
+    files,f=retrieve(a.fits,a.cache_dir,nearest_hour=a.nearest_hour)
+    if len(files)==1:
+        column=read_column(files[0])
+    else:
+        c0,c1=map(read_column,files)
+        if not np.array_equal(c0[0],c1[0]):
+            raise ValueError('ERA5 pressure levels differ')
+        column=[c0[0]]+[(1-f)*x+f*y for x,y in zip(c0[1:],c1[1:])]
     profile=hybrid(a.reference,*column,dz_km=a.dz_km,pressure_hpa=a.pressure_hpa,
                    surface_temperature_K=a.temperature_K,pwv_mm=a.pwv_mm)
     profile.update(observation_utc=observation_time(a.fits).isot,
                    era5_files=[dict(path=str(x),sha256=hashlib.sha256(x.read_bytes()).hexdigest()) for x in files],
-                   era5_time_fraction=f)
+                   era5_time_fraction=f,
+                   era5_temporal_method='nearest_cached_hour' if a.nearest_hour else 'linear_interpolation')
     with a.output.open('x') as out:
         json.dump(profile,out,indent=2)
     print(f"Saved {len(profile['layers'])} layers; raw ERA5 hybrid PWV={profile['original_pwv_mm']:.3f} mm; normalized PWV={a.pwv_mm} mm")
