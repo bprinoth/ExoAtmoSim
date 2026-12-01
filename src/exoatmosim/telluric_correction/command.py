@@ -26,7 +26,9 @@ def add_arguments(p):
     p.add_argument('--profile',type=Path,help='Reuse an explicit existing atmosphere JSON')
     p.add_argument('--pressure-hpa',type=float)
     p.add_argument('--pwv-mm',type=float)
-    p.add_argument('--reference',help='Reference detector segment; defaults to D2_05_01 if present')
+    p.add_argument('--reference',default='adaptive',help='Adaptive molecular selection (default), or a fixed detector segment')
+    p.add_argument('--adaptive-iterations',type=int,default=4)
+    p.add_argument('--adaptive-tolerance',type=float,default=.02)
     p.add_argument('--min-order-fraction',type=float,default=.2)
     p.add_argument('--min-order-pixels',type=int,default=200)
     p.add_argument('--fit-min-transmission',type=float,default=.4)
@@ -107,9 +109,11 @@ def run(a):
                 old=extents[name]
                 lo,hi=min(lo,old[2]),max(hi,old[3])
             extents[name]=(o.detector,o.segment,lo,hi)
-    reference=a.reference or 'D2_05_01'
-    if reference not in extents:
-        raise ValueError('Default reference segment absent; supply --reference for this setting')
+    reference=a.reference
+    if reference=='adaptive' and (a.adaptive_iterations<2 or not 0<a.adaptive_tolerance<1):
+        raise ValueError('Invalid adaptive iteration settings')
+    if reference!='adaptive' and reference not in extents:
+        raise ValueError('Requested reference segment absent')
     union=[Order(d,s,np.array([lo,hi]),np.ones(2),np.ones(2))
            for d,s,lo,hi in extents.values()]
     catalog=library_catalog(libraries,profile)
@@ -147,5 +151,6 @@ def run(a):
     return night_main([str(a.input),'--target',a.planet,'--fits-target',fits_target,
         '--date',a.date,'--data-dir',str(a.data_dir),'--profile',str(profile_path),
         '--libraries',str(libraries),'--pattern',a.pattern,'--reference',reference,
+        '--adaptive-iterations',str(a.adaptive_iterations),'--adaptive-tolerance',str(a.adaptive_tolerance),
         '--min-order-fraction',str(a.min_order_fraction),'--min-order-pixels',str(a.min_order_pixels),
         '--fit-min-transmission',str(a.fit_min_transmission),'--saturation-cutoff',str(a.saturation_cutoff)])
