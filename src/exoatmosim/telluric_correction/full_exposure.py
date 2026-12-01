@@ -122,7 +122,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02,catalog=None):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02,catalog=None,adaptive_iterations=4,adaptive_tolerance=.02):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -132,10 +132,16 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
         raise ValueError('Require 0 <= correction cutoff <= fit cutoff < 1')
     if catalog is None:
         catalog=library_catalog(directory,profile)
-    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree,catalog=catalog) if shared else None
+    if shared and reference=='adaptive':
+        from .adaptive import solve
+        solution=solve(orders,profile,directory,airmass,exclude,fit_cutoff,
+                       continuum_model,envelope_weight,envelope_degree,catalog,
+                       max_iterations=adaptive_iterations,tolerance=adaptive_tolerance)
+    else:
+        solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree,catalog=catalog) if shared else None
     if solution is not None:
         (output/'atmosphere_solution.json').write_text(json.dumps(solution,indent=2))
-        print(json.dumps(solution,indent=2),flush=True)
+        print(json.dumps({k:v for k,v in solution.items() if k!='iterations'},indent=2),flush=True)
     summary=[]
     for order in orders:
         name=key(order)
