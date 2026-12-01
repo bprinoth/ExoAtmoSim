@@ -72,6 +72,27 @@ class GeneratorTests(unittest.TestCase):
         for key in ('RpRstar', 'aRstar', 'K'):
             self.assertTrue(math.isnan(params[key]))
 
+    def test_textual_missing_catalogue_values(self):
+        for missing in ('nan', ' NaN ', b'nan', '', '--', 'None', 'null'):
+            with self.subTest(missing=missing):
+                params = parameters_from_row({'pl_projobliq': missing,
+                                              'pl_orbeccen': missing,
+                                              'st_vsin': missing})
+                self.assertEqual(params['lampoo'], 0.0)
+                self.assertEqual(params['ecc'], 0.0)
+                self.assertEqual(params['omega'], 90.0)
+                self.assertEqual(params['vsini'], 1.0)
+
+    def test_numeric_catalogue_strings(self):
+        params = parameters_from_row({'pl_projobliq': '-15.0',
+                                      'pl_orbeccen': '0.3',
+                                      'pl_orblper': '210',
+                                      'st_spectype': 'M3V'})
+        self.assertEqual(params['lampoo'], -15.0)
+        self.assertEqual(params['ecc'], 0.3)
+        self.assertEqual(params['omega'], 210.0)
+        self.assertEqual(params['stellar_type'], 'M3V')
+
     def test_site_keys(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'site.conf'
