@@ -14,8 +14,8 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(cfg['fastchem_condensation'], 'False')
         self.assertEqual(cfg['rv_plot_extent'], '200')
         self.assertEqual(cfg['tellurics'], 'False')
-        self.assertEqual(cfg['pwv'], '2.5')
-        self.assertEqual(cfg['pwv_sigma'], '0.5')
+        self.assertEqual(cfg['pwv'], '2.0')
+        self.assertEqual(cfg['pwv_sigma'], '0.1')
         self.assertFalse(any(k.startswith('telfit_') for k in cfg))
         self.assertIn('Observing atmosphere and tellurics',
                       format_science_config({'P': 2.7}))

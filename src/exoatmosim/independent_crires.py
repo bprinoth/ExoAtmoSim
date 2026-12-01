@@ -253,25 +253,44 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
             'config_snapshot':'config','n_exposures':schedule.n_exposures,
             'backend':'VIOLA_NATIVE_PHOENIX_HDF5_ETC_V0.5'},indent=2)+'\n')
         return written
-    stellar_source = 'PHOENIX'
-    if cfg.get('stellar_source', 'PHOENIX').upper() != 'PHOENIX':
-        raise ValueError('Only PHOENIX stellar_source is supported')
+    stellar_source = str(cfg.get('stellar_source', 'PHOENIX')).upper()
+    if stellar_source not in ('PHOENIX', 'BLACKBODY'):
+        raise ValueError('stellar_source must be PHOENIX or blackbody')
+    if stellar_source == 'BLACKBODY' and instrument not in ('ANDES', 'ANDES_K'):
+        raise ValueError('Blackbody stellar_source is currently supported for ANDES/ANDES_K only')
+    if stellar_npz is not None and stellar_source == 'BLACKBODY':
+        raise ValueError('Choose either stellar_source blackbody or --stellar-npz, not both')
     if stellar_npz is None:
-        phoenix = PhoenixSpectrumProvider.from_config(cfg, config_path=config_path)
-        # Provider's normal wavelength crop ends at the instrument boundaries.
-        # Allow for Doppler motion and the finite convolution kernel BEFORE retrieval.
-        if phoenix.wavelength_min_um is not None:
-            phoenix = replace(phoenix,
-                              wavelength_min_um=max(0.001, phoenix.wavelength_min_um - 0.010),
-                              wavelength_max_um=phoenix.wavelength_max_um + 0.010)
-        stellar = phoenix.get_spectrum(Star.from_config(cfg))
+        if stellar_source == 'BLACKBODY':
+            from exoatmosim.stellar_spectra import blackbody_stellar_spectrum
+            from exoatmosim.instruments import load_instrument_orders
+            segments = load_instrument_orders(instrument)
+            lo = min(float(w[0]) for w in segments) - 10.
+            hi = max(float(w[-1]) for w in segments) + 10.
+            resolution_star = cfg.get_float('resolution')
+            if not np.isfinite(resolution_star) or resolution_star <= 0:
+                raise ValueError('Blackbody requires finite positive instrument resolution')
+            # At least 3 model points per resolution element, plus wavelength margins.
+            n = int(np.ceil(np.log(hi / lo) * resolution_star * 3)) + 1
+            if n > 5_000_000:
+                raise ValueError('Blackbody wavelength grid exceeds 5 million samples')
+            wave = np.exp(np.linspace(np.log(lo), np.log(hi), n))
+            stellar = blackbody_stellar_spectrum(cfg.get_float('Teff'), wave)
+        else:
+            phoenix = PhoenixSpectrumProvider.from_config(cfg, config_path=config_path)
+            # Provider's normal wavelength crop ends at instrument boundaries.
+            if phoenix.wavelength_min_um is not None:
+                phoenix = replace(phoenix,
+                                  wavelength_min_um=max(0.001, phoenix.wavelength_min_um - 0.010),
+                                  wavelength_max_um=phoenix.wavelength_max_um + 0.010)
+            stellar = phoenix.get_spectrum(Star.from_config(cfg))
         if stellar.wavelength_medium != 'air':
             raise ValueError('Instrument order grid requires an AIR-wavelength stellar spectrum; set air True in config')
         sw = stellar.wavelength_nm
         sf = stellar.flux_erg_s_cm2_nm
         with publication_style():
-            stellar.plot(diagnostic / 'stellar_phoenix.png')
-        print(f'Loaded PHOENIX stellar spectrum: {len(sw)} pixels ({sw[0]:.2f}–{sw[-1]:.2f} nm air)')
+            stellar.plot(diagnostic / f'stellar_{stellar_source.lower()}.png')
+        print(f'Loaded {stellar_source} stellar spectrum: {len(sw)} pixels ({sw[0]:.2f}–{sw[-1]:.2f} nm air)')
     else:
         with np.load(stellar_npz, allow_pickle=False) as star:
             sw = np.asarray(star['wavelength_nm'], float)
@@ -314,19 +333,54 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
     print(f'Stellar spectrum comparison: {stellar_diagnostic}')
     # Broaden the POSEIDON transmission to instrument resolution (without planetary rotation).
     pw, pf = broaden_spectrum(pw, pf, resolution=resolution)
-    use_snr = float(snr) if snr is not None else cfg.get_float('SNR', 100.0)
+    from exoatmosim.andes_etc import AndesETCGrid, spectrum_snr
+    etc_mode = instrument == 'ANDES' and str(cfg.get('noise_model', 'andes_etc')).lower() == 'andes_etc'
+    if instrument == 'ANDES' and str(cfg.get('noise_model', 'andes_etc')).lower() not in ('andes_etc', 'constant'):
+        raise ValueError('ANDES noise_model must be andes_etc or constant')
+    if etc_mode:
+        if snr is not None:
+            raise ValueError('ANDES ETC derives S/N from nine CSVs; do not pass --snr')
+        etc_grid = AndesETCGrid(config_path.parent / 'andes_etc')
+        if not np.isclose(schedule.duration_seconds, cfg.get_float('exposure_time')):
+            raise ValueError('ETC exposure_time must match the observation integration time')
+        exposure_airmass = np.asarray(conditions['airmass'], float)
+        def use_snr(index, wavelengths):
+            return spectrum_snr(etc_grid, wavelengths, exposure_airmass, resolution)
+        print('[ANDES ETC] Using 9 local CSVs; wavelength- and airmass-dependent S/N per resel')
+    else:
+        use_snr = float(snr) if snr is not None else cfg.get_float('SNR', 100.0)
     extra = {}
     if cfg.get_bool('tellurics', False):
         from exoatmosim.observing.telluric_grid import grid_transmission, resolve_grid_file
         from exoatmosim.observing.telluric_utils import plot_tellurics
         # Evaluate optical-depth interpolation at the instrument's native air-nm
         # sample wavelengths; no coarse 2000-point telluric sampling.
-        grid = np.unique(np.concatenate(orders))
+        telluric_wavelengths = np.unique(np.concatenate(orders))
         tw, transmission = grid_transmission(
-            schedule, grid, pwv_mm=np.asarray(conditions['pwv_mm'],float),
+            schedule, telluric_wavelengths, pwv_mm=np.asarray(conditions['pwv_mm'],float),
             grid_file=resolve_grid_file(cfg.get('observatory','paranal'), config_path=config_path))
         plot_tellurics(tw, transmission, schedule, diagnostic / 'telluric_transmission.png')
         extra = dict(telluric_wavelength_nm=tw, telluric_transmission=transmission)
+    if etc_mode:
+        # Some official ETC bins contain zero source electrons, notably in
+        # deep absorption/throughput gaps. A Gaussian sigma from SNR=0 is
+        # undefined. Exclude only those samples from the computational
+        # wavelength segments, without inventing a detection/noise floor.
+        masked_orders = []
+        removed = 0
+        for index, wavelengths in enumerate(orders):
+            predicted = use_snr(index, wavelengths)
+            valid = np.all(np.isfinite(predicted) & (predicted > 0), axis=0)
+            discarded = int(np.count_nonzero(~valid))
+            removed += discarded
+            if np.count_nonzero(valid) < 2:
+                raise ValueError(f'ANDES segment {index}: fewer than two '
+                                 'positive-ETC-SNR wavelengths remain')
+            masked_orders.append(wavelengths[valid])
+        orders = masked_orders
+        if removed:
+            print(f'[ANDES ETC] Excluded {removed} wavelength samples with '
+                  'zero ETC source S/N (all exposure airmasses checked).')
     results = simulate_orders(orders, sw, sf, pw, pf, rv_star, rv_planet,
                               weight, snr=use_snr, seed=seed,
                               stellar_observer_frame=False, **extra)
@@ -356,11 +410,14 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
                delimiter=',', comments='')
     run_manifest_path.write_text(json.dumps({
         'instrument': instrument, 'noise_seed': seed, 'config_sha256': cfg_digest,
-        'config_snapshot': 'config', 'n_exposures': schedule.n_exposures, 'constant_snr': use_snr,
+        'config_snapshot': 'config', 'n_exposures': schedule.n_exposures, 'noise_model': 'andes_etc' if etc_mode else 'constant',
+        'constant_snr': None if etc_mode else use_snr,
+        'etc_source': 'andes_etc' if etc_mode else None,
         'observer_frame_stellar_input': False,
     }, indent=2) + '\n')
     print(f'Stellar source: {stellar_source}')
-    print(f'Wrote {len(results)} {instrument} orders for {schedule.n_exposures} exposures, SNR={use_snr:g}')
+    snr_label = 'ETC-calibrated' if etc_mode else f'{use_snr:g}'
+    print(f'Wrote {len(results)} {instrument} orders for {schedule.n_exposures} exposures, SNR={snr_label}')
     print(f'Observation window: {schedule.window_hours:.3f} h ({schedule.mode})')
     print(f'Output: {out} ({len(written)} verified FITS files)')
     return written
