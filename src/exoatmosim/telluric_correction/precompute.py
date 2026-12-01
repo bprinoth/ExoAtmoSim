@@ -7,6 +7,7 @@ from .optical_depth import write_library
 
 def precompute(profile, output, lo, hi, sampling=3000000):
     import radis
+    from radis.misc.warning import EmptyDatabaseError
     if not 0 < lo < hi or sampling < 1000000:
         raise ValueError('Invalid wavelength range or sampling')
     layers = profile['layers']
@@ -18,6 +19,7 @@ def precompute(profile, output, lo, hi, sampling=3000000):
     # Work in wavenumber during line calculation; oversample the output grid.
     step = 1e7/hi/sampling/2
     tau = np.zeros((len(species),n))
+    empty_species = []
     for j,molecule in enumerate(species):
         for i,layer in enumerate(layers):
             p,t,l = (float(layer[k]) for k in ('pressure_bar','temperature_K','thickness_m'))
@@ -27,11 +29,19 @@ def precompute(profile, output, lo, hi, sampling=3000000):
             if q==0:
                 continue
             print(f'{molecule} layer {i+1}/{len(layers)}', flush=True)
-            spec = radis.calc_spectrum(wmin=1e7/hi-1, wmax=1e7/lo+1,
-                wunit='cm-1', species=molecule, isotope='all',
-                pressure=p, Tgas=t, mole_fraction=q, path_length=l*100,
-                databank='hitran', diluent='air', medium='vacuum',
-                wstep=step, cutoff=0, truncation=25, neighbour_lines=25)
+            try:
+                spec = radis.calc_spectrum(wmin=1e7/hi-1, wmax=1e7/lo+1,
+                    wunit='cm-1', species=molecule, isotope='all',
+                    pressure=p, Tgas=t, mole_fraction=q, path_length=l*100,
+                    databank='hitran', diluent='air', medium='vacuum',
+                    wstep=step, cutoff=0, truncation=25, neighbour_lines=25)
+            except EmptyDatabaseError as exc:
+                # Only handle the explicit no-lines-in-range case, not failed downloads.
+                if 'has no lines on range' not in str(exc) or i > 0 and np.any(tau[j]):
+                    raise
+                print(f'{molecule}: {exc}; zero optical depth for this library range', flush=True)
+                empty_species.append(molecule)
+                break
             wn,k = spec.get('abscoeff', wunit='cm-1', Iunit='cm-1')
             idx=np.argsort(wn)
             target=1e7/wave
@@ -44,7 +54,7 @@ def precompute(profile, output, lo, hi, sampling=3000000):
     write_library(output,wave,species,tau,dict(medium='vacuum',frame='topocentric',
         geometry='vertical slabs',profile=profile,radis_version=radis.__version__,
         databank='hitran',sampling=sampling,wavenumber_step_cm=step,
-        truncation_cm=25,cutoff=0))
+        truncation_cm=25,cutoff=0,empty_species=empty_species))
     
 def main():
     p=argparse.ArgumentParser(description=__doc__)
