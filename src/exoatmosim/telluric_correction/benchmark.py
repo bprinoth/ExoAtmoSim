@@ -16,6 +16,7 @@ def main():
     p.add_argument('--segment', default='05_01')
     p.add_argument('--airmass', type=float, required=True)
     p.add_argument('--resolution', type=float, default=100000.)
+    p.add_argument('--continuum-degree',type=int,default=1,choices=range(1,9))
     p.add_argument('--exclude', nargs=2, type=float, action='append', default=[],
                    metavar=('LO_NM','HI_NM'))
     p.add_argument('--holdout', nargs=2, type=float, action='append', default=[],
@@ -50,19 +51,25 @@ def main():
     for stage in range(3):
         result = fit_order(order,wave,tau,airmass=a.airmass,
                            resolution=a.resolution,stage=stage,
-                           fit_mask=train,validation_mask=hold)
+                           fit_mask=train,validation_mask=hold,continuum_degree=a.continuum_degree)
         n = len(names)
         par = result['parameters']
         stats = {k:result[k] for k in ('success','nfev','seconds','train_rms','validation_rms')}
-        stats.update(stage=stage,columns=dict(zip(names,par[:n].tolist())),
+        stats.update(stage=stage,continuum_degree=a.continuum_degree,columns=dict(zip(names,par[:n].tolist())),
                      shift_kms=float(par[n+2]) if stage>=1 else 0.,
                      resolution=float(par[n+3]*100000) if stage>=2 else a.resolution)
         tr = result['transmission']
         r = result['standardized_residual']
         stats['transmission_bins'] = []
+        stats['n_train'] = int(train.sum())
+        stats['n_validation'] = int(hold.sum())
+        stats['validation_transmission_bins'] = []
         for lo,hi in zip([0,.1,.3,.5,.7,.9],[.1,.3,.5,.7,.9,1.00001]):
             m = train&(tr>=lo)&(tr<hi)
             stats['transmission_bins'].append(dict(lo=lo,hi=hi,n=int(m.sum()),
+                 rms=float(np.sqrt(np.mean(r[m]**2))) if m.any() else None))
+            m = hold&(tr>=lo)&(tr<hi)
+            stats['validation_transmission_bins'].append(dict(lo=lo,hi=hi,n=int(m.sum()),
                  rms=float(np.sqrt(np.mean(r[m]**2))) if m.any() else None))
         summary.append(stats)
         print(json.dumps(stats,indent=2),flush=True)
@@ -77,6 +84,8 @@ def main():
         ax[0].legend()
         ax[0].set_ylabel('Relative flux')
         ax[1].plot(w[valid],result['corrected_flux'][valid]/norm,lw=.7)
+        ax[1].plot(w[valid],result['continuum'][valid]/norm,lw=.8,label='Fitted continuum')
+        ax[1].legend()
         ax[1].set_ylabel('Corrected flux')
         ax[2].plot(w[valid],r[valid],lw=.65)
         ax[2].axhspan(-1,1,alpha=.15,color='gray')
