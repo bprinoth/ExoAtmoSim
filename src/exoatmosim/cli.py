@@ -57,10 +57,18 @@ def main(argv=None):
                          help='Constant S/N for non-VIOLA; VIOLA uses ETC-derived electron noise')
     observe.add_argument('--stellar-npz', type=Path)
     observe.add_argument('--overwrite', action='store_true')
+    tellcorr = sub.add_parser('tellcorr', add_help=False, help='Correct real extracted CRIRES+ observations')
     args, remaining = parser.parse_known_args(argv)
     if args.command == 'simulate':
         from .full_crires import main as full_main
         return full_main(remaining)
+    if args.command == 'tellcorr':
+        from .telluric_correction.command import add_arguments, run
+        local = argparse.ArgumentParser(prog='exoatmosim tellcorr')
+        add_arguments(local)
+        result = run(local.parse_args(remaining))
+        print(f'[SUCCESS] tellcorr: {result}')
+        return 0
     if remaining:
         parser.error('unrecognized arguments: ' + ' '.join(remaining))
     from . import workflow
