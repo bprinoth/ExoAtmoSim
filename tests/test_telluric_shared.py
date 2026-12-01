@@ -8,7 +8,7 @@ class SharedAtmosphereTests(unittest.TestCase):
         wave=np.exp(np.linspace(np.log(2159.5),np.log(2164.5),8000))
         w=np.linspace(2160,2164,600)
         tau=np.array([.08+.15*np.exp(-.5*((wave-2162)/.025)**2)])
-        flux=np.exp(-1.5*1.2*np.interp(w,wave,tau))
+        flux=np.exp(-1.5*1.2*np.interp(w,wave,tau[0]))
         order=Order(2,'05_01',w,flux,np.full_like(w,.005))
         result=fit_order(order,wave,tau,airmass=1.5,stage=2,
                          fixed_columns=[1.2],adaptive_anchors=True,
