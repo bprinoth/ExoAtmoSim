@@ -102,6 +102,10 @@ def parameters_from_row(row: Any, *, resolution: int = 300_000,
     vsys = val('st_radv', u.km / u.s)
     if not math.isfinite(vsys):
         vsys = 0.0  # Preserved legacy default
+    # Adopt a circular orbit when eccentricity is unavailable. For circular
+    # orbits the argument of periastron is undefined; use 90 degrees.
+    ecc = val('pl_orbeccen', default=0.0)
+    omega = 90.0 if ecc == 0.0 else val('pl_orblper')
     duration = val('pl_trandur')
     return {
         'P': val('pl_orbper'), 'a': val('pl_orbsmax'), 'aRstar': val('pl_ratdor'),
@@ -109,14 +113,14 @@ def parameters_from_row(row: Any, *, resolution: int = 300_000,
         'vsini': val('st_vsin', u.km / u.s), 'RpRstar': val('pl_ratror'),
         'vsys': vsys, 'inclination': val('pl_orbincl'), 'Tc': val('pl_tranmid'),
         'Tp': val('pl_orbtper'), 'T14': duration, 'RA': ra_text, 'DEC': dec_text,
-        'Teq': val('pl_eqt'), 'Teff': val('st_teff'), 'ecc': val('pl_orbeccen'),
-        'impact': val('pl_imppar'), 'omega': val('pl_orblper'),
+        'Teq': val('pl_eqt'), 'Teff': val('st_teff'), 'ecc': ecc,
+        'impact': val('pl_imppar'), 'omega': omega,
         'Rs': val('st_rad'), 'Ms': val('st_mass'), 'logg': val('st_logg'),
         'metallicity': val('st_met'),
         'stellar_type': str(val('st_spectype', default='nan') or 'nan').strip() or 'nan',
         'Hmag': val('sy_hmag'), 'Kmag': val('sy_kmag'), 'Jmag': val('sy_jmag'),
         'Gyr_age': val('st_age'), 'loggp': loggp,
-        'lampoo': val('pl_projobliq'), 'resolution': resolution,
+        'lampoo': val('pl_projobliq', default=0.0), 'resolution': resolution,
         'observatory': 'paranal', 'air': air,
         'transit_flag': _flag(row, 'tran_flag'),
         'lat': -24.6276, 'long': -70.4051, 'elev': 2635,
