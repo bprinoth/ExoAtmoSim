@@ -11,7 +11,8 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
               fit_mask=None, validation_mask=None, initial_columns=None, continuum_degree=1,
               spline_spacing_nm=None, spline_penalty=30., fixed_columns=None,
               column_bounds=None, adaptive_anchors=False, robust=False,
-              resolution_bounds=(50000.,150000.), fit_min_transmission=0.):
+              resolution_bounds=(50000.,150000.), fit_min_transmission=0., continuum_model='C0', envelope_weight=.2,
+              envelope_degree=4):
     """Fit vertical column multipliers, smooth continuum, shift and Gaussian R.
 
     The library must use a uniform log wavelength grid, with padding.
@@ -29,6 +30,12 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         raise ValueError('Invalid fit settings')
     if not isinstance(continuum_degree, int) or not 1 <= continuum_degree <= 8:
         raise ValueError('continuum_degree must be an integer from 1 to 8')
+    if continuum_model not in ('C0','C1','C2'):
+        raise ValueError('Unknown continuum model')
+    if continuum_model!='C0' and spline_spacing_nm is None:
+        raise ValueError('C1/C2 require alternating continuum fitting')
+    if not 0<envelope_weight<=1 or not 1<=envelope_degree<=8:
+        raise ValueError('Invalid envelope settings')
     valid = order.valid
     train = valid.copy() if fit_mask is None else valid & np.asarray(fit_mask,bool)
     hold = np.zeros_like(valid) if validation_mask is None else valid & np.asarray(validation_mask,bool)
@@ -101,8 +108,19 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         interior = np.arange(lo+spline_spacing_nm,hi,spline_spacing_nm)
         knots = np.r_[np.repeat(lo,4),interior,np.repeat(hi,4)]
         spline_basis = BSpline.design_matrix(np.clip(wave,lo,hi),knots,3).toarray()
+        if continuum_model=='C2':
+            # A global degree-d polynomial in Bernstein form. The basis spans
+            # exactly the same space as degree-d Chebyshev polynomials, with
+            # positive coefficients guaranteeing a positive continuum.
+            from scipy.special import comb
+            u=np.clip((x-x[0])/(x[-1]-x[0]),0,1)
+            spline_basis=np.column_stack([comb(envelope_degree,k)*u**k*
+                         (1-u)**(envelope_degree-k) for k in range(envelope_degree+1)])
         spline = np.ones(spline_basis.shape[1])
         roughness = np.diff(np.eye(len(spline)),n=2,axis=0)
+        if continuum_model=='C2':
+            # No additional curvature penalty for a low-degree global model.
+            roughness=np.zeros((0,len(spline)))
         # Fix unused polynomial parameters by omitting them from optimization.
         free = np.r_[np.arange(n) if fixed_columns is None else np.array([],int),np.arange(n+2,extra_start)]
     def evaluate(p, transmission_only=False, optical_depth=None, continuum_override=None):
@@ -169,7 +187,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         if anchors.sum() < 3*len(spline):
             raise ValueError('Too few transparent continuum anchors; increase knot spacing')
         nfev_total = 0
-        for iteration in range(12 if adaptive_anchors else 8):
+        for iteration in range(20 if continuum_model!='C0' else (12 if adaptive_anchors else 8)):
             previous = p.copy()
             old_spline = spline.copy()
             design = np.column_stack([evaluate(p, continuum_override=b)
@@ -177,9 +195,16 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
             A = design[anchors]/err[anchors,None]
             b = y[anchors]/err[anchors]
             # Robust anchor regression; downweight unidentified stellar features.
-            for _ in range(4):
+            for _ in range(8 if continuum_model!='C0' else 4):
                 dev = A@spline-b
                 weight = np.sqrt(np.minimum(1.,3./np.maximum(np.abs(dev),1e-12)))
+                if continuum_model in ('C1','C2'):
+                    # dev > 0 means the model is brighter than observation.
+                    # Downweight only negative observed residuals beyond 2 sigma;
+                    # retain symmetric weights near the photon-noise floor.
+                    # Positive outliers still have ordinary Huber protection.
+                    asym=1.-(1.-envelope_weight)*np.clip((dev-2.)/3.,0.,1.)
+                    weight*=np.sqrt(asym)
                 sf = lsq_linear(np.vstack((weight[:,None]*A,spline_penalty*roughness)),
                                 np.r_[weight*b,np.zeros(len(roughness))],bounds=(.05,5.))
                 if not sf.success:
@@ -211,7 +236,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     corrected=np.divide(y*scale,trans,out=np.full_like(y,np.nan),where=usable)
     corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
     species_transmission = np.array([expand(evaluate(fit.x,True,optical_depth=fit.x[i]*tau[i])) for i in range(n)])
-    return dict(fit_train_mask=np.nan_to_num(expand(train.astype(float)),nan=0.).astype(bool),anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
+    return dict(continuum_model=continuum_model,continuum_basis_degree=envelope_degree if continuum_model=='C2' else 3,fit_train_mask=np.nan_to_num(expand(train.astype(float)),nan=0.).astype(bool),anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
                 spline_coefficients=np.array([]) if spline is None else spline,
                 continuum_anchor_mask=expand(anchors.astype(float)) if spline is not None else np.zeros(valid.shape), stretch_kms=float(fit.x[n+4]) if stage>=3 else 0.,
                 lsf_wing_fraction=float(fit.x[n+5]) if stage>=4 else 0.,
