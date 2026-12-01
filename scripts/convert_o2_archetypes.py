@@ -21,9 +21,8 @@ def prepare(source: Path) -> dict[str, str]:
     order = np.argsort(p)
     p, t = p[order], t[order]
     bulk = list(po["bulk_species"])
-    names = bulk + list(po["param_species"])
-    if len(bulk) != 1 or len(names) != len(set(names)):
-        raise ValueError(f"{source}: expected one bulk species and unique species")
+    if not bulk or len(bulk) != len(set(bulk)):
+        raise ValueError(f"{source}: expected unique bulk species")
     vmr = {}
     for name, values in profile["vmr"].items():
         a = np.asarray(values, dtype=float)
@@ -34,14 +33,8 @@ def prepare(source: Path) -> dict[str, str]:
         raise ValueError(f"{source}: original VMRs do not sum to unity")
     if any(n not in vmr for n in bulk):
         raise ValueError(f"{source}: missing bulk species")
-    omitted = sorted(set(vmr) - set(names))
-    x = np.array([vmr.get(n, np.zeros_like(p)) for n in names])
-    x[0] += 1 - x.sum(axis=0)
-    if np.any(x < 0) or np.any(x > 1 + 1e-12):
-        raise ValueError(f"{source}: invalid redistributed VMRs")
-    x = np.minimum(x, 1)
-    if not np.allclose(x.sum(axis=0), 1, atol=1e-12, rtol=0):
-        raise ValueError(f"{source}: invalid redistributed normalization")
+    names = list(vmr)
+    x = np.array([vmr[n] for n in names])
     if not np.isclose(p[-1], po["P_surf_bar"], rtol=1e-8, atol=0):
         raise ValueError(f"{source}: pressure grid does not reach surface")
     if not np.isclose(po["P_ref_bar"], po["P_surf_bar"], rtol=1e-8, atol=0):
@@ -73,7 +66,7 @@ def prepare(source: Path) -> dict[str, str]:
             raise ValueError(f"{source}: nonfinite config value {key}")
     return {
         tp_name: provenance + "# Temperature [K], pressure [bar]\n" + rows(np.column_stack((t, p))),
-        ab_name: provenance + f"# Residual including {', '.join(omitted) or 'no omitted species'} assigned to {bulk[0]}\n"
+        ab_name: provenance + "# All original species retained without redistribution or renormalisation\n"
         + "# Linear VMR; pressure [bar]\npressure " + " ".join(names) + "\n" + rows(np.column_stack((p, x.T))),
         stem + "_config": provenance + "# Atmospheric config fragment; paths relative to this directory.\n"
         + "# Solid surface required; backend surface support not enabled by this converter.\n"
