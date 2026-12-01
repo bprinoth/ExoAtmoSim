@@ -426,10 +426,10 @@ The converter accepts the extracted root or its archetypes subdirectory.
 Use `--model E` for one model, and `--overwrite` to replace existing outputs.
 Each archetype directory contains a temperature-pressure table, linear VMR
 table and atmospheric config fragment. The original pressure grid and
-condensation-dependent profiles are retained. As in the supplied POSEIDON
-helper, all species omitted from the source's recommended POSEIDON species
-list (including trace gases, not only unsupported species) are assigned to
-the first bulk species; the omitted names are recorded in the abundance header.
+condensation-dependent profiles are retained, including every original species
+and its linear VMR. No species are removed, redistributed or renormalised.
+Opacity availability must be handled separately by the radiative-transfer
+backend; a converted table is not necessarily directly usable by POSEIDON.
 
 The fragment uses the rocky surface radius (Jupiter radii), planetary mass
 (Jupiter masses), and surface reference pressure (bar). Profile paths are
