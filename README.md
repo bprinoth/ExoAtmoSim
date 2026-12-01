@@ -412,3 +412,33 @@ experiment; unlike PHOENIX it contains **no photospheric absorption lines**.
 The ETC noise predictions remain those exported for the selected source
 properties and are **not recalculated** to reflect the blackbody spectrum.
 Blackbody is supported for ANDES and ANDES_K observation backends only.
+
+
+### External O2 archetype profiles (experimental)
+
+Extract the supplied VIOLA O2 archetype archive outside the repository, then run:
+
+```bash
+python scripts/convert_o2_archetypes.py --input /path/to/VIOLA_O2_archetypes --output /path/to/o2_archetypes
+```
+
+The converter accepts the extracted root or its archetypes subdirectory.
+Use `--model E` for one model, and `--overwrite` to replace existing outputs.
+Each archetype directory contains a temperature-pressure table, linear VMR
+table and atmospheric config fragment. The original pressure grid and
+condensation-dependent profiles are retained. As in the supplied POSEIDON
+helper, all species omitted from the source's recommended POSEIDON species
+list (including trace gases, not only unsupported species) are assigned to
+the first bulk species; the omitted names are recorded in the abundance header.
+
+The fragment uses the rocky surface radius (Jupiter radii), planetary mass
+(Jupiter masses), and surface reference pressure (bar). Profile paths are
+relative to the fragment directory; adjust them when copying settings to an
+instrument configuration. No observing parameters or unknown stellar rotation,
+magnitudes or transit geometry are invented. The fragment is not a complete
+observing configuration.
+
+This conversion does not enable POSEIDON's solid-surface treatment or validate
+opacity coverage at high pressure, hydrostatic structure or bulk-species
+templates. These must be checked before interpreting spectra scientifically.
+The original model archive is not bundled.
