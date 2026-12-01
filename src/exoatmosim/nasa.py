@@ -63,6 +63,15 @@ def _value(row: Any, key: str, unit: Any = None, default: Any = math.nan) -> Any
         return default
     if isinstance(value, bytes):
         value = value.decode('utf-8')
+    if isinstance(value, str):
+        value = value.strip()
+        if value.lower() in ('', 'nan', 'none', 'null', '--'):
+            return default
+        # Numeric catalogue columns can arrive as strings.
+        try:
+            value = float(value)
+        except ValueError:
+            return value
     if isinstance(value, (int, float, np.number)):
         value = float(value)
         return value if math.isfinite(value) else default
