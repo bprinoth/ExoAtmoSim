@@ -9,7 +9,9 @@ C = 299792.458
 
 def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
               fit_mask=None, validation_mask=None, initial_columns=None, continuum_degree=1,
-              spline_spacing_nm=None, spline_penalty=30.):
+              spline_spacing_nm=None, spline_penalty=30., fixed_columns=None,
+              column_bounds=None, adaptive_anchors=False, robust=False,
+              resolution_bounds=(50000.,150000.)):
     """Fit vertical column multipliers, smooth continuum, shift and Gaussian R.
 
     The library must use a uniform log wavelength grid, with padding.
@@ -56,13 +58,23 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     y, err = y/scale, err/scale
     z = (x-w.mean())/np.ptp(w)
     columns = np.ones(n) if initial_columns is None else np.asarray(initial_columns,float)
+    if fixed_columns is not None:
+        columns = np.asarray(fixed_columns,float)
+    if columns.shape != (n,) or not np.all(np.isfinite(columns)) or np.any(columns<0):
+        raise ValueError('Invalid column scales')
     p0 = np.r_[columns, 1., 0.]
     lower = np.r_[np.zeros(n), .01, -2.]
     upper = np.r_[np.full(n,30.), 10., 2.]
+    if column_bounds is not None:
+        lower[:n], upper[:n] = column_bounds
+        if np.any(lower[:n]<0) or np.any(lower[:n]>=upper[:n]):
+            raise ValueError('Invalid column bounds')
+    if fixed_columns is not None and spline_spacing_nm is None:
+        raise ValueError('Fixed columns require spline continuum')
     if stage>=1:
         p0=np.r_[p0,0.]; lower=np.r_[lower,-5.]; upper=np.r_[upper,5.]
     if stage>=2:
-        p0=np.r_[p0,resolution/100000]; lower=np.r_[lower,.5]; upper=np.r_[upper,1.5]
+        p0=np.r_[p0,resolution/100000]; lower=np.r_[lower,resolution_bounds[0]/100000]; upper=np.r_[upper,resolution_bounds[1]/100000]
     if stage>=3:
         # Velocity difference between the two ends of the order (km/s).
         p0=np.r_[p0,0.]; lower=np.r_[lower,-2.]; upper=np.r_[upper,2.]
@@ -92,7 +104,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         spline = np.ones(spline_basis.shape[1])
         roughness = np.diff(np.eye(len(spline)),n=2,axis=0)
         # Fix unused polynomial parameters by omitting them from optimization.
-        free = np.r_[np.arange(n),np.arange(n+2,extra_start)]
+        free = np.r_[np.arange(n) if fixed_columns is None else np.array([],int),np.arange(n+2,extra_start)]
     def evaluate(p, transmission_only=False, optical_depth=None, continuum_override=None):
         shift = p[n+2]/C if stage>=1 else 0.
         R = p[n+3]*100000 if stage>=2 else resolution
@@ -118,16 +130,32 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         return (np.diff(np.interp(mapped,x,integral))/np.diff(mapped))[good]
     def residual(p):
         return ((evaluate(p)-y)/err)[train]
+    loss = 'soft_l1' if robust else 'linear'
+    anchor_threshold = .99
+    outer_converged = False
     start = perf_counter()
     if spline is None:
-        fit = least_squares(residual,p0,bounds=(lower,upper),x_scale='jac',max_nfev=200)
+        fit = least_squares(residual,p0,bounds=(lower,upper),x_scale='jac',max_nfev=200,loss=loss,f_scale=3.)
     else:
         p = p0.copy()
-        anchors = train & (evaluate(p,True) >= .99)
+        reference = evaluate(p,True)
+        anchors = train & (reference >= .99)
+        if adaptive_anchors:
+            # Require support across the segment, not just a cluster of clear pixels.
+            pixel_w = np.exp(w[good])
+            bins = np.linspace(pixel_w.min(),pixel_w.max(),max(2,len(spline)-2)+1)
+            for threshold in (.99,.97,.95,.9,.8,.7,.5,.3,.2):
+                anchors = train & (reference >= threshold)
+                anchor_threshold = threshold
+                counts = np.histogram(pixel_w[anchors],bins=bins)[0]
+                if anchors.sum() >= 3*len(spline) and np.all(counts>=3):
+                    break
+            else:
+                raise ValueError('Insufficient distributed continuum anchors even at T=0.2')
         if anchors.sum() < 3*len(spline):
             raise ValueError('Too few transparent continuum anchors; increase knot spacing')
         nfev_total = 0
-        for iteration in range(8):
+        for iteration in range(12 if adaptive_anchors else 8):
             previous = p.copy()
             old_spline = spline.copy()
             design = np.column_stack([evaluate(p, continuum_override=b)
@@ -152,6 +180,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
             p = unpack(fit.x)
             nfev_total += fit.nfev
             if np.max(np.abs(p-previous))<1e-5 and np.max(np.abs(spline-old_spline))<1e-5:
+                outer_converged = True
                 break
         fit.x = p
         fit.nfev = nfev_total
@@ -168,7 +197,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     corrected=np.divide(y*scale,trans,out=np.full_like(y,np.nan),where=usable)
     corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
     species_transmission = np.array([expand(evaluate(fit.x,True,optical_depth=fit.x[i]*tau[i])) for i in range(n)])
-    return dict(parameters=fit.x, species_transmission=species_transmission,
+    return dict(anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
                 spline_coefficients=np.array([]) if spline is None else spline,
                 continuum_anchor_mask=expand(anchors.astype(float)) if spline is not None else np.zeros(valid.shape), stretch_kms=float(fit.x[n+4]) if stage>=3 else 0.,
                 lsf_wing_fraction=float(fit.x[n+5]) if stage>=4 else 0.,
