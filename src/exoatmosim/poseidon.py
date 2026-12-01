@@ -318,7 +318,10 @@ class PoseidonTransmissionModel:
         model = define_model(name, list(bulk), param_species, PT_profile='file_read',
                              X_profile='file_read', cloud_model='cloud-free', radius_unit='R_J')
         validate_hminus_continuum(model, composition.mixing_ratios)
-        order = param_species + list(bulk)
+        # file_read X_input follows the backend's chemical_species ordering.
+        order = list(model['chemical_species'])
+        if len(order) != len(composition.mixing_ratios) or set(order) != set(composition.mixing_ratios):
+            raise RuntimeError('POSEIDON chemical species do not match supplied composition')
         # The legacy script reverses ascending-pressure arrays before make_atmosphere.
         p = atmosphere.pressure_bar[::-1]
         t = atmosphere.temperature_k[::-1]
@@ -346,9 +349,10 @@ class PoseidonTransmissionModel:
             raise ValueError('Select either opacity_species or template_species')
         requested = ((opacity_species,) if opacity_species is not None else
                      tuple(template_species or ()))
-        if any(species in bulk or species not in param_species for species in requested):
-            raise ValueError('Template opacity species must be non-bulk gases in '
-                             'the complete atmosphere')
+        if any(species not in composition.mixing_ratios for species in requested):
+            raise ValueError('Template opacity species must be present in the complete atmosphere')
+        if any(species not in model['active_species'] for species in requested):
+            raise ValueError('Template opacity species must have active line opacity in POSEIDON')
         if len(set(requested)) != len(requested):
             raise ValueError('Template species must be unique')
 
