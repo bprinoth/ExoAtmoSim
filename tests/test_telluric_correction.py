@@ -36,3 +36,38 @@ class TelluricTests(unittest.TestCase):
             ww, names, tt, metadata = read_library(p,2159,2173)
             self.assertEqual(names,['H2O','CO2'])
             np.testing.assert_array_equal(tt,tau[:,np.searchsorted(w,ww)])
+
+    def test_wavelength_stretch_and_lsf(self):
+        x = np.linspace(np.log(2158), np.log(2174), 24001)
+        wave = np.exp(x)
+        tau = np.array([sum(np.exp(-.5*((x-np.log(center))/0.000002)**2)
+                            for center in (2160,2161,2163,2165,2167,2169,2171,2172))])
+        pixels = x[1000:-1000:10]
+        edges = np.r_[pixels[0]-(pixels[1]-pixels[0])/2,
+                      (pixels[1:]+pixels[:-1])/2,
+                      pixels[-1]+(pixels[-1]-pixels[-2])/2]
+        t = np.exp(-2*tau[0])
+        dx = np.diff(x).mean()
+        sig = 1/(2.35482*100000)
+        core = gaussian_filter1d(t,sig/dx,truncate=5.)
+        wing = gaussian_filter1d(t,1.8*sig/dx,truncate=5.)
+        fraction, asymmetry = .25, 1.0
+        offset = asymmetry*sig
+        blurred = ((1-fraction)*np.interp(x+fraction*offset,x,core)
+                   + fraction*np.interp(x-(1-fraction)*offset,x,wing))
+        integral = np.r_[0.,np.cumsum((blurred[1:]+blurred[:-1])*dx/2)]
+        mapped = edges-(.2+1.5*(edges-pixels.mean())/np.ptp(pixels))/299792.458
+        flux = np.diff(np.interp(mapped,x,integral))/np.diff(mapped)
+        sigma = np.full_like(flux,.0005)
+        order = Order(2,'05_01',np.exp(pixels),flux,sigma)
+        hold = (order.wavelength_nm>2168.8)&(order.wavelength_nm<2169.2)
+        results = [fit_order(order,wave,tau,airmass=2,stage=s,
+                             fit_mask=~hold,validation_mask=hold)
+                   for s in (2,3,4)]
+        self.assertTrue(results[-1]['success'])
+        self.assertLess(results[1]['train_rms'],results[0]['train_rms'])
+        self.assertLess(results[2]['validation_rms'],results[1]['validation_rms'])
+        self.assertAlmostEqual(results[2]['stretch_kms'],1.5,delta=.1)
+        self.assertAlmostEqual(results[2]['lsf_wing_fraction'],fraction,delta=.05)
+        self.assertAlmostEqual(results[2]['lsf_asymmetry_sigma'],asymmetry,delta=.15)
+        self.assertLess(results[2]['train_rms'],.1)
