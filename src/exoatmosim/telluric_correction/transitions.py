@@ -14,9 +14,10 @@ FIELDS=('wav','int','iso','El','airbrd','selbrd','Tdpair','Pshft')
 
 def local_paths(molecule,config):
     d=json.loads(Path(config).read_text())
-    entry=d.get('HITRAN-'+molecule)
+    registry=d.get('database',d)
+    entry=registry.get('HITRAN-'+molecule)
     if entry is None:
-        raise ValueError(f'HITRAN-{molecule} not registered; supply --database explicitly')
+        raise ValueError(f'HITRAN-{molecule} not registered in {config}; available entries: {sorted(registry)}; supply --database explicitly')
     paths=entry['path']
     return [Path(p).expanduser() for p in ([paths] if isinstance(paths,str) else paths)]
 
