@@ -118,6 +118,11 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(params['omega'], 90.0)
         self.assertEqual(_value({'x': np.array(float('nan'))}, 'x', default=7), 7)
 
+    def test_default_observation_cadence(self):
+        params = parameters_from_row({})
+        self.assertEqual(params['readout'], 5)
+        self.assertEqual(params['exposure_time'], 100)
+
     def test_site_keys(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'site.conf'
