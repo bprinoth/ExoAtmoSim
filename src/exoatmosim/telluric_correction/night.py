@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from .full_exposure import fit_exposure, find_library, library_catalog, key
 from .io import read_orders
+from .conditions import exposure_conditions
 
 def metadata(path):
     from astropy.io import fits
@@ -21,7 +22,9 @@ def metadata(path):
     exposure=float(h['EXPTIME'])
     start=Time(h['DATE-OBS'],scale='utc')
     mid=start+TimeDelta(exposure/2,format='sec')
-    airmass=.5*(float(h['ESO TEL AIRM START'])+float(h['ESO TEL AIRM END']))
+    airmass=exposure_conditions(h)['airmass']
+    if airmass is None:
+        raise ValueError(f'Missing valid measured airmass in {path.name}')
     if not np.isfinite([exposure,airmass]).all() or exposure<=0 or airmass<1:
         raise ValueError(f'Invalid exposure metadata in {path.name}')
     loc=EarthLocation.from_geodetic(float(h['ESO TEL GEOLON'])*u.deg,
