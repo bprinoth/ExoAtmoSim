@@ -46,6 +46,32 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(params['ecc'], 0.3)
         self.assertEqual(params['omega'], 210.0)
 
+    def test_missing_derived_parameters(self):
+        row = {'pl_radj': 1.0, 'pl_bmassj': 1.0, 'st_rad': 1.0,
+               'st_mass': 1.0, 'pl_orbper': 365.25, 'pl_orbsmax': 1.0,
+               'pl_orbincl': 90.0, 'pl_orbeccen': 0.0}
+        for missing in ({}, dict.fromkeys(('pl_ratror', 'pl_ratdor', 'pl_rvamp', 'st_vsin'), float('nan'))):
+            with self.subTest(missing=missing):
+                params = parameters_from_row({**row, **missing})
+                self.assertAlmostEqual(params['RpRstar'], 0.10276, places=4)
+                self.assertAlmostEqual(params['aRstar'], 215.032, places=2)
+                self.assertAlmostEqual(params['K'], 0.0284148, places=6)
+                self.assertEqual(params['vsini'], 1.0)
+
+    def test_preserve_measured_derived_parameters(self):
+        params = parameters_from_row({'pl_ratror': 0.05, 'pl_ratdor': 12.0,
+                                      'pl_rvamp': 0.012, 'st_vsin': 0.0})
+        self.assertEqual(params['RpRstar'], 0.05)
+        self.assertEqual(params['aRstar'], 12.0)
+        self.assertEqual(params['K'], 0.012)
+        self.assertEqual(params['vsini'], 0.0)
+
+    def test_insufficient_inputs_remain_undefined(self):
+        import math
+        params = parameters_from_row({'st_rad': 0.0, 'pl_orbper': 0.0})
+        for key in ('RpRstar', 'aRstar', 'K'):
+            self.assertTrue(math.isnan(params[key]))
+
     def test_site_keys(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'site.conf'
