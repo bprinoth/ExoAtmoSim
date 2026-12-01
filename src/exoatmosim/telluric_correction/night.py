@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from .full_exposure import fit_exposure, find_library, library_catalog, key
 from .io import read_orders
+from .native_export import validate_destination, export_exposure
 from .conditions import exposure_conditions
 
 def metadata(path):
@@ -128,6 +129,8 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('input',type=Path)
     p.add_argument('--target',required=True)
+    p.add_argument('--output',type=Path,help='Additional corrected FITS copies in original layout')
+    p.add_argument('--overwrite-native-export',action='store_true')
     p.add_argument('--date',required=True,help='Observing-night date YYYY-MM-DD, not UTC exposure date')
     p.add_argument('--data-dir',type=Path,default=Path('data'))
     p.add_argument('--profile',type=Path,required=True)
@@ -154,6 +157,8 @@ def main(argv=None):
     files=sorted(a.input.glob(a.pattern))
     if not files:
         raise FileNotFoundError('No matching extracted FITS files')
+    if a.output is not None:
+        validate_destination(a.output,files,a.overwrite_native_export)
     def normalized(s):
         return ''.join(c.lower() for c in s if c.isalnum())
     print(f'Found {len(files)} extracted exposures; reading metadata and computing BERV/BJD offline',flush=True)
@@ -213,6 +218,8 @@ def main(argv=None):
             complete={r['order'] for r in saved}==expected and all((folder/(n+'.npz')).exists() for n in expected)
         if complete:
             print(f'Exposure {i+1}/{len(pairs)}: reuse native fit',flush=True)
+            if a.output is not None:
+                export_exposure(f,folder,a.output,a.overwrite_native_export)
             continue
         if a.export_only:
             raise ValueError(f'Incomplete native exposure {i}')
@@ -222,6 +229,8 @@ def main(argv=None):
             shared=True,reference=a.reference,fit_only=True,saturation_cutoff=a.saturation_cutoff,
             fit_cutoff=a.fit_min_transmission,continuum_model='C1',mask_overcorrection=True,catalog=catalog,adaptive_iterations=a.adaptive_iterations,
             adaptive_tolerance=a.adaptive_tolerance)
+        if a.output is not None:
+            export_exposure(f,folder,a.output,a.overwrite_native_export)
     print('All native fits complete; exporting common-grid orders',flush=True)
     records=export_orders(root,folders,meta,a.min_order_fraction,a.min_order_pixels)
     with (root/'obs_times').open('w') as f:
