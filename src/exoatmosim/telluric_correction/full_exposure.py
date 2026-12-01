@@ -96,7 +96,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference):
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01'):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -143,48 +143,66 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                 raise RuntimeError('; '.join(errors))
             tr=result['transmission']
             r=result['standardized_residual']
-            flags=quality_mask(w,valid,tr,r,protected=protected,**thresholds)
-            keep=flags==0
+            flags=None if fit_only else quality_mask(w,valid,tr,r,protected=protected,**thresholds)
+            keep=valid if fit_only else flags==0
             stats=dict(order=name,status='ok',library=str(library),spacing_nm=spacing,
                        seconds=result['seconds'],train_rms=result['train_rms'],
                        shared_atmosphere=shared,anchor_threshold=result['anchor_threshold'],
                        outer_converged=result['outer_converged'],
                        n_anchors=int(np.nansum(result['continuum_anchor_mask'])),
-                       valid_pixels=int(valid.sum()),retained_pixels=int(keep.sum()),
-                       invalid=int(np.sum((flags&INVALID)!=0)),
-                       low_transmission=int(np.sum((flags&LOW_TRANSMISSION)!=0)),
-                       telluric_residual=int(np.sum((flags&TELLURIC_RESIDUAL)!=0)),
-                       retained_training_rms=float(np.sqrt(np.mean(r[keep&train]**2))) if (keep&train).any() else None,
+                       valid_pixels=int(valid.sum()),fit_only=fit_only,
                        columns=dict(zip(names.tolist(),result['parameters'][:len(names)].tolist())),
                        resolution=float(result['parameters'][len(names)+3]*100000))
+            extra={}
+            if not fit_only:
+                stats.update(retained_pixels=int(keep.sum()),invalid=int(np.sum((flags&INVALID)!=0)),
+                    low_transmission=int(np.sum((flags&LOW_TRANSMISSION)!=0)),
+                    telluric_residual=int(np.sum((flags&TELLURIC_RESIDUAL)!=0)),
+                    retained_training_rms=float(np.sqrt(np.mean(r[keep&train]**2))) if (keep&train).any() else None)
+                extra=dict(quality_flags=flags,keep_mask=keep,
+                    masked_flux=np.where(keep,result['corrected_flux'],np.nan),
+                    masked_sigma=np.where(keep,result['corrected_sigma'],np.nan))
+            else:
+                # No science transmission cutoff in inspection mode. Only
+                # undefined or nonfinite arithmetic is represented by NaN.
+                with np.errstate(divide='ignore',invalid='ignore',over='ignore'):
+                    for k,raw in [('corrected_flux',order.flux),('corrected_sigma',order.sigma)]:
+                        values=np.divide(raw,tr,out=np.full_like(w,np.nan),
+                                         where=valid&np.isfinite(tr)&(tr>0))
+                        values[~np.isfinite(values)]=np.nan
+                        result[k]=values
             save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,
-                     species=names,train_mask=train,protected_mask=protected,quality_flags=flags,
-                     keep_mask=keep,masked_flux=np.where(keep,result['corrected_flux'],np.nan),
-                     masked_sigma=np.where(keep,result['corrected_sigma'],np.nan),**result)
+                     species=names,train_mask=train,protected_mask=protected,**extra,**result)
             fig,ax=plt.subplots(3,1,figsize=(14,7),sharex=True)
             norm=np.median(order.flux[train])
             ax[0].plot(w[valid],order.flux[valid]/norm,lw=.6,label='Data')
-            ax[0].plot(w[valid],result['model'][valid]/norm,lw=.7,label='Model')
+            ax[0].plot(w[valid],result['model'][valid]/norm,lw=.7,label='Best-fit telluric + continuum model')
             ax[0].legend()
             ax[1].plot(w[valid],result['corrected_flux'][valid]/norm,lw=.6,label='Corrected')
-            ax[1].scatter(w[valid&~keep],result['corrected_flux'][valid&~keep]/norm,s=5,color='orange',label='Flagged')
+            if not fit_only:
+                ax[1].scatter(w[valid&~keep],result['corrected_flux'][valid&~keep]/norm,s=5,color='orange',label='Flagged')
+            ax[1].plot(w[valid],result['continuum'][valid]/norm,lw=.7,label='Fitted continuum')
             ax[1].legend()
             ax[2].plot(w[valid],r[valid],lw=.6)
-            ax[2].scatter(w[valid&~keep],r[valid&~keep],s=5,color='orange')
+            if not fit_only:
+                ax[2].scatter(w[valid&~keep],r[valid&~keep],s=5,color='orange')
             ax[2].axhspan(-1,1,color='gray',alpha=.15)
             ax[2].set_ylabel('Residual / sigma')
             ax[2].set_xlabel('Vacuum wavelength [nm]')
-            fig.suptitle(f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
+            fig.suptitle(f'{name}: unmasked fit' if fit_only else f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
             fig.tight_layout()
             fig.savefig(output/f'{name}.png',dpi=150)
             plt.close(fig)
         except (ValueError,RuntimeError,FileNotFoundError) as exc:
-            stats=dict(order=name,status='failed',error=str(exc),valid_pixels=int(valid.sum()),retained_pixels=0)
-            flags=np.full(w.shape,FIT_FAILED,np.uint8)
-            flags[~valid]|=INVALID
-            save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,
-                     quality_flags=flags,keep_mask=np.zeros_like(valid),
+            stats=dict(order=name,status='failed',error=str(exc),valid_pixels=int(valid.sum()),fit_only=fit_only)
+            extra={}
+            if not fit_only:
+                stats['retained_pixels']=0
+                flags=np.full(w.shape,FIT_FAILED,np.uint8)
+                flags[~valid]|=INVALID
+                extra=dict(quality_flags=flags,keep_mask=np.zeros_like(valid),
                      masked_flux=np.full_like(w,np.nan),masked_sigma=np.full_like(w,np.nan))
+            save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,**extra)
         summary.append(stats)
         print(json.dumps(stats),flush=True)
         (output/'summary.json').write_text(json.dumps(summary,indent=2))
@@ -205,6 +223,7 @@ def main():
     p.add_argument('--grow-kms',type=float,default=3.)
     p.add_argument('--shared-atmosphere',action='store_true')
     p.add_argument('--reference',default='D2_05_01')
+    p.add_argument('--fit-only',action='store_true',help='Save best fit and unmasked correction without quality flags or transmission cuts')
     a=p.parse_args()
     orders=read_orders(a.fits)
     profile=json.loads(a.profile.read_text())
@@ -217,7 +236,7 @@ def main():
         fit_exposure(orders,profile,a.libraries,a.output,a.airmass,exclude,
                      dict(min_transmission=a.min_transmission,telluric_threshold=a.telluric_threshold,
                           residual_sigma=a.residual_sigma,grow_kms=a.grow_kms),
-                     shared=a.shared_atmosphere,reference=a.reference)
+                     shared=a.shared_atmosphere,reference=a.reference,fit_only=a.fit_only)
 
 if __name__=='__main__':
     main()
