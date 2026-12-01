@@ -154,7 +154,7 @@ def parameters_from_row(row: Any, *, resolution: int = 300_000,
         'transit_flag': _flag(row, 'tran_flag'),
         'lat': -24.6276, 'long': -70.4051, 'elev': 2635,
         'observation_window_hours': duration + 2.0 if math.isfinite(duration) and duration > 0 else math.nan,
-        'readout': 60, 'exposure_time': 150,
+        'readout': 5, 'exposure_time': 100,
     }
 
 
