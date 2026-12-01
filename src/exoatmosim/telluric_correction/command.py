@@ -7,6 +7,7 @@ import numpy as np
 from astropy.io import fits
 from ..config import Config
 from .atmosphere import convert
+from .conditions import exposure_conditions, night_value
 from .full_exposure import prepare, library_catalog, find_library, key
 from .io import read_orders, Order
 from .night import main as night_main
@@ -74,41 +75,25 @@ def run(a):
     profile_path=a.profile or root/'telluric_profile.json'
     if a.profile is not None and not profile_path.is_file():
         raise FileNotFoundError(profile_path)
+    rows=[exposure_conditions(h) for h in headers]
+    pressure=night_value(rows,'pressure_hpa',a.pressure_hpa)
+    pwv=night_value(rows,'pwv_mm',a.pwv_mm)
+    altitude=night_value(rows,'altitude_m')/1000
+    night_value(rows,'airmass')
     if profile_path.exists():
         profile=json.loads(profile_path.read_text())
-        for field,value in [('pressure_hpa',a.pressure_hpa),('pwv_mm',a.pwv_mm)]:
-            if value is not None and not np.isclose(profile[field],value):
-                raise ValueError(f'Existing profile has different {field}')
+        for field,value in [('pressure_hpa',pressure),('pwv_mm',pwv),('altitude_km',altitude)]:
+            if not np.isclose(profile[field],value):
+                raise ValueError(f'Existing profile differs from measured/explicit {field}; use a fresh profile and output directory')
     else:
-        def median_header(keys):
-            values=[]
-            for h in headers:
-                for k in keys:
-                    if k in h:
-                        try:
-                            v=float(h[k])
-                        except (TypeError,ValueError):
-                            continue
-                        if np.isfinite(v) and v>0:
-                            values.append(v); break
-            return float(np.median(values)) if values else None
-        pressure=a.pressure_hpa if a.pressure_hpa is not None else median_header(
-            ('ESO TEL AMBI PRES START','ESO TEL AMBI PRES END'))
-        if pressure is None:
-            raise ValueError('No valid pressure header; supply --pressure-hpa')
-        pwv=a.pwv_mm if a.pwv_mm is not None else median_header(('ESO TEL AMBI IWV',))
-        if pwv is None:
-            pwv=1.27
-            print('No recognized IWV header: using initial PWV 1.27 mm (fitted later)',flush=True)
         atm=a.atm or a.cache_dir/'profiles'/'equ.atm'
         if not atm.is_file():
             raise FileNotFoundError(f'Missing local MIPAS profile {atm}; supply --atm')
-        # Existing A1 library grouping assumes the Paranal 4.635 km boundary.
-        altitude=median_header(('ESO TEL GEOELEV',))
-        if altitude is None or abs(altitude-2635)>150:
-            raise ValueError('Only Paranal altitude supported by current A1 grouping')
-        profile=convert(atm,altitude_km=2.635,pressure_hpa=pressure,pwv_mm=pwv)
+        profile=convert(atm,altitude_km=altitude,pressure_hpa=pressure,pwv_mm=pwv)
         profile_path.write_text(json.dumps(profile,indent=2))
+    (root/'header_conditions.json').write_text(json.dumps(dict(
+        pressure_override_hpa=a.pressure_hpa,pwv_override_mm=a.pwv_mm,
+        exposures=[dict(filename=f.name,**row) for f,row in zip(files,rows)]),indent=2))
     print(f"Atmosphere: pressure {profile['pressure_hpa']} hPa; initial PWV {profile['pwv_mm']} mm",flush=True)
     libraries=a.cache_dir/'libraries'
     libraries.mkdir(parents=True,exist_ok=True)
