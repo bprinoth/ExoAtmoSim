@@ -1,0 +1,177 @@
+"""Full-exposure physical correction; prepare and fit are separate commands."""
+import argparse
+import json
+from pathlib import Path
+import tempfile
+import os
+import numpy as np
+import h5py
+from .io import read_orders
+from .precompute import precompute,digest
+from .vertical import regroup
+from .optical_depth import read_library
+from .fitting import fit_order
+from .masking import quality_mask, INVALID, LOW_TRANSMISSION, TELLURIC_RESIDUAL, FIT_FAILED
+
+def key(order):
+    return f'D{order.detector}_{order.segment}'
+
+def coverage(order):
+    w=order.wavelength_nm
+    w=w[np.isfinite(w)&(w>0)]
+    return float(w.min()-.35),float(w.max()+.35)
+
+def find_library(directory,order,profile,grouped):
+    lo,hi=coverage(order)
+    candidates=[]
+    for path in directory.glob('*.h5'):
+        with h5py.File(path,'r') as h:
+            if h.attrs.get('schema')!=1:
+                continue
+            meta=json.loads(h.attrs['metadata'])
+            if digest(meta.get('profile'))!=digest(profile):
+                continue
+            if meta.get('sampling')!=3000000:
+                continue
+            bounds=meta.get('water_boundaries_km')
+            if (grouped and bounds!=[4.635]) or (not grouped and bounds is not None):
+                continue
+            w=h['wavelength_nm']
+            # Existing benchmark coverage is sufficient for M2 (0.25 nm).
+            if w[0]<=lo+.1 and w[-1]>=hi-.1:
+                candidates.append((len(w),str(path),path))
+    return min(candidates)[2] if candidates else None
+
+def prepare(orders,profile,directory):
+    directory.mkdir(parents=True,exist_ok=True)
+    for order in orders:
+        if find_library(directory,order,profile,True):
+            print(f'{key(order)}: existing A1 library',flush=True)
+            continue
+        source=find_library(directory,order,profile,False)
+        if source is None:
+            lo,hi=coverage(order)
+            lo=float(np.floor(lo)); hi=float(np.ceil(hi))
+            source=directory/f'mipas_{digest(profile)[:12]}_{lo:.0f}_{hi:.0f}.h5'
+            precompute(profile,source,lo,hi)
+        target=source.with_name(source.stem+'_A1.h5')
+        regroup(source,target,[4.635])
+
+def save_npz(path,**values):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        temp=Path(tmp)/'result.npz'
+        np.savez_compressed(temp,**values)
+        os.replace(temp,path)
+
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    output.mkdir(parents=True,exist_ok=True)
+    summary=[]
+    for order in orders:
+        name=key(order)
+        w=order.wavelength_nm
+        valid=order.valid
+        protected=np.zeros_like(valid)
+        for lo,hi in exclude.get(name,[]):
+            protected|=(w>=lo)&(w<=hi)
+        train=valid&~protected
+        library=find_library(directory,order,profile,True)
+        try:
+            if library is None:
+                raise FileNotFoundError('Missing A1 library; run prepare')
+            lo,hi=coverage(order)
+            wave,names,tau,_=read_library(library,lo+.1,hi-.1)
+            active=np.any(tau>0,axis=1)
+            names=np.asarray(names)[active]
+            tau=tau[active]
+            if not len(names):
+                raise ValueError('No active molecular components')
+            # Try coarser splines if transparent anchor coverage is insufficient.
+            errors=[]
+            for spacing in (1.,2.,4.):
+                try:
+                    result=fit_order(order,wave,tau,airmass=airmass,stage=2,
+                         fit_mask=train,spline_spacing_nm=spacing)
+                    if not result['success']:
+                        raise RuntimeError('Atmospheric fit did not converge')
+                    break
+                except (ValueError,RuntimeError) as exc:
+                    errors.append(str(exc))
+            else:
+                raise RuntimeError('; '.join(errors))
+            tr=result['transmission']
+            r=result['standardized_residual']
+            flags=quality_mask(w,valid,tr,r,protected=protected,**thresholds)
+            keep=flags==0
+            stats=dict(order=name,status='ok',library=str(library),spacing_nm=spacing,
+                       seconds=result['seconds'],train_rms=result['train_rms'],
+                       valid_pixels=int(valid.sum()),retained_pixels=int(keep.sum()),
+                       invalid=int(np.sum((flags&INVALID)!=0)),
+                       low_transmission=int(np.sum((flags&LOW_TRANSMISSION)!=0)),
+                       telluric_residual=int(np.sum((flags&TELLURIC_RESIDUAL)!=0)),
+                       retained_training_rms=float(np.sqrt(np.mean(r[keep&train]**2))) if (keep&train).any() else None,
+                       columns=dict(zip(names.tolist(),result['parameters'][:len(names)].tolist())),
+                       resolution=float(result['parameters'][len(names)+3]*100000))
+            save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,
+                     species=names,train_mask=train,protected_mask=protected,quality_flags=flags,
+                     keep_mask=keep,masked_flux=np.where(keep,result['corrected_flux'],np.nan),
+                     masked_sigma=np.where(keep,result['corrected_sigma'],np.nan),**result)
+            fig,ax=plt.subplots(3,1,figsize=(14,7),sharex=True)
+            norm=np.median(order.flux[train])
+            ax[0].plot(w[valid],order.flux[valid]/norm,lw=.6,label='Data')
+            ax[0].plot(w[valid],result['model'][valid]/norm,lw=.7,label='Model')
+            ax[0].legend()
+            ax[1].plot(w[valid],result['corrected_flux'][valid]/norm,lw=.6,label='Corrected')
+            ax[1].scatter(w[valid&~keep],result['corrected_flux'][valid&~keep]/norm,s=5,color='orange',label='Flagged')
+            ax[1].legend()
+            ax[2].plot(w[valid],r[valid],lw=.6)
+            ax[2].scatter(w[valid&~keep],r[valid&~keep],s=5,color='orange')
+            ax[2].axhspan(-1,1,color='gray',alpha=.15)
+            ax[2].set_ylabel('Residual / sigma')
+            ax[2].set_xlabel('Vacuum wavelength [nm]')
+            fig.suptitle(f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
+            fig.tight_layout()
+            fig.savefig(output/f'{name}.png',dpi=150)
+            plt.close(fig)
+        except (ValueError,RuntimeError,FileNotFoundError) as exc:
+            stats=dict(order=name,status='failed',error=str(exc),valid_pixels=int(valid.sum()),retained_pixels=0)
+            flags=np.full(w.shape,FIT_FAILED,np.uint8)
+            flags[~valid]|=INVALID
+            save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,
+                     quality_flags=flags,keep_mask=np.zeros_like(valid),
+                     masked_flux=np.full_like(w,np.nan),masked_sigma=np.full_like(w,np.nan))
+        summary.append(stats)
+        print(json.dumps(stats),flush=True)
+        (output/'summary.json').write_text(json.dumps(summary,indent=2))
+    print(f"Successful segments: {sum(s['status']=='ok' for s in summary)}/{len(summary)}")
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('mode',choices=['prepare','fit'])
+    p.add_argument('fits',type=Path)
+    p.add_argument('--profile',type=Path,required=True)
+    p.add_argument('--libraries',type=Path,required=True)
+    p.add_argument('--output',type=Path)
+    p.add_argument('--airmass',type=float)
+    p.add_argument('--exclude-json',type=Path)
+    p.add_argument('--min-transmission',type=float,default=.3)
+    p.add_argument('--telluric-threshold',type=float,default=.98)
+    p.add_argument('--residual-sigma',type=float,default=4.)
+    p.add_argument('--grow-kms',type=float,default=3.)
+    a=p.parse_args()
+    orders=read_orders(a.fits)
+    profile=json.loads(a.profile.read_text())
+    if a.mode=='prepare':
+        prepare(orders,profile,a.libraries)
+    else:
+        if a.output is None or a.airmass is None:
+            p.error('fit requires --output and --airmass')
+        exclude=json.loads(a.exclude_json.read_text()) if a.exclude_json else {}
+        fit_exposure(orders,profile,a.libraries,a.output,a.airmass,exclude,
+                     dict(min_transmission=a.min_transmission,telluric_threshold=a.telluric_threshold,
+                          residual_sigma=a.residual_sigma,grow_kms=a.grow_kms))
+
+if __name__=='__main__':
+    main()
