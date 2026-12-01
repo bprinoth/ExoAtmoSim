@@ -112,12 +112,15 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     output.mkdir(parents=True,exist_ok=True)
-    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,saturation_cutoff) if shared else None
+    fit_cutoff=saturation_cutoff if fit_cutoff is None else fit_cutoff
+    if not 0<=saturation_cutoff<=fit_cutoff<1:
+        raise ValueError('Require 0 <= correction cutoff <= fit cutoff < 1')
+    solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff) if shared else None
     if solution is not None:
         (output/'atmosphere_solution.json').write_text(json.dumps(solution,indent=2))
         print(json.dumps(solution,indent=2),flush=True)
@@ -148,7 +151,7 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                     options={} if not shared else dict(fixed_columns=[solution['columns'].get(n,1.) for n in names],
                         adaptive_anchors=True,robust=True,resolution_bounds=(80000.,130000.),
                         resolution=solution['resolution'],spline_penalty=100.)
-                    result=fit_unsaturated(order,wave,tau,airmass=airmass,stage=2,cutoff=saturation_cutoff,
+                    result=fit_unsaturated(order,wave,tau,airmass=airmass,stage=2,cutoff=fit_cutoff,
                          fit_mask=train,spline_spacing_nm=spacing,**options)
                     if not result['success']:
                         raise RuntimeError('Atmospheric fit did not converge')
@@ -160,6 +163,7 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
             train=result['fit_train_mask']
             tr=result['transmission']
             r=result['standardized_residual']
+            prediction=valid&~train&~protected&(tr>=saturation_cutoff)&(tr<fit_cutoff)
             flags=None if fit_only else quality_mask(w,valid,tr,r,protected=protected,**thresholds)
             keep=valid if fit_only else flags==0
             stats=dict(order=name,status='ok',library=str(library),spacing_nm=spacing,
@@ -168,7 +172,9 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                        outer_converged=result['outer_converged'],
                        n_anchors=int(np.nansum(result['continuum_anchor_mask'])),
                        valid_pixels=int(valid.sum()),fit_only=fit_only,
-                       saturation_cutoff=saturation_cutoff,
+                       saturation_cutoff=saturation_cutoff,fit_cutoff=fit_cutoff,
+                       prediction_pixels=int(prediction.sum()),
+                       prediction_rms=float(np.sqrt(np.mean(r[prediction]**2))) if prediction.any() else None,
                        saturated_pixels=int(np.sum(valid&(tr<saturation_cutoff))),
                        fitting_pixels=int(train.sum()),
                        columns=dict(zip(names.tolist(),result['parameters'][:len(names)].tolist())),
@@ -183,17 +189,18 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                     masked_flux=np.where(keep,result['corrected_flux'],np.nan),
                     masked_sigma=np.where(keep,result['corrected_sigma'],np.nan))
             else:
-                # No science transmission cutoff in inspection mode. Only
-                # undefined or nonfinite arithmetic is represented by NaN.
+                # Retain all pixels above the independent correction cutoff.
                 with np.errstate(divide='ignore',invalid='ignore',over='ignore'):
                     for k,raw in [('corrected_flux',order.flux),('corrected_sigma',order.sigma)]:
                         values=np.divide(raw,tr,out=np.full_like(w,np.nan),
                                          where=valid&np.isfinite(tr)&(tr>0)&(tr>=saturation_cutoff))
                         values[~np.isfinite(values)]=np.nan
                         result[k]=values
+            if fit_only:
+                extra.update(correction_mask=valid&np.isfinite(tr)&(tr>0)&(tr>=saturation_cutoff))
             save_npz(output/f'{name}.npz',wavelength_nm=w,flux=order.flux,sigma=order.sigma,
                      species=names,train_mask=train,protected_mask=protected,**extra,**result)
-            fig,ax=plt.subplots(3,1,figsize=(14,7),sharex=True)
+            fig,ax=plt.subplots(4 if fit_only else 3,1,figsize=(14,9 if fit_only else 7),sharex=True)
             norm=np.median(order.flux[train])
             ax[0].plot(w[valid],order.flux[valid]/norm,lw=.6,label='Data')
             ax[0].plot(w[valid],result['model'][valid]/norm,lw=.7,label='Best-fit telluric + continuum model')
@@ -208,8 +215,28 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
                 ax[2].scatter(w[valid&~keep],r[valid&~keep],s=5,color='orange')
             ax[2].axhspan(-1,1,color='gray',alpha=.15)
             ax[2].set_ylabel('Residual / sigma')
-            ax[2].set_xlabel('Vacuum wavelength [nm]')
-            fig.suptitle(f'{name}: unmasked fit' if fit_only else f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
+            if fit_only:
+                # Shade actual native pixel intervals, including single pixels.
+                pos=np.isfinite(w)&(w>0)
+                wp=w[pos]
+                edges=np.r_[wp[0]-(wp[1]-wp[0])/2,(wp[:-1]+wp[1:])/2,wp[-1]+(wp[-1]-wp[-2])/2]
+                rejected=valid&~extra['correction_mask']
+                fit_excluded=valid&~train&extra['correction_mask']
+                for mask,color,label in [(fit_excluded,'tab:orange','Excluded from fit only'),
+                                         (rejected,'tab:red','Excluded from correction')]:
+                    runs=np.flatnonzero(np.diff(np.r_[False,mask[pos],False].astype(int)))
+                    for j,(start,end) in enumerate(runs.reshape(-1,2)):
+                        for panel in ax:
+                            panel.axvspan(edges[start],edges[end],color=color,alpha=.16,
+                                          lw=0,label=label if panel is ax[3] and j==0 else None)
+                ax[3].plot(w[pos],tr[pos],color='tab:blue',lw=.8,label='Model transmission')
+                ax[3].axhline(fit_cutoff,color='tab:orange',ls='--',label=f'Fit threshold {fit_cutoff:.0%}')
+                ax[3].axhline(saturation_cutoff,color='tab:red',ls=':',label=f'Correction threshold {saturation_cutoff:.0%}')
+                ax[3].set_ylim(-.03,1.05)
+                ax[3].set_ylabel('Transmission')
+                ax[3].legend(ncol=3,fontsize=8)
+            ax[-1].set_xlabel('Vacuum wavelength [nm]')
+            fig.suptitle(f'{name}: fit T >= {fit_cutoff:.0%}; correct T >= {saturation_cutoff:.0%}' if fit_only else f'{name}: retained {keep.sum()}/{valid.sum()} valid pixels')
             fig.tight_layout()
             fig.savefig(output/f'{name}.png',dpi=150)
             plt.close(fig)
@@ -245,7 +272,10 @@ def main():
     p.add_argument('--reference',default='D2_05_01')
     p.add_argument('--fit-only',action='store_true',help='Save best fit and unmasked correction without quality flags or transmission cuts')
     p.add_argument('--saturation-cutoff',type=float,default=0.,help='Exclude model transmission below this value from fitting and fit-only corrected spectra')
+    p.add_argument('--fit-min-transmission',type=float,default=None,help='Independent minimum transmission for fitting; defaults to saturation cutoff')
     a=p.parse_args()
+    if a.fit_min_transmission is not None and (not a.fit_only or not a.saturation_cutoff<=a.fit_min_transmission<1):
+        p.error('Require --fit-only and correction cutoff <= fit minimum < 1')
     if not 0<=a.saturation_cutoff<1:
         p.error('saturation cutoff must be in [0,1)')
     if a.saturation_cutoff and not a.fit_only and a.mode=='fit':
@@ -261,7 +291,7 @@ def main():
         fit_exposure(orders,profile,a.libraries,a.output,a.airmass,exclude,
                      dict(min_transmission=a.min_transmission,telluric_threshold=a.telluric_threshold,
                           residual_sigma=a.residual_sigma,grow_kms=a.grow_kms),
-                     shared=a.shared_atmosphere,reference=a.reference,fit_only=a.fit_only,saturation_cutoff=a.saturation_cutoff)
+                     shared=a.shared_atmosphere,reference=a.reference,fit_only=a.fit_only,saturation_cutoff=a.saturation_cutoff,fit_cutoff=a.fit_min_transmission)
 
 if __name__=='__main__':
     main()
