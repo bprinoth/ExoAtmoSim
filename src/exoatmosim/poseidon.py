@@ -439,6 +439,34 @@ class PoseidonTransmissionModel:
         return (full, {}) if template_species is not None else full
 
 
+def redistribute_unsupported_file_species(abundances: 'AbundanceProfile') -> 'AbundanceProfile':
+    """Approximate H2SO4 and S2 by the designated bulk gas, preserving layer VMR sums.
+
+    Leave other unsupported species to strict backend validation. Never change
+    the source file. For multiple bulk gases, require an unambiguous recipient.
+    """
+    from .profiles import AbundanceProfile
+    import warnings
+
+    names = sorted(set(abundances.mixing_ratios) & {'H2SO4', 'S2'})
+    if not names:
+        return abundances
+    if len(abundances.bulk_species) != 1:
+        raise ValueError('Redistribution of H2SO4/S2 requires exactly one bulk species')
+    bulk = abundances.bulk_species[0]
+    if bulk not in SUPPORTED_SPECIES:
+        raise ValueError(f'Cannot redistribute to unsupported bulk species {bulk}')
+    ratios = dict(abundances.mixing_ratios)
+    added = np.sum([ratios.pop(name) for name in names], axis=0)
+    ratios[bulk] = ratios[bulk] + added
+    warnings.warn(
+        f'POSEIDON approximation: assigning {", ".join(names)} to bulk {bulk}; '
+        f'maximum transferred VMR={np.max(added):.6g}. '
+        'Original abundance file unchanged; molecular masses and opacities are approximated.',
+        UserWarning, stacklevel=2)
+    return AbundanceProfile(abundances.pressure_bar, ratios, abundances.bulk_species)
+
+
 @dataclass(frozen=True)
 class TransmissionRun:
     """Prepared standard inputs; validate/dry-run without importing POSEIDON."""
@@ -510,6 +538,8 @@ class TransmissionRun:
         else:
             raise ValueError('chemistry must be kaltenegger, file, manual, or fastchem')
         abundances = abundances.on_atmosphere(atmosphere)
+        if chemistry == 'file':
+            abundances = redistribute_unsupported_file_species(abundances)
         model = PoseidonTransmissionModel.from_config(config, config_path=path)
         model.validate(atmosphere, abundances.as_poseidon_composition(),
                        abundances.bulk_species, Planet.from_config(config), Star.from_config(config))
