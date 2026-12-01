@@ -1,4 +1,4 @@
-"""Initial flat-source, Gaussian-LSF benchmark on native detector pixels."""
+"""Initial flat-source, instrumental-LSF benchmark on native detector pixels."""
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import least_squares
@@ -21,7 +21,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         raise ValueError('Library must have uniform log wavelength spacing')
     if tau.ndim != 2 or tau.shape[1] != len(wave) or np.any(tau<0) or not np.all(np.isfinite(tau)):
         raise ValueError('Invalid optical depth grid')
-    if stage not in (0,1,2) or not np.isfinite(airmass) or airmass < 1 or not 50000 <= resolution <= 150000:
+    if stage not in (0,1,2,3,4) or not np.isfinite(airmass) or airmass < 1 or not 50000 <= resolution <= 150000:
         raise ValueError('Invalid fit settings')
     if not isinstance(continuum_degree, int) or not 1 <= continuum_degree <= 8:
         raise ValueError('continuum_degree must be an integer from 1 to 8')
@@ -39,7 +39,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         raise ValueError('Non-monotonic detector wavelengths')
     # Pixel boundaries in log wavelength; integrate convolved spectrum per pixel.
     edges = np.r_[w[0]-(w[1]-w[0])/2, (w[1:]+w[:-1])/2, w[-1]+(w[-1]-w[-2])/2]
-    pad = 5/C + 6/(50000*2.35482)
+    pad = (5 if stage<3 else 7)/C + (6 if stage<4 else 9)/(50000*2.35482)
     if edges.min()-pad < x[0] or edges.max()+pad > x[-1]:
         raise ValueError('Library requires padding around detector pixels')
     y = order.flux[valid]
@@ -61,7 +61,13 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         p0=np.r_[p0,0.]; lower=np.r_[lower,-5.]; upper=np.r_[upper,5.]
     if stage>=2:
         p0=np.r_[p0,resolution/100000]; lower=np.r_[lower,.5]; upper=np.r_[upper,1.5]
-    # Preserve the original parameter layout for degree one.
+    if stage>=3:
+        # Velocity difference between the two ends of the order (km/s).
+        p0=np.r_[p0,0.]; lower=np.r_[lower,-2.]; upper=np.r_[upper,2.]
+    if stage>=4:
+        # Positive two-Gaussian mixture: broad asymmetric satellite.
+        p0=np.r_[p0,.05,0.]; lower=np.r_[lower,0.,-1.5]; upper=np.r_[upper,.35,1.5]
+    # Preserve the original parameter layout for M0–M2.
     extra_start = len(p0)
     basis = np.polynomial.chebyshev.chebvander(2*z, continuum_degree)[:,2:]
     if continuum_degree > 1:
@@ -76,9 +82,19 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         t = np.exp(-airmass*np.sum(p[:n,None]*tau,axis=0))
         continuum = p[n]+p[n+1]*z + np.sum(basis*p[extra_start:],axis=1)
         high = t if transmission_only else t*continuum
-        blurred = gaussian_filter1d(high, 1/(2.35482*R*dx.mean()), mode='nearest', truncate=5.)
+        sigma_log = 1/(2.35482*R)
+        blurred = gaussian_filter1d(high, sigma_log/dx.mean(), mode='nearest', truncate=5.)
+        if stage>=4:
+            fraction, asymmetry = p[n+5:n+7]
+            # Keep the mixture centroid at zero so shift remains identifiable.
+            offset = asymmetry*sigma_log
+            broad = gaussian_filter1d(high, 1.8*sigma_log/dx.mean(), mode='nearest', truncate=5.)
+            blurred = ((1-fraction)*np.interp(x+fraction*offset,x,blurred)
+                       + fraction*np.interp(x-(1-fraction)*offset,x,broad))
         integral = np.r_[0.,np.cumsum((blurred[1:]+blurred[:-1])*dx/2)]
-        return (np.diff(np.interp(edges-shift,x,integral))/np.diff(edges))[good]
+        stretch = p[n+4]/C if stage>=3 else 0.
+        mapped = edges-shift-stretch*(edges-w.mean())/np.ptp(w)
+        return (np.diff(np.interp(mapped,x,integral))/np.diff(mapped))[good]
     def residual(p):
         return ((evaluate(p)-y)/err)[train]
     start = perf_counter()
@@ -95,7 +111,9 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     usable = trans>=.1
     corrected=np.divide(y*scale,trans,out=np.full_like(y,np.nan),where=usable)
     corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
-    return dict(parameters=fit.x, success=fit.success, nfev=fit.nfev, seconds=elapsed,
+    return dict(parameters=fit.x, stretch_kms=float(fit.x[n+4]) if stage>=3 else 0.,
+                lsf_wing_fraction=float(fit.x[n+5]) if stage>=4 else 0.,
+                lsf_asymmetry_sigma=float(fit.x[n+6]) if stage>=4 else 0., success=fit.success, nfev=fit.nfev, seconds=elapsed,
                 train_rms=rms(train), validation_rms=rms(hold), model=expand(pred*scale),
                 transmission=expand(trans), continuum=expand(continuum*scale), standardized_residual=expand(residuals),
                 corrected_flux=expand(corrected), corrected_sigma=expand(corrected_sigma))
