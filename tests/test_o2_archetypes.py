@@ -57,6 +57,12 @@ class ArchetypeTests(unittest.TestCase):
                 trace = "H2O" if config["bulk_species"] == "O2" else "O2"
                 np.testing.assert_array_equal(abundances.mixing_ratios[trace], [.04, .09, .19])
                 self.assertEqual(set(abundances.mixing_ratios), {config["bulk_species"], trace, "S2"})
+            plots = converter.plot_profiles(out)
+            self.assertEqual(len(plots), 10)
+            self.assertTrue(all(p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") for p in plots))
+            with self.assertRaises(FileExistsError):
+                converter.plot_profiles(out)
+            self.assertEqual(len(converter.plot_profiles(out, model="E", overwrite=True)), 1)
             with self.assertRaises(FileExistsError):
                 converter.convert(root, out)
             self.assertEqual(len(converter.convert(root, out, model="E", overwrite=True)), 3)
