@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from exoatmosim.config import Config
-from exoatmosim.nasa import format_science_config, load_site_config
+from exoatmosim.nasa import format_science_config, load_site_config, parameters_from_row
 
 
 class GeneratorTests(unittest.TestCase):
@@ -26,6 +26,25 @@ class GeneratorTests(unittest.TestCase):
         self.assertNotIn('mock_n_exposures', cfg)
         self.assertNotIn('rvtrace_path', cfg)
         self.assertNotIn('poseidon_path', cfg)
+
+    def test_missing_orbit_defaults(self):
+        for row in ({}, {'pl_orbeccen': float('nan'), 'pl_projobliq': float('nan')}):
+            with self.subTest(row=row):
+                params = parameters_from_row(row)
+                self.assertEqual(params['ecc'], 0.0)
+                self.assertEqual(params['omega'], 90.0)
+                self.assertEqual(params['lampoo'], 0.0)
+
+    def test_circular_orbit_overrides_catalogue_omega(self):
+        params = parameters_from_row({'pl_orbeccen': 0.0, 'pl_orblper': 210.0,
+                                      'pl_projobliq': -15.0})
+        self.assertEqual(params['omega'], 90.0)
+        self.assertEqual(params['lampoo'], -15.0)
+
+    def test_eccentric_orbit_preserves_catalogue_omega(self):
+        params = parameters_from_row({'pl_orbeccen': 0.3, 'pl_orblper': 210.0})
+        self.assertEqual(params['ecc'], 0.3)
+        self.assertEqual(params['omega'], 210.0)
 
     def test_site_keys(self):
         with TemporaryDirectory() as d:
