@@ -28,7 +28,11 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     hold = np.zeros_like(valid) if validation_mask is None else valid & np.asarray(validation_mask,bool)
     if np.any(train & hold):
         raise ValueError('Training and validation masks overlap')
-    w = np.log(order.wavelength_nm[valid])
+    # Derive pixel edges from wavelength-valid pixels, not the flux mask.
+    # Otherwise a bad flux pixel would artificially widen adjacent pixels.
+    wavelength_valid = np.isfinite(order.wavelength_nm) & (order.wavelength_nm > 0)
+    w = np.log(order.wavelength_nm[wavelength_valid])
+    good = valid[wavelength_valid]
     if len(w)<3 or not (np.all(np.diff(w)>0) or np.all(np.diff(w)<0)):
         raise ValueError('Non-monotonic detector wavelengths')
     # Pixel boundaries in log wavelength; integrate convolved spectrum per pixel.
@@ -62,7 +66,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         high = t if transmission_only else t*(p[n]+p[n+1]*z)
         blurred = gaussian_filter1d(high, 1/(2.35482*R*dx.mean()), mode='nearest', truncate=5.)
         integral = np.r_[0.,np.cumsum((blurred[1:]+blurred[:-1])*dx/2)]
-        return np.diff(np.interp(edges-shift,x,integral))/np.diff(edges)
+        return (np.diff(np.interp(edges-shift,x,integral))/np.diff(edges))[good]
     def residual(p):
         return ((evaluate(p)-y)/err)[train]
     start = perf_counter()
