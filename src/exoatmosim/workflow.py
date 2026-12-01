@@ -187,8 +187,6 @@ def calculate_template(config: str | Path, *, species: str, seed: int = 42,
         raise ValueError(f'Species {species!r} is not in the atmospheric abundances; '
                          f'available: {", ".join(sorted(ratios))}')
     bulk = run.abundances.bulk_species
-    if species in bulk:
-        raise ValueError(f'{species!r} is a bulk species; choose a trace absorber')
     # The complete composition must be retained when POSEIDON constructs
     # pressure-radius and mean-molecular-weight profiles. Opacity filtering
     # occurs *after* make_atmosphere via POSEIDON's contribution calculation.
