@@ -52,7 +52,11 @@ class ArchetypeTests(unittest.TestCase):
                 np.testing.assert_array_equal(abundances.pressure_bar, atmosphere.pressure_bar)
                 np.testing.assert_allclose(sum(abundances.mixing_ratios.values()), 1)
                 np.testing.assert_allclose(abundances.mixing_ratios[config["bulk_species"]],
-                                           [.96, .91, .81])
+                                           [.95, .9, .8])
+                np.testing.assert_array_equal(abundances.mixing_ratios["S2"], [.01, .01, .01])
+                trace = "H2O" if config["bulk_species"] == "O2" else "O2"
+                np.testing.assert_array_equal(abundances.mixing_ratios[trace], [.04, .09, .19])
+                self.assertEqual(set(abundances.mixing_ratios), {config["bulk_species"], trace, "S2"})
             with self.assertRaises(FileExistsError):
                 converter.convert(root, out)
             self.assertEqual(len(converter.convert(root, out, model="E", overwrite=True)), 3)
