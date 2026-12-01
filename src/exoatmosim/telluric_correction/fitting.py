@@ -7,8 +7,8 @@ from time import perf_counter
 C = 299792.458
 
 def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
-              fit_mask=None, validation_mask=None, initial_columns=None):
-    """Fit vertical column multipliers, linear continuum, shift and Gaussian R.
+              fit_mask=None, validation_mask=None, initial_columns=None, continuum_degree=1):
+    """Fit vertical column multipliers, smooth continuum, shift and Gaussian R.
 
     The library must use a uniform log wavelength grid, with padding.
     No stellar/planet model; use only known telluric/continuum regions.
@@ -23,6 +23,8 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         raise ValueError('Invalid optical depth grid')
     if stage not in (0,1,2) or not np.isfinite(airmass) or airmass < 1 or not 50000 <= resolution <= 150000:
         raise ValueError('Invalid fit settings')
+    if not isinstance(continuum_degree, int) or not 1 <= continuum_degree <= 8:
+        raise ValueError('continuum_degree must be an integer from 1 to 8')
     valid = order.valid
     train = valid.copy() if fit_mask is None else valid & np.asarray(fit_mask,bool)
     hold = np.zeros_like(valid) if validation_mask is None else valid & np.asarray(validation_mask,bool)
@@ -59,11 +61,21 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         p0=np.r_[p0,0.]; lower=np.r_[lower,-5.]; upper=np.r_[upper,5.]
     if stage>=2:
         p0=np.r_[p0,resolution/100000]; lower=np.r_[lower,.5]; upper=np.r_[upper,1.5]
+    # Preserve the original parameter layout for degree one.
+    extra_start = len(p0)
+    basis = np.polynomial.chebyshev.chebvander(2*z, continuum_degree)[:,2:]
+    if continuum_degree > 1:
+        p0 = np.r_[p0, np.zeros(continuum_degree-1)]
+        lower = np.r_[lower, np.full(continuum_degree-1,-.2)]
+        upper = np.r_[upper, np.full(continuum_degree-1,.2)]
+    if train.sum() <= len(p0):
+        raise ValueError('Insufficient fitting pixels')
     def evaluate(p, transmission_only=False):
         shift = p[n+2]/C if stage>=1 else 0.
         R = p[n+3]*100000 if stage>=2 else resolution
         t = np.exp(-airmass*np.sum(p[:n,None]*tau,axis=0))
-        high = t if transmission_only else t*(p[n]+p[n+1]*z)
+        continuum = p[n]+p[n+1]*z + np.sum(basis*p[extra_start:],axis=1)
+        high = t if transmission_only else t*continuum
         blurred = gaussian_filter1d(high, 1/(2.35482*R*dx.mean()), mode='nearest', truncate=5.)
         integral = np.r_[0.,np.cumsum((blurred[1:]+blurred[:-1])*dx/2)]
         return (np.diff(np.interp(edges-shift,x,integral))/np.diff(edges))[good]
@@ -75,6 +87,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     pred = evaluate(fit.x)
     trans = evaluate(fit.x,True)
     residuals = (y-pred)/err
+    continuum = np.divide(pred,trans,out=np.full_like(pred,np.nan),where=trans>0)
     def expand(a):
         out=np.full(valid.shape,np.nan); out[valid]=a; return out
     def rms(mask):
@@ -84,5 +97,5 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
     return dict(parameters=fit.x, success=fit.success, nfev=fit.nfev, seconds=elapsed,
                 train_rms=rms(train), validation_rms=rms(hold), model=expand(pred*scale),
-                transmission=expand(trans), standardized_residual=expand(residuals),
+                transmission=expand(trans), continuum=expand(continuum*scale), standardized_residual=expand(residuals),
                 corrected_flux=expand(corrected), corrected_sigma=expand(corrected_sigma))
