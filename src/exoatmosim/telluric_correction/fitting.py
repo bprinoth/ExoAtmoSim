@@ -11,7 +11,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
               fit_mask=None, validation_mask=None, initial_columns=None, continuum_degree=1,
               spline_spacing_nm=None, spline_penalty=30., fixed_columns=None,
               column_bounds=None, adaptive_anchors=False, robust=False,
-              resolution_bounds=(50000.,150000.)):
+              resolution_bounds=(50000.,150000.), fit_min_transmission=0.):
     """Fit vertical column multipliers, smooth continuum, shift and Gaussian R.
 
     The library must use a uniform log wavelength grid, with padding.
@@ -128,6 +128,20 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
         stretch = p[n+4]/C if stage>=3 else 0.
         mapped = edges-shift-stretch*(edges-w.mean())/np.ptp(w)
         return (np.diff(np.interp(mapped,x,integral))/np.diff(mapped))[good]
+    # Freeze the reference transmission selection before optimization.
+    # This avoids a changing objective or selection on observed stellar flux.
+    if not np.isfinite(fit_min_transmission) or not 0<=fit_min_transmission<1:
+        raise ValueError('Invalid fit transmission cutoff')
+    if fit_min_transmission>0:
+        ref_t=evaluate(p0,True)
+        train &= np.isfinite(ref_t)&(ref_t>=fit_min_transmission)
+        if train.sum()<=len(p0):
+            raise ValueError('Insufficient unsaturated fitting pixels')
+        new_scale=np.median(order.flux[valid][train])
+        if new_scale<=0:
+            raise ValueError('Nonpositive median unsaturated flux')
+        y,err=y*scale/new_scale,err*scale/new_scale
+        scale=new_scale
     def residual(p):
         return ((evaluate(p)-y)/err)[train]
     loss = 'soft_l1' if robust else 'linear'
@@ -197,7 +211,7 @@ def fit_order(order, wave, tau, *, airmass, resolution=100000., stage=2,
     corrected=np.divide(y*scale,trans,out=np.full_like(y,np.nan),where=usable)
     corrected_sigma=np.divide(err*scale,trans,out=np.full_like(err,np.nan),where=usable)
     species_transmission = np.array([expand(evaluate(fit.x,True,optical_depth=fit.x[i]*tau[i])) for i in range(n)])
-    return dict(anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
+    return dict(fit_train_mask=np.nan_to_num(expand(train.astype(float)),nan=0.).astype(bool),anchor_threshold=anchor_threshold,outer_converged=outer_converged if spline is not None else bool(fit.success),parameters=fit.x, species_transmission=species_transmission,
                 spline_coefficients=np.array([]) if spline is None else spline,
                 continuum_anchor_mask=expand(anchors.astype(float)) if spline is not None else np.zeros(valid.shape), stretch_kms=float(fit.x[n+4]) if stage>=3 else 0.,
                 lsf_wing_fraction=float(fit.x[n+5]) if stage>=4 else 0.,
