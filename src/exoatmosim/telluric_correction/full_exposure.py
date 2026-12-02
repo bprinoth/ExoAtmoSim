@@ -9,7 +9,7 @@ import h5py
 from .io import read_orders
 from .precompute import precompute,digest
 from .vertical import regroup
-from .master import compatible, read_for_profile
+from .master import scaling, read_for_profile
 from .fitting import fit_order
 from .masking import overcorrection_mask, quality_mask, INVALID, LOW_TRANSMISSION, TELLURIC_RESIDUAL, FIT_FAILED
 
@@ -25,20 +25,38 @@ def water_boundaries(profile):
     # Two water groups separated 2 km above the measured site altitude.
     return [round(float(profile['altitude_km'])+2., 9)]
 
-def library_catalog(directory,profile):
-    """Read each library header once; never cache optical depth arrays here."""
+def library_catalog(directory,profile,master_library=None,pressure_tolerance_hpa=0.):
+    """Index legacy caches or one explicitly selected master; never mix them."""
     catalog=[]
     profile_id=digest(profile)
-    for path in sorted(directory.glob('*.h5')):
+    paths=[Path(master_library)] if master_library is not None else sorted(directory.glob('*.h5'))
+    for path in paths:
         with h5py.File(path,'r') as h:
             if h.attrs.get('schema')!=1:
+                if master_library is not None:
+                    raise ValueError('Unknown master library schema')
                 continue
             meta=json.loads(h.attrs['metadata'])
-            if (meta.get('master_schema')==1 and not compatible(meta,profile)) or (meta.get('master_schema')!=1 and digest(meta.get('profile'))!=profile_id) or meta.get('sampling')!=3000000:
+            if master_library is not None:
+                scales=scaling(meta,profile,pressure_tolerance_hpa)
+                if meta.get('medium')!='vacuum' or meta.get('frame')!='topocentric':
+                    raise ValueError('Master must contain vacuum topocentric wavelengths')
+                names=json.loads(h.attrs['species'])
+                w=h['wavelength_nm']
+                if h['tau'].shape!=(len(names),len(w)):
+                    raise ValueError('Invalid master optical-depth array shape')
+                if scales['pressure_broadening_approximated']:
+                    print('Master: pressure broadening held fixed at reference pressure; '
+                          f"dry columns scaled by {scales['dry']:.6g}",flush=True)
+            elif meta.get('master_schema') is not None or digest(meta.get('profile'))!=profile_id or meta.get('sampling')!=3000000:
                 continue
             bounds=meta.get('water_boundaries_km')
             if bounds not in (None,water_boundaries(profile)):
+                if master_library is not None:
+                    raise ValueError('Master vertical water groups differ')
                 continue
+            if master_library is not None and bounds is None:
+                raise ValueError('Master lacks grouped water optical depths')
             w=h['wavelength_nm']
             catalog.append((len(w),str(path),path,float(w[0]),float(w[-1]),bounds is not None))
     return tuple(catalog)
@@ -88,7 +106,7 @@ def fit_unsaturated(order,wave,tau,*,fit_mask,cutoff=0.,**options):
         train=revised
     raise RuntimeError('Saturation selection did not stabilize')
 
-def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff=0.,continuum_model='C0',envelope_weight=.2,envelope_degree=4,catalog=None):
+def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff=0.,continuum_model='C0',envelope_weight=.2,envelope_degree=4,catalog=None,master_pressure_tolerance_hpa=0.):
     # Use the established benchmark, rather than pooling poorly identified
     # per-order columns. Unconstrained species retain their MIPAS values.
     order=next((o for o in orders if key(o)==reference),None)
@@ -98,7 +116,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
     if library is None:
         raise FileNotFoundError('Missing reference library')
     lo,hi=coverage(order)
-    wave,names,tau,_=read_for_profile(library,lo+.1,hi-.1,profile)
+    wave,names,tau,_=read_for_profile(library,lo+.1,hi-.1,profile,master_pressure_tolerance_hpa)
     # A component with negligible peak opacity cannot constrain a column.
     active=np.max(tau,axis=1)*airmass>=.005
     fit_names=np.asarray(names)[active]
@@ -122,7 +140,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
         resolution=float(result['parameters'][active.sum()+3]*100000),
         shift_kms=float(result['parameters'][active.sum()+2]))
 
-def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02,catalog=None,adaptive_iterations=4,adaptive_tolerance=.02):
+def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shared=False,reference='D2_05_01',fit_only=False,saturation_cutoff=0.,fit_cutoff=None,continuum_model='C0',envelope_weight=.2,envelope_degree=4, mask_overcorrection=False, overcorrection_sigma=4., overcorrection_excess=.02,catalog=None,adaptive_iterations=4,adaptive_tolerance=.02,master_pressure_tolerance_hpa=0.):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -136,9 +154,10 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
         from .adaptive import solve
         solution=solve(orders,profile,directory,airmass,exclude,fit_cutoff,
                        continuum_model,envelope_weight,envelope_degree,catalog,
-                       max_iterations=adaptive_iterations,tolerance=adaptive_tolerance)
+                       max_iterations=adaptive_iterations,tolerance=adaptive_tolerance,
+                       master_pressure_tolerance_hpa=master_pressure_tolerance_hpa)
     else:
-        solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree,catalog=catalog) if shared else None
+        solution=reference_solution(orders,profile,directory,airmass,exclude,reference,fit_cutoff,continuum_model,envelope_weight,envelope_degree,catalog=catalog,master_pressure_tolerance_hpa=master_pressure_tolerance_hpa) if shared else None
     if solution is not None:
         (output/'atmosphere_solution.json').write_text(json.dumps(solution,indent=2))
         print(json.dumps({k:v for k,v in solution.items() if k!='iterations'},indent=2),flush=True)
@@ -156,7 +175,7 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
             if library is None:
                 raise FileNotFoundError('Missing A1 library; run prepare')
             lo,hi=coverage(order)
-            wave,names,tau,_=read_for_profile(library,lo+.1,hi-.1,profile)
+            wave,names,tau,_=read_for_profile(library,lo+.1,hi-.1,profile,master_pressure_tolerance_hpa)
             active=np.any(tau>0,axis=1)
             names=np.asarray(names)[active]
             tau=tau[active]
