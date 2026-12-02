@@ -74,9 +74,26 @@ def run(args):
     import matplotlib.pyplot as plt
     root = args.night
     meta = json.loads((root/"processing.json").read_text())["exposures"]
-    folders = [root/"native"/f"exposure_{i:04d}" for i in range(len(meta))]
-    if not all(p.is_dir() for p in folders):
-        raise ValueError("Missing native exposure directories")
+    # The night writer enumerates its time-sorted metadata from zero.
+    # Preserve that index even for partial nights; never compact missing folders.
+    indexed = {}
+    for folder in (root/"native").glob("exposure_*"):
+        suffix = folder.name.removeprefix("exposure_")
+        if folder.is_dir() and suffix.isdecimal():
+            index = int(suffix)
+            if index in indexed or index >= len(meta):
+                raise ValueError(f"Unexpected or duplicate native exposure index: {folder}")
+            indexed[index] = folder
+    if not indexed:
+        raise ValueError(f"No native exposure directories under {root/'native'}")
+    missing = sorted(set(range(len(meta))) - indexed.keys())
+    if missing:
+        print(f"WARNING: {len(missing)}/{len(meta)} native exposures missing; "
+              f"indices={missing}. Processing only available exposures.", flush=True)
+    indices = sorted(indexed)
+    folders = [indexed[i] for i in indices]
+    meta = [meta[i] for i in indices]
+    print(f"Found {len(folders)} native exposures (indices {indices[0]}–{indices[-1]})", flush=True)
     segments = sorted({p.stem for folder in folders for p in folder.glob("D*.npz")})
     if not segments: raise ValueError("No native segments found")
     wave = np.asarray(fits.getdata(args.wave),float).ravel()/10
@@ -104,7 +121,7 @@ def run(args):
                 select=(wave>lo*.999)&(wave<hi*1.001)
             for i,d in enumerate(data):
                 m=meta[i]
-                r=dict(exposure=i,segment=segment,filename=m["filename"],
+                r=dict(exposure=i,native_index=indices[i],segment=segment,filename=m["filename"],
                        bjd=m["bjd_tdb"],berv_kms=m["berv_kms"],status="failed")
                 try:
                     if d is None or (common and shared is None):
@@ -129,7 +146,7 @@ def run(args):
             print(name,exc,flush=True); continue
         bjd=np.array([meta[i]["bjd_tdb"] for i in epochs])
         time=(bjd-bjd.min())*24
-        write_csv(out/"combined.csv",[dict(exposure=i,bjd=b,rv_ms=v,error_ms=e)
+        write_csv(out/"combined.csv",[dict(exposure=i,native_index=indices[i],bjd=b,rv_ms=v,error_ms=e)
                                       for i,b,v,e in zip(epochs,bjd,rv,err)])
         np.save(out/"covariance_ms2.npy",cov)
         (out/"offsets.json").write_text(json.dumps(offsets,indent=2))
