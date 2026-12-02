@@ -94,6 +94,16 @@ def viola_detector_defaults(instrument):
     return float(np.prod(THROUGHPUT)), 20., True
 
 
+def select_viola_photometry(cfg, band):
+    """Use measured I for VIS, otherwise predict optical flux from J."""
+    candidates = ('I', 'J') if band == 'VIS' else (band,)
+    for key in candidates:
+        magnitude = cfg.get_float(f'{key}mag', float('nan'))
+        if np.isfinite(magnitude):
+            return key, magnitude
+    raise ValueError(f'VIOLA_{band} requires finite ' + ' or '.join(k+'mag' for k in candidates))
+
+
 def electron_budget(wave_nm, flux_w_m2_um, sky_phi, cfg, *, exposure_s):
     """VIOLA v0.5 equations on resolution-element centers (not per sample)."""
     wave = np.asarray(wave_nm, float)
@@ -222,10 +232,10 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
         raise ValueError('VIOLA instrumental resolution must be positive and finite')
     if not np.isfinite(vsini) or vsini < 0:
         raise ValueError('Stellar vsini must be finite and nonnegative')
-    mag_band = 'I' if band == 'VIS' else band
-    magnitude = cfg.get_float(f'{mag_band}mag', float('nan'))
-    if not np.isfinite(magnitude):
-        raise ValueError(f'{instrument} requires finite {mag_band}mag; refresh NASA config or supply measured photometry')
+    mag_band, magnitude = select_viola_photometry(cfg, band)
+    anchor_nm = (806. if mag_band == 'I' else 1250.) if band == 'VIS' else 0.5*(grid[0]+grid[-1])
+    if band == 'VIS' and mag_band == 'J':
+        print('[WARNING] Imag missing: normalizing optical stellar model using Jmag at 1250 nm')
     n_exp = len(schedule.altitude_deg)
     rv_star = np.asarray(rv_star, float)
     rv_planet = np.asarray(rv_planet, float)
@@ -248,7 +258,7 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     if stellar_source == 'PHOENIX':
         provider = phoenix_provider or PhoenixSpectrumProvider.from_config(cfg, config_path=config_path)
         provider = replace(provider, wavelength_min_um=(high[0]-1.)/1000.,
-                           wavelength_max_um=max((high[-1]+1.)/1000., 0.82) if band == 'VIS' else (high[-1]+1.)/1000.)
+                           wavelength_max_um=max((high[-1]+1.)/1000., (anchor_nm+14.)/1000.) if band == 'VIS' else (high[-1]+1.)/1000.)
         star = provider.get_spectrum(Star.from_config(cfg))
         if star.wavelength_medium != 'air':
             raise ValueError('PHOENIX must be in AIR nm')
@@ -278,18 +288,18 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     else:
         raise ValueError('VIOLA stellar_source must be PHOENIX or BLACKBODY')
     if band == 'VIS':
-        # Cousins I monochromatic approximation at 806 nm, not VIS midpoint.
-        anchor = 806.
+        # Measured I or J monochromatic anchor, not VIS midpoint.
+        anchor = anchor_nm
         if stellar_source == 'BLACKBODY':
             lam = anchor*1e-9
             anchor_flux = (2.*H*C**2/lam**5)/np.expm1(H*C/(lam*K_B*temperature))
         else:
             if not star_wave[0] <= anchor <= star_wave[-1]:
-                raise ValueError('PHOENIX must cover the Cousins I anchor at 806 nm')
+                raise ValueError('PHOENIX must cover the selected photometric anchor')
             anchor_flux = np.interp(anchor, star_wave, surface_flux)
         if not np.isfinite(anchor_flux) or anchor_flux <= 0:
-            raise ValueError('Invalid Cousins I reference flux')
-        reference = C/(anchor*1e-9)**2 * FNU0_VEGA['I']*10**(-0.4*magnitude)*1e-6
+            raise ValueError('Invalid VIS photometric reference flux')
+        reference = C/(anchor*1e-9)**2 * FNU0_VEGA[mag_band]*10**(-0.4*magnitude)*1e-6
         star_shape = surface_flux*(reference/anchor_flux)
     else:
         star_shape = calibrate_phoenix_flux(star_wave, surface_flux,
@@ -411,7 +421,8 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     # No redundant VIOLA spectral comparison; POSEIDON already has its plot.
     metadata={'backend':'VIOLA_NATIVE_PHOENIX_HDF5_ETC_V0.5', 'instrument':instrument,
               'telescope_diameter_m':8.0,
-              'resolving_power':resolution,'stellar_vsini_kms':vsini,'magnitude':magnitude,'magnitude_system':'Vega', 'magnitude_band':mag_band,
+              'resolving_power':resolution,'stellar_vsini_kms':vsini,'magnitude':magnitude,'magnitude_system':'Vega', 'magnitude_band':mag_band, 'photometric_anchor_nm':anchor_nm,
+              'optical_j_fallback':band == 'VIS' and mag_band == 'J',
               'optics_throughput':cfg.get_float('viola_optics_throughput', viola_detector_defaults(instrument)[0]),
               'read_noise_e_pixel':cfg.get_float('viola_read_noise_e_pixel', viola_detector_defaults(instrument)[1]),
               'nod_subtraction':cfg.get_bool('viola_nod_subtraction', viola_detector_defaults(instrument)[2]),
