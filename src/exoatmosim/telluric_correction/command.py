@@ -14,6 +14,8 @@ from .native_export import validate_destination
 
 def add_arguments(p):
     p.add_argument('--overwrite',action='store_true',help='Archive existing night products locally and restart; reuse matching profile and caches')
+    p.add_argument('--master-library',type=Path,help='Use a precomputed broadband master HDF5; never generate new libraries')
+    p.add_argument('--master-pressure-tolerance-hpa',type=float,default=0.,help='Explicit pressure approximation allowance; default requires matching pressure')
     p.add_argument('--cached-only',action='store_true',help='Require existing compatible optical-depth libraries; never invoke RADIS')
     p.add_argument('--rebuild-profile',action='store_true',help='Regenerate the measured reference atmosphere; requires --overwrite if a night exists')
     p.add_argument('--planet',required=True)
@@ -40,6 +42,8 @@ def norm(s):
     return ''.join(c.lower() for c in s if c.isalnum())
 
 def run(a):
+    if not np.isfinite(a.master_pressure_tolerance_hpa) or a.master_pressure_tolerance_hpa<0 or (a.master_pressure_tolerance_hpa and a.master_library is None):
+        raise ValueError('Nonnegative master pressure tolerance requires --master-library')
     if datetime.date.fromisoformat(a.date).isoformat()!=a.date:
         raise ValueError('Expected date YYYY-MM-DD')
     target='_'.join(a.planet.split())
@@ -120,10 +124,10 @@ def run(a):
         raise ValueError('Requested reference segment absent')
     union=[Order(d,s,np.array([lo,hi]),np.ones(2),np.ones(2))
            for d,s,lo,hi in extents.values()]
-    catalog=library_catalog(libraries,profile)
+    catalog=library_catalog(libraries,profile,a.master_library,a.master_pressure_tolerance_hpa)
     missing=[o for o in union if find_library(libraries,o,profile,True,catalog=catalog) is None]
     print(f'{len(missing)}/{len(union)} segment libraries need preparation',flush=True)
-    if missing and a.cached_only:
+    if missing and (a.cached_only or a.master_library is not None):
         raise FileNotFoundError('Missing compatible cached libraries: '+', '.join(key(o) for o in missing))
     if missing:
         prepare(missing,profile,libraries)
@@ -131,7 +135,7 @@ def run(a):
     # Preserve the old directory, including any user-created files.
     if a.overwrite and root.exists():
         resolved=root.resolve()
-        for protected in (a.input,a.cache_dir,config,a.atm,a.profile):
+        for protected in (a.input,a.cache_dir,config,a.atm,a.profile,a.master_library):
             if protected is not None and protected.resolve().is_relative_to(resolved):
                 raise ValueError('Cannot overwrite: an input/config/cache/profile is inside the night output directory')
         if root.is_symlink():
@@ -155,6 +159,9 @@ def run(a):
     export_args=[] if a.output is None else ['--output',str(a.output)]
     if a.output is not None and a.overwrite:
         export_args.append('--overwrite-native-export')
+    if a.master_library is not None:
+        export_args.extend(['--master-library',str(a.master_library),
+                            '--master-pressure-tolerance-hpa',str(a.master_pressure_tolerance_hpa)])
     return night_main([str(a.input),'--target',a.planet,'--fits-target',fits_target,
         '--date',a.date,'--data-dir',str(a.data_dir),'--profile',str(profile_path),
         '--libraries',str(libraries),'--pattern',a.pattern,'--reference',reference,
