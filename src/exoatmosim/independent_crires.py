@@ -121,7 +121,7 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         raise ValueError('Stellar vsini must be finite and nonnegative')
     if not np.isfinite(resolution) or resolution <= 0:
         raise ValueError('Instrumental resolution must be positive and finite')
-    if instrument not in ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_K', 'VIOLA_H', 'VIOLA_J'):
+    if instrument not in ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_K', 'VIOLA_H', 'VIOLA_J', 'VIOLA_VIS'):
         raise ValueError(f'Unsupported instrument: {instrument}')
     if output is not None:
         out = Path(output).resolve()
