@@ -45,13 +45,16 @@ def library_catalog(directory,profile,master_library=None,pressure_tolerance_hpa
                 w=h['wavelength_nm']
                 if h['tau'].shape!=(len(names),len(w)):
                     raise ValueError('Invalid master optical-depth array shape')
+                if scales['altitude_geometry_approximated']:
+                    print(f"Master: retaining reference slab geometry for {scales['altitude_difference_m']:.3f} m altitude difference",flush=True)
                 if scales['pressure_broadening_approximated']:
                     print('Master: pressure broadening held fixed at reference pressure; '
                           f"dry columns scaled by {scales['dry']:.6g}",flush=True)
             elif meta.get('master_schema') is not None or digest(meta.get('profile'))!=profile_id or meta.get('sampling')!=3000000:
                 continue
             bounds=meta.get('water_boundaries_km')
-            if bounds not in (None,water_boundaries(profile)):
+            expected_bounds=water_boundaries(meta['profile'] if master_library is not None else profile)
+            if bounds not in (None,expected_bounds):
                 if master_library is not None:
                     raise ValueError('Master vertical water groups differ')
                 continue
