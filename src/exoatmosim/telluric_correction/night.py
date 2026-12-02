@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from .full_exposure import fit_exposure, find_library, library_catalog, key
 from .io import read_orders
+from .master import scaling
+import h5py
 from .native_export import validate_destination, export_exposure
 from .conditions import exposure_conditions
 
@@ -135,6 +137,8 @@ def main(argv=None):
     p.add_argument('--data-dir',type=Path,default=Path('data'))
     p.add_argument('--profile',type=Path,required=True)
     p.add_argument('--libraries',type=Path,required=True)
+    p.add_argument('--master-library',type=Path)
+    p.add_argument('--master-pressure-tolerance-hpa',type=float,default=0.)
     p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__STARE_*.fits')
     p.add_argument('--reference',default='D2_05_01')
     p.add_argument('--adaptive-iterations',type=int,default=4)
@@ -146,6 +150,8 @@ def main(argv=None):
     p.add_argument('--export-only',action='store_true',help='Reuse completed native fits; do not refit')
     p.add_argument('--fits-target',help='Actual FITS OBJECT name, if different from planet folder')
     a=p.parse_args(argv)
+    if not np.isfinite(a.master_pressure_tolerance_hpa) or a.master_pressure_tolerance_hpa<0 or (a.master_pressure_tolerance_hpa and a.master_library is None):
+        p.error('Nonnegative master pressure tolerance requires --master-library')
     if datetime.date.fromisoformat(a.date).isoformat()!=a.date:
         p.error('Expected date YYYY-MM-DD')
     target='_'.join(a.target.split())
@@ -180,7 +186,7 @@ def main(argv=None):
     catalog=None
     if not a.export_only:
         print('Indexing existing optical-depth libraries',flush=True)
-        catalog=library_catalog(a.libraries,profile)
+        catalog=library_catalog(a.libraries,profile,a.master_library,a.master_pressure_tolerance_hpa)
         print(f'Indexed {len(catalog)} matching libraries; checking detector coverage',flush=True)
         for i,(m,f) in enumerate(pairs,1):
             if i==1 or i%10==0 or i==len(pairs):
@@ -197,6 +203,17 @@ def main(argv=None):
                   profile=profile,exposures=meta)
     if a.reference=='adaptive':
         settings.update(adaptive_iterations=a.adaptive_iterations,adaptive_tolerance=a.adaptive_tolerance)
+    if a.master_library is not None:
+        with h5py.File(a.master_library,'r') as h:
+            master_meta=json.loads(h.attrs['metadata'])
+            master_names=json.loads(h.attrs['species'])
+        settings['master_library']=dict(path=str(a.master_library.resolve()),
+            reference_profile_id=master_meta['reference_profile_id'],
+            database_tag=master_meta['database_tag'],radis_version=master_meta['radis_version'],
+            sampling=master_meta['sampling'],species=master_names,
+            lo_nm=master_meta['lo_nm'],hi_nm=master_meta['hi_nm'],
+            pressure_tolerance_hpa=a.master_pressure_tolerance_hpa,
+            scales=scaling(master_meta,profile,a.master_pressure_tolerance_hpa))
     provenance=root/'processing.json'
     if provenance.exists():
         if json.loads(provenance.read_text())!=settings:
@@ -228,7 +245,8 @@ def main(argv=None):
             dict(min_transmission=.3,telluric_threshold=.98,residual_sigma=4.,grow_kms=3.),
             shared=True,reference=a.reference,fit_only=True,saturation_cutoff=a.saturation_cutoff,
             fit_cutoff=a.fit_min_transmission,continuum_model='C1',mask_overcorrection=True,catalog=catalog,adaptive_iterations=a.adaptive_iterations,
-            adaptive_tolerance=a.adaptive_tolerance)
+            adaptive_tolerance=a.adaptive_tolerance,
+            master_pressure_tolerance_hpa=a.master_pressure_tolerance_hpa)
         if a.output is not None:
             export_exposure(f,folder,a.output,a.overwrite_native_export)
     print('All native fits complete; exporting common-grid orders',flush=True)
