@@ -7,12 +7,12 @@ from exoatmosim.nasa import parameters_from_row
 
 def test_vis_grid():
     wave, = load_instrument_orders('VIOLA_VIS')
-    assert wave[0] == 650.
+    assert wave[0] == 700.
     assert wave[-1] == 780.
     assert np.all(np.diff(wave) > 0)
     np.testing.assert_allclose(np.diff(np.log(wave)), 1/300000, rtol=2e-5)
     cfg = Config.from_mapping({'instrument': 'VIOLA_VIS'})
-    np.testing.assert_allclose(instrument_wavelength_bounds_um(cfg, 'config'), (0.645, 0.785))
+    np.testing.assert_allclose(instrument_wavelength_bounds_um(cfg, 'config'), (0.695, 0.785))
 
 
 def test_vis_detector_defaults():
