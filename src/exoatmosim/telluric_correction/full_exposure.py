@@ -9,7 +9,7 @@ import h5py
 from .io import read_orders
 from .precompute import precompute,digest
 from .vertical import regroup
-from .optical_depth import read_library
+from .master import compatible, read_for_profile
 from .fitting import fit_order
 from .masking import overcorrection_mask, quality_mask, INVALID, LOW_TRANSMISSION, TELLURIC_RESIDUAL, FIT_FAILED
 
@@ -34,7 +34,7 @@ def library_catalog(directory,profile):
             if h.attrs.get('schema')!=1:
                 continue
             meta=json.loads(h.attrs['metadata'])
-            if digest(meta.get('profile'))!=profile_id or meta.get('sampling')!=3000000:
+            if (meta.get('master_schema')==1 and not compatible(meta,profile)) or (meta.get('master_schema')!=1 and digest(meta.get('profile'))!=profile_id) or meta.get('sampling')!=3000000:
                 continue
             bounds=meta.get('water_boundaries_km')
             if bounds not in (None,water_boundaries(profile)):
@@ -98,7 +98,7 @@ def reference_solution(orders,profile,directory,airmass,exclude,reference,cutoff
     if library is None:
         raise FileNotFoundError('Missing reference library')
     lo,hi=coverage(order)
-    wave,names,tau,_=read_library(library,lo+.1,hi-.1)
+    wave,names,tau,_=read_for_profile(library,lo+.1,hi-.1,profile)
     # A component with negligible peak opacity cannot constrain a column.
     active=np.max(tau,axis=1)*airmass>=.005
     fit_names=np.asarray(names)[active]
@@ -151,12 +151,12 @@ def fit_exposure(orders,profile,directory,output,airmass,exclude,thresholds,shar
         for lo,hi in exclude.get(name,[]):
             protected|=(w>=lo)&(w<=hi)
         train=valid&~protected
-        library=find_library(directory,order,profile,True)
+        library=find_library(directory,order,profile,True,catalog=catalog)
         try:
             if library is None:
                 raise FileNotFoundError('Missing A1 library; run prepare')
             lo,hi=coverage(order)
-            wave,names,tau,_=read_library(library,lo+.1,hi-.1)
+            wave,names,tau,_=read_for_profile(library,lo+.1,hi-.1,profile)
             active=np.any(tau>0,axis=1)
             names=np.asarray(names)[active]
             tau=tau[active]
