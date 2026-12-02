@@ -28,7 +28,8 @@ def consensus(candidates, previous):
 
 
 def solve(orders,profile,directory,airmass,exclude,cutoff,continuum_model,
-          envelope_weight,envelope_degree,catalog,max_iterations=4,tolerance=.02):
+          envelope_weight,envelope_degree,catalog,max_iterations=4,tolerance=.02,
+          master_pressure_tolerance_hpa=0.):
     from .full_exposure import key, coverage, find_library, fit_unsaturated
     from .master import read_for_profile
     if max_iterations<2 or not 0<tolerance<1:
@@ -41,7 +42,7 @@ def solve(orders,profile,directory,airmass,exclude,cutoff,continuum_model,
         if path is None:
             continue
         lo,hi=coverage(order)
-        wave,names,tau,_=read_for_profile(path,lo+.1,hi-.1,profile)
+        wave,names,tau,_=read_for_profile(path,lo+.1,hi-.1,profile,master_pressure_tolerance_hpa)
         active=np.any(tau>0,axis=1)
         names=np.asarray(names)[active]; tau=tau[active]
         if not len(names):
