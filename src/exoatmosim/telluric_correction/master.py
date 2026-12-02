@@ -13,6 +13,8 @@ from .optical_depth import read_library
 
 SAMPLING=3000000
 REFERENCE_PWV=1.0
+# Same-site geometry approximation, not an assumed observing altitude.
+SITE_ALTITUDE_TOLERANCE_M=25.0
 
 
 def reference_profile(profile):
@@ -54,8 +56,19 @@ def scaling(meta,profile,pressure_tolerance_hpa=0.):
     ratio=pp/rp
     if not p.get('source_sha256') or p.get('source_sha256')!=ref.get('source_sha256'):
         raise ValueError('Master MIPAS source differs')
-    if not np.isclose(p['altitude_km'],ref['altitude_km'],rtol=0,atol=1e-9):
-        raise ValueError('Master observatory altitude differs')
+    reference_altitude=float(ref['altitude_km'])
+    measured_altitude=float(p['altitude_km'])
+    delta_m=1000.*abs(measured_altitude-reference_altitude)
+    if not np.isfinite(delta_m) or delta_m>SITE_ALTITUDE_TOLERANCE_M+1e-8:
+        raise ValueError(f'Master observatory altitude differs by {delta_m:.3f} m; '
+                         f'same-site allowance is {SITE_ALTITUDE_TOLERANCE_M:g} m')
+    approximate_altitude=delta_m>1e-6
+    if approximate_altitude:
+        # Keep the master's slab geometry and water partition. Both profiles
+        # must come from the same MIPAS file and conversion settings.
+        for field in ('dz_km','co2_ppmv'):
+            if field not in p or field not in ref or not np.isclose(p[field],ref[field],rtol=0,atol=1e-10):
+                raise ValueError(f'Master profile conversion setting differs: {field}')
     if not set(p['species'])<=set(ref['species']) or len(p['layers'])!=len(ref['layers']):
         raise ValueError('Master molecular components or vertical slabs differ')
     if not np.isclose(meta['reference_pwv_mm'],REFERENCE_PWV,rtol=0,atol=1e-12):
@@ -64,18 +77,34 @@ def scaling(meta,profile,pressure_tolerance_hpa=0.):
         return np.allclose(a,b,rtol=1e-10,atol=0.)
     for a,b in zip(p['layers'],ref['layers']):
         fields=('altitude_km','temperature_K','thickness_m')
-        if not equal([a[k] for k in fields],[b[k] for k in fields]):
+        if approximate_altitude:
+            # Slightly shifted slab midpoints and final slab thickness are
+            # expected. Guard against unrelated temperature/pressure changes.
+            if (abs(a['altitude_km']-b['altitude_km'])>delta_m/1000+1e-9 or
+                    abs(a['thickness_m']-b['thickness_m'])>delta_m+1e-6 or
+                    abs(a['temperature_K']-b['temperature_K'])>1.):
+                raise ValueError('Master temperature or vertical geometry differs beyond same-site allowance')
+        elif not equal([a[k] for k in fields],[b[k] for k in fields]):
             raise ValueError('Master temperature or vertical geometry differs')
-        if not equal(a['pressure_bar']/ratio,b['pressure_bar']):
+        pressure_matches=(np.isclose(a['pressure_bar']/ratio,b['pressure_bar'],rtol=.01,atol=0.)
+                          if approximate_altitude else equal(a['pressure_bar']/ratio,b['pressure_bar']))
+        if not pressure_matches:
             raise ValueError('Master vertical pressure shape differs')
         for name in p['species']:
             # At equal PWV, water mixing ratio varies inversely with pressure.
             value=a['vmr'][name]*(ratio if name=='H2O' else 1.)
-            if not equal(value,b['vmr'][name]):
+            abundance_matches=(np.isclose(value,b['vmr'][name],rtol=.10,atol=1e-12)
+                               if approximate_altitude else equal(value,b['vmr'][name]))
+            if not abundance_matches:
                 raise ValueError(f'Master vertical abundance shape differs for {name}')
     return dict(water=float(profile['pwv_mm'])/REFERENCE_PWV,dry=ratio,
                 reference_pressure_hpa=rp,measured_pressure_hpa=pp,
-                pressure_broadening_approximated=abs(pp-rp)>1e-8)
+                pressure_broadening_approximated=abs(pp-rp)>1e-8,
+                reference_altitude_m=reference_altitude*1000.,
+                measured_altitude_m=measured_altitude*1000.,
+                altitude_difference_m=delta_m,
+                altitude_geometry_approximated=approximate_altitude,
+                altitude_tolerance_m=SITE_ALTITUDE_TOLERANCE_M)
 
 
 def compatible(meta,profile,pressure_tolerance_hpa=0.):
