@@ -230,7 +230,7 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         if not np.any(weight > 0):
             print('[WARNING] No in-transit exposures despite the selected center. '
                   'Check transit geometry, inclination, and T14.')
-    if instrument in ('VIOLA_J', 'VIOLA_H', 'VIOLA_K'):
+    if instrument in ('VIOLA_J', 'VIOLA_H', 'VIOLA_K', 'VIOLA_VIS'):
         if stellar_npz is not None or resume_viola_from is not None or snr is not None:
             raise ValueError('Native VIOLA uses PHOENIX and ETC noise; no stellar-npz, resume-viola-from or --snr')
         from exoatmosim.observing.viola_native import make_native_viola_observation
