@@ -43,6 +43,7 @@ _BUNDLED = {
     'ANDES_K': ('ANDES_K_segments_nm.npz', None),
     'VIOLA_K': ('VIOLA_K_orders_nm.npy', None),
     'VIOLA_H': ('VIOLA_H_orders_nm.npy', None),
+    'VIOLA_VIS': (None, None),  # Synthetic grid, generated below.
     'VIOLA_J': ('VIOLA_J_orders_nm.npy', None),
     'IGRINS_HK': ('IGRINS_HK_orders_nm.npy', None),
     'IGRINS2_HK': ('IGRINS2_HK_orders_nm.npy', None),
@@ -65,7 +66,7 @@ def canonical_instrument(instrument: str) -> str:
 
 def available_instruments() -> dict[str, dict[str, bool]]:
     """Report supplied (not extrapolated) instrument resources."""
-    return {name: {'orders': order is not None, 'blaze': blaze is not None}
+    return {name: {'orders': order is not None or name == 'VIOLA_VIS', 'blaze': blaze is not None}
             for name, (order, blaze) in _BUNDLED.items()}
 
 
@@ -128,6 +129,10 @@ def load_instrument_orders(instrument):
     ANDES segments are not asserted to represent calibrated echelle orders.
     """
     import numpy as np
+    if canonical_instrument(instrument) == 'VIOLA_VIS':
+        # One independent sample per nominal resolution element; no measured order layout.
+        n = int(np.ceil(300000 * np.log(780. / 650.))) + 1
+        return [np.geomspace(650., 780., n)]
     resource = instrument_resource(instrument, 'orders')
     if resource.suffix == '.npz':
         with np.load(resource, allow_pickle=False) as archive:
