@@ -13,6 +13,7 @@ from .night import main as night_main
 from .native_export import validate_destination
 
 def add_arguments(p):
+    p.add_argument('--plot-phoenix',action='store_true',help='Create additional PHOENIX overlay diagnostic plots')
     p.add_argument('--overwrite',action='store_true',help='Archive existing night products locally and restart; reuse matching profile and caches')
     p.add_argument('--master-library',type=Path,help='Use a precomputed broadband master HDF5; never generate new libraries')
     p.add_argument('--master-pressure-tolerance-hpa',type=float,default=0.,help='Explicit pressure approximation allowance; default requires matching pressure')
@@ -53,6 +54,9 @@ def run(a):
     cfg=Config.from_file(config)
     if not cfg.get('instrument','').upper().startswith('CRIRES'):
         raise ValueError('Currently only extracted CRIRES+ VIPER observations are supported')
+    if a.plot_phoenix:
+        from .phoenix_plot import stellar_parameters
+        stellar_parameters(cfg)
     files=sorted(a.input.glob(a.pattern))
     if not files:
         raise FileNotFoundError(f'No extracted FITS matching {a.pattern} in {a.input}')
@@ -162,9 +166,14 @@ def run(a):
     if a.master_library is not None:
         export_args.extend(['--master-library',str(a.master_library),
                             '--master-pressure-tolerance-hpa',str(a.master_pressure_tolerance_hpa)])
-    return night_main([str(a.input),'--target',a.planet,'--fits-target',fits_target,
+    result=night_main([str(a.input),'--target',a.planet,'--fits-target',fits_target,
         '--date',a.date,'--data-dir',str(a.data_dir),'--profile',str(profile_path),
         '--libraries',str(libraries),'--pattern',a.pattern,'--reference',reference,
         '--adaptive-iterations',str(a.adaptive_iterations),'--adaptive-tolerance',str(a.adaptive_tolerance),
         '--min-order-fraction',str(a.min_order_fraction),'--min-order-pixels',str(a.min_order_pixels),
         '--fit-min-transmission',str(a.fit_min_transmission),'--saturation-cutoff',str(a.saturation_cutoff)]+export_args)
+
+    if a.plot_phoenix:
+        from .phoenix_plot import plot_night
+        plot_night(result)
+    return result
