@@ -23,7 +23,7 @@ from .telluric_utils import vacuum_to_air_nm
 C = 299792458.0
 H = 6.62607015e-34
 K_B = 1.380649e-23
-FNU0_VEGA = {'J': 1.594e-23, 'H': 1.024e-23, 'K': 0.6668e-23}
+FNU0_VEGA = {'I': 2.416e-23, 'J': 1.594e-23, 'H': 1.024e-23, 'K': 0.6668e-23}
 THROUGHPUT = (0.95, 0.95, 0.90, 0.96, 0.90, 0.90, 0.80, 0.90, 0.95)
 
 
@@ -87,6 +87,13 @@ def sky_emission_on_air_grid(path, wavelength_air_nm):
     return np.interp(target, wave, emission)
 
 
+def viola_detector_defaults(instrument):
+    """Exploratory VIS CCD defaults; preserve ETC-derived JHK defaults."""
+    if str(instrument).upper() == 'VIOLA_VIS':
+        return 0.40, 3., False
+    return float(np.prod(THROUGHPUT)), 20., True
+
+
 def electron_budget(wave_nm, flux_w_m2_um, sky_phi, cfg, *, exposure_s):
     """VIOLA v0.5 equations on resolution-element centers (not per sample)."""
     wave = np.asarray(wave_nm, float)
@@ -100,15 +107,16 @@ def electron_budget(wave_nm, flux_w_m2_um, sky_phi, cfg, *, exposure_s):
     diameter = 8.0
     seeing = cfg.get_float('viola_seeing_arcsec', 1.)
     slit = cfg.get_float('viola_slit_width_arcsec', 1.6)
-    tau_opt = cfg.get_float('viola_optics_throughput', float(np.prod(THROUGHPUT)))
+    throughput_default, read_default, nod_default = viola_detector_defaults(cfg.get('instrument', 'VIOLA_J'))
+    tau_opt = cfg.get_float('viola_optics_throughput', throughput_default)
     nx = cfg.get_int('viola_nx', 2)
     ny = cfg.get_int('viola_ny', 2)
     spatial_scale = cfg.get_float('viola_spatial_scale_arcsec', 0.8)
     temperature = cfg.get_float('viola_ambient_temperature_k', 275.)
     emissivity = cfg.get_float('viola_thermal_emissivity', 0.10)
     dark = cfg.get_float('viola_dark_rate_e_s_pixel', 0.01)
-    read = cfg.get_float('viola_read_noise_e_pixel', 20.)
-    nod = cfg.get_bool('viola_nod_subtraction', True)
+    read = cfg.get_float('viola_read_noise_e_pixel', read_default)
+    nod = cfg.get_bool('viola_nod_subtraction', nod_default)
     if (min(R, diameter, seeing, slit, spatial_scale, temperature, exposure_s) <= 0
             or nx < 1 or ny < 1 or not 0 <= tau_opt <= 1 or not 0 <= emissivity <= 1
             or dark < 0 or read < 0):
@@ -202,9 +210,9 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     """Generate native-grid PHOENIX+HDF5 telluric VIOLA spectra and ETC electron noise."""
     from astropy.io import fits
     instrument = str(cfg.get('instrument')).upper()
-    if instrument not in ('VIOLA_J', 'VIOLA_H', 'VIOLA_K'):
-        raise ValueError('Native VIOLA supports J/H/K')
-    band = instrument[-1]
+    if instrument not in ('VIOLA_J', 'VIOLA_H', 'VIOLA_K', 'VIOLA_VIS'):
+        raise ValueError('Native VIOLA supports J/H/K/VIS')
+    band = instrument.split('_')[-1]
     grid = load_instrument_orders(instrument)[0]
     if not cfg.get_bool('air', True):
         raise ValueError('VIOLA native requires air True for PHOENIX')
@@ -214,7 +222,10 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
         raise ValueError('VIOLA instrumental resolution must be positive and finite')
     if not np.isfinite(vsini) or vsini < 0:
         raise ValueError('Stellar vsini must be finite and nonnegative')
-    magnitude = cfg.get_float(f'{band}mag')
+    mag_band = 'I' if band == 'VIS' else band
+    magnitude = cfg.get_float(f'{mag_band}mag', float('nan'))
+    if not np.isfinite(magnitude):
+        raise ValueError(f'{instrument} requires finite {mag_band}mag; refresh NASA config or supply measured photometry')
     n_exp = len(schedule.altitude_deg)
     rv_star = np.asarray(rv_star, float)
     rv_planet = np.asarray(rv_planet, float)
@@ -237,7 +248,7 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     if stellar_source == 'PHOENIX':
         provider = phoenix_provider or PhoenixSpectrumProvider.from_config(cfg, config_path=config_path)
         provider = replace(provider, wavelength_min_um=(high[0]-1.)/1000.,
-                           wavelength_max_um=(high[-1]+1.)/1000.)
+                           wavelength_max_um=max((high[-1]+1.)/1000., 0.82) if band == 'VIS' else (high[-1]+1.)/1000.)
         star = provider.get_spectrum(Star.from_config(cfg))
         if star.wavelength_medium != 'air':
             raise ValueError('PHOENIX must be in AIR nm')
@@ -266,13 +277,28 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
             raise ValueError('Non-finite stellar blackbody continuum')
     else:
         raise ValueError('VIOLA stellar_source must be PHOENIX or BLACKBODY')
-    star_shape = calibrate_phoenix_flux(star_wave, surface_flux,
+    if band == 'VIS':
+        # Cousins I monochromatic approximation at 806 nm, not VIS midpoint.
+        anchor = 806.
+        if stellar_source == 'BLACKBODY':
+            lam = anchor*1e-9
+            anchor_flux = (2.*H*C**2/lam**5)/np.expm1(H*C/(lam*K_B*temperature))
+        else:
+            if not star_wave[0] <= anchor <= star_wave[-1]:
+                raise ValueError('PHOENIX must cover the Cousins I anchor at 806 nm')
+            anchor_flux = np.interp(anchor, star_wave, surface_flux)
+        if not np.isfinite(anchor_flux) or anchor_flux <= 0:
+            raise ValueError('Invalid Cousins I reference flux')
+        reference = C/(anchor*1e-9)**2 * FNU0_VEGA['I']*10**(-0.4*magnitude)*1e-6
+        star_shape = surface_flux*(reference/anchor_flux)
+    else:
+        star_shape = calibrate_phoenix_flux(star_wave, surface_flux,
                                        magnitude, band, magnitude_system='Vega')
     # Ensure normalization at VIOLA band midpoint, not extended provider bounds.
-    center = 0.5*(grid[0]+grid[-1])
-    fnu0 = FNU0_VEGA[band]
-    reference = C/(center*1e-9)**2 * fnu0*10**(-0.4*magnitude)*1e-6
-    star_shape *= reference/np.interp(center, star_wave, star_shape)
+        center = 0.5*(grid[0]+grid[-1])
+        fnu0 = FNU0_VEGA[band]
+        reference = C/(center*1e-9)**2 * fnu0*10**(-0.4*magnitude)*1e-6
+        star_shape *= reference/np.interp(center, star_wave, star_shape)
     original_stellar_wave = star_wave.copy()
     original_stellar_flux = star_shape.copy()
     # Apply stellar rotation ONCE, in the stellar rest frame, before Doppler
@@ -385,7 +411,11 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     # No redundant VIOLA spectral comparison; POSEIDON already has its plot.
     metadata={'backend':'VIOLA_NATIVE_PHOENIX_HDF5_ETC_V0.5', 'instrument':instrument,
               'telescope_diameter_m':8.0,
-              'resolving_power':resolution,'stellar_vsini_kms':vsini,'magnitude':magnitude,'magnitude_system':'Vega',
+              'resolving_power':resolution,'stellar_vsini_kms':vsini,'magnitude':magnitude,'magnitude_system':'Vega', 'magnitude_band':mag_band,
+              'optics_throughput':cfg.get_float('viola_optics_throughput', viola_detector_defaults(instrument)[0]),
+              'read_noise_e_pixel':cfg.get_float('viola_read_noise_e_pixel', viola_detector_defaults(instrument)[1]),
+              'nod_subtraction':cfg.get_bool('viola_nod_subtraction', viola_detector_defaults(instrument)[2]),
+              'experimental_optical_mode':band == 'VIS',
               'sky_source':sky_source,
               'pwv_model':'correlated Gaussian PWV (mm), interpolated external HDF5 telluric grid',
               'pwv_calibration_source':'external_hdf5_grid_metadata',
