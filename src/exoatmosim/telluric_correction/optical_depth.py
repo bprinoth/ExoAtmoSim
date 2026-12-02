@@ -26,9 +26,19 @@ def read_library(path, lo, hi):
     with h5py.File(path, 'r') as h:
         if h.attrs['schema'] != 1:
             raise ValueError('Unknown library schema')
-        w = h['wavelength_nm'][:]
+        w = h['wavelength_nm']
         if not w[0] <= lo < hi <= w[-1]:
             raise ValueError('Requested wavelength coverage unavailable')
-        a = max(0, np.searchsorted(w, lo)-1)
-        b = min(len(w), np.searchsorted(w, hi)+1)
+        # Binary search the HDF5 dataset without loading the master grid.
+        def search(value):
+            left,right=0,len(w)
+            while left<right:
+                mid=(left+right)//2
+                if w[mid]<value:
+                    left=mid+1
+                else:
+                    right=mid
+            return left
+        a = max(0, search(lo)-1)
+        b = min(len(w), search(hi)+1)
         return w[a:b], json.loads(h.attrs['species']), h['tau'][:,a:b], json.loads(h.attrs['metadata'])
