@@ -28,7 +28,7 @@ def atomic_save(path, values):
         temp.unlink(missing_ok=True)
 
 def precompute(profile, output, lo, hi, sampling=3000000, cache_dir=None,
-               rebuild=False, database_tag='hitran-default'):
+               rebuild=False, database_tag='hitran-default', wave_grid=None):
     import radis
     from radis.misc.warning import EmptyDatabaseError
     if not 0 < lo < hi or sampling < 1000000:
@@ -39,6 +39,16 @@ def precompute(profile, output, lo, hi, sampling=3000000, cache_dir=None,
         raise ValueError('Empty atmosphere')
     n = int(np.ceil(sampling*np.log(hi/lo)))+1
     wave = np.exp(np.linspace(np.log(lo),np.log(hi),n))
+    if wave_grid is not None:
+        wave=np.asarray(wave_grid,float)
+        if (wave.ndim!=1 or len(wave)<3 or not np.isfinite(wave).all() or
+                np.any(np.diff(wave)<=0) or not np.isclose(wave[0],lo,rtol=0,atol=1e-9) or
+                not np.isclose(wave[-1],hi,rtol=0,atol=1e-9)):
+            raise ValueError('Invalid explicit master wavelength grid')
+        dx=np.diff(np.log(wave))
+        if not np.allclose(dx,dx.mean(),rtol=1e-5,atol=1e-12):
+            raise ValueError('Master grid must be uniformly log spaced')
+        n=len(wave)
     # Work in wavenumber during line calculation; oversample the output grid.
     step = 1e7/hi/sampling/2
     output = Path(output)
@@ -47,6 +57,8 @@ def precompute(profile, output, lo, hi, sampling=3000000, cache_dir=None,
                     databank='hitran', isotope='all', diluent='air',
                     medium='vacuum', cutoff=0, truncation=25, neighbour_lines=25,
                     wavenumber_step_cm=step)
+    if wave_grid is not None:
+        settings['grid_sha256']=hashlib.sha256(wave.astype('<f8',copy=False).tobytes()).hexdigest()
     fingerprint = digest(dict(settings=settings, profile=profile))
     if output.exists() and not rebuild:
         with h5py.File(output, 'r') as h:
