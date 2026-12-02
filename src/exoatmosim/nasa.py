@@ -147,7 +147,7 @@ def parameters_from_row(row: Any, *, resolution: int = 300_000,
         'Rs': rs, 'Ms': ms, 'logg': val('st_logg'),
         'metallicity': val('st_met'),
         'stellar_type': str(val('st_spectype', default='nan') or 'nan').strip() or 'nan',
-        'Hmag': val('sy_hmag'), 'Kmag': val('sy_kmag'), 'Jmag': val('sy_jmag'),
+        'Imag': val('sy_imag'), 'Hmag': val('sy_hmag'), 'Kmag': val('sy_kmag'), 'Jmag': val('sy_jmag'),
         'Gyr_age': val('st_age'), 'loggp': loggp,
         'lampoo': val('pl_projobliq', default=0.0), 'resolution': resolution,
         'observatory': 'paranal', 'air': air,
@@ -163,7 +163,7 @@ _GROUPS = (
     ('Planet and orbit (catalogue values; verify missing nan values)',
      'P a aRstar Rp Mp K RpRstar inclination Tc Tp T14 Teq ecc impact omega loggp'.split()),
     ('Host star and system',
-     'RA DEC Rs Ms Teff logg metallicity stellar_type vsini vsys Hmag Kmag Jmag Gyr_age lampoo'.split()),
+     'RA DEC Rs Ms Teff logg metallicity stellar_type vsini vsys Hmag Kmag Jmag Imag Gyr_age lampoo'.split()),
     ('Observatory and observing defaults (adapt to planned observations)',
      'resolution observatory air transit_flag lat long elev observation_window_hours readout exposure_time'.split()),
 )
@@ -299,8 +299,8 @@ def find_parameters(planetname: str, resolution: int = 300_000,
         # Do not add workflow defaults during a catalogue refresh: an existing
         # hand-edited configuration must be preserved exactly apart from NASA keys.
     else:
-        from .instruments import instrument_resource
-        instrument_resource(instrument)  # Reject missing/unsupported instrument orders.
+        from .instruments import load_instrument_orders
+        load_instrument_orders(instrument)  # Reject missing/unsupported instrument orders.
         site_values = load_site_config(site_config) if site_config else None
         text = format_science_config(params, site_values=site_values)
         config = Config.from_text(text)
