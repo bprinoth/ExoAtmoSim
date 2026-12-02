@@ -179,7 +179,11 @@ def build(profile,output,lo=300.,hi=2600.,tile_nm=25.,database_tag='hitran-defau
                 water_boundaries_km=boundaries,database_tag=database_tag,
                 radis_version=radis.__version__,tile_nm=tile_nm,lo_nm=lo,hi_nm=hi,
                 overlap_diagnostics=seams))
-        os.link(temp,output)
+        # Same-filesystem rename works on external drives without hard links.
+        # Do not replace an existing master; concurrent builders are unsupported.
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(output)
+        os.replace(temp,output)
     print(f'Saved master library: {output}',flush=True)
     print(f'Maximum reference transmission seam difference: {max((s["max_transmission_difference"] for s in seams),default=0.):.3g}',flush=True)
 
