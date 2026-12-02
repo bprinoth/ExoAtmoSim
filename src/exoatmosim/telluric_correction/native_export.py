@@ -67,6 +67,9 @@ def export_exposure(source, folder, output, overwrite=False):
             if overwrite:
                 os.replace(path,dest)
             else:
-                # Exclusive publication: cannot overwrite an existing file.
-                os.link(path,dest)
+                # External filesystems may not support hard links. Recheck
+                # before renaming; concurrent writers are unsupported.
+                if dest.exists() or dest.is_symlink():
+                    raise FileExistsError(dest)
+                os.replace(path,dest)
     return dest
