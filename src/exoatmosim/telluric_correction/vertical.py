@@ -7,7 +7,7 @@ import h5py
 from .precompute import digest
 from .optical_depth import write_library
 
-def regroup(source, output, boundaries, cache_dir=None):
+def regroup(source, output, boundaries, cache_dir=None, allow_empty=False):
     source, output = Path(source), Path(output)
     boundaries = np.asarray(boundaries,float)
     if boundaries.ndim != 1 or not len(boundaries) or not np.all(np.isfinite(boundaries)) or np.any(np.diff(boundaries)<=0):
@@ -23,7 +23,8 @@ def regroup(source, output, boundaries, cache_dir=None):
     profile=meta['profile']
     if meta['fingerprint'] != digest(dict(settings=settings,profile=profile)):
         raise ValueError('Source library fingerprint mismatch')
-    if 'H2O' not in names or 'H2O' in meta.get('empty_species',[]):
+    empty_water='H2O' in meta.get('empty_species',[])
+    if 'H2O' not in names or (empty_water and not allow_empty):
         raise ValueError('No water optical depths available')
     cache=Path(cache_dir) if cache_dir else source.parent/'.layer_cache'
     groups=np.zeros((len(boundaries)+1,len(wave)))
@@ -37,18 +38,19 @@ def regroup(source, output, boundaries, cache_dir=None):
         i=np.searchsorted(boundaries,float(layer['altitude_km']),side='right')
         key=cache/(digest(dict(settings=settings,molecule='H2O',pressure_bar=p,
                               temperature_K=t,thickness_m=l,vmr=q))+'.npy')
-        if not key.is_file():
-            raise FileNotFoundError(f'Missing cached water layer: {key}; rerun original precompute')
-        a=np.load(key,allow_pickle=False)
-        if a.shape!=wave.shape or not np.all(np.isfinite(a)) or np.any(a<0):
-            raise ValueError(f'Invalid cached layer: {key}')
-        groups[i]+=a
+        if not empty_water:
+            if not key.is_file():
+                raise FileNotFoundError(f'Missing cached water layer: {key}; rerun original precompute')
+            a=np.load(key,allow_pickle=False)
+            if a.shape!=wave.shape or not np.all(np.isfinite(a)) or np.any(a<0):
+                raise ValueError(f'Invalid cached layer: {key}')
+            groups[i]+=a
         counts[i]+=1
         pwv[i]+=p*1e5/(1.380649e-23*t)*l*q*2.9915076e-26
     j=names.index('H2O')
     if not np.allclose(groups.sum(axis=0),tau[j],rtol=1e-10,atol=1e-12):
         raise ValueError('Regrouped water does not reproduce original library')
-    if np.any(counts==0) or np.any(pwv<=0) or np.any(np.max(groups,axis=1)==0):
+    if np.any(counts==0) or np.any(pwv<=0) or (not allow_empty and np.any(np.max(groups,axis=1)==0)):
         raise ValueError('Empty water group')
     labels=[f'H2O_group{i+1}' for i in range(len(groups))]
     info=dict(meta)
