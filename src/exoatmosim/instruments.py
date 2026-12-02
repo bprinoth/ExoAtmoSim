@@ -131,8 +131,8 @@ def load_instrument_orders(instrument):
     import numpy as np
     if canonical_instrument(instrument) == 'VIOLA_VIS':
         # One independent sample per nominal resolution element; no measured order layout.
-        n = int(np.ceil(300000 * np.log(780. / 650.))) + 1
-        return [np.geomspace(650., 780., n)]
+        n = int(np.ceil(300000 * np.log(780. / 700.))) + 1
+        return [np.geomspace(700., 780., n)]
     resource = instrument_resource(instrument, 'orders')
     if resource.suffix == '.npz':
         with np.load(resource, allow_pickle=False) as archive:
