@@ -28,7 +28,7 @@ def resolve_config(config_path: Path | None, *, planet: str | None,
                    data_dir: Path = Path('data'), fresh: bool = False,
                    instrument: str | None = None) -> Path:
     """Reuse the user's science config unless explicitly asked for NASA creation."""
-    supported = ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_J', 'VIOLA_H', 'VIOLA_K')
+    supported = ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_J', 'VIOLA_H', 'VIOLA_K', 'VIOLA_VIS')
     if instrument is not None and instrument.upper() not in supported:
         raise ValueError(f'Unsupported instrument {instrument!r}; choose from {supported}')
     if config_path is not None and planet is not None:
@@ -105,7 +105,7 @@ def _run_pipeline(config_path: Path, *, snr: float | None = None, seed: int = 42
     config_path = Path(config_path).resolve()
     cfg = Config.from_file(config_path)
     instrument = str(cfg.get('instrument', '')).upper()
-    if instrument not in ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_J', 'VIOLA_H', 'VIOLA_K'):
+    if instrument not in ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_J', 'VIOLA_H', 'VIOLA_K', 'VIOLA_VIS'):
         raise ValueError(f'Unsupported full-pipeline instrument: {instrument}')
     chemistry = str(cfg.get('chemistry', 'fastchem')).lower()
     if chemistry not in ('fastchem', 'kaltenegger'):
