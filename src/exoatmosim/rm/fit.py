@@ -20,16 +20,23 @@ def main():
     p.add_argument("--night",type=Path,required=True)
     p.add_argument("--config",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--u1",type=float,required=True,help="Quadratic limb darkening for observed band")
-    p.add_argument("--u2",type=float,required=True)
-    p.add_argument("--beta",type=float,required=True,help="Gaussian line dispersion in km/s")
+    p.add_argument("--u1",type=float,help="Quadratic limb darkening for observed band; defaults to config rm_u1")
+    p.add_argument("--u2",type=float,help="Defaults to config rm_u2")
+    p.add_argument("--beta",type=float,help="Gaussian line dispersion in km/s; defaults to config rm_beta_kms")
     p.add_argument("--vsini-sigma",type=float,help="External Gaussian uncertainty in km/s; otherwise fixed")
     p.add_argument("--k-sigma",type=float,help="External Gaussian uncertainty in m/s; otherwise fixed")
     p.add_argument("--steps",type=int,default=3000)
     p.add_argument("--burn",type=int,default=1000)
     p.add_argument("--seed",type=int,default=42)
     args=p.parse_args()
-    if not 0<=args.burn<args.steps or not np.isfinite([args.u1,args.u2,args.beta]).all() or args.beta<=0 or args.u1<0 or args.u1+args.u2>=1 or args.u1+2*args.u2<0:
+    cfg=Config.from_file(args.config)
+    for arg,key in (("u1","rm_u1"),("u2","rm_u2"),("beta","rm_beta_kms"),
+                    ("vsini_sigma","rm_vsini_sigma_kms"),("k_sigma","rm_k_sigma_ms")):
+        if getattr(args,arg) is None and key in cfg:
+            setattr(args,arg,cfg.get_float(key))
+    if any(v is None for v in (args.u1,args.u2,args.beta)):
+        p.error("Supply --u1, --u2, --beta or config rm_u1, rm_u2, rm_beta_kms for the observed band")
+    if not 0<=args.burn<args.steps or not np.isfinite([args.u1,args.u2,args.beta]).all() or args.beta<=0 or args.u1<0 or args.u1+args.u2>1 or args.u1+2*args.u2<0:
         p.error("Invalid sampling, limb darkening or beta")
     for sigma in (args.vsini_sigma,args.k_sigma):
         if sigma is not None and (not np.isfinite(sigma) or sigma<=0): p.error("Prior sigma must be positive")
@@ -38,7 +45,6 @@ def main():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    cfg=Config.from_file(args.config)
     fixed={k:cfg.get_float(k) for k in ("P","Tc","T14","aRstar","RpRstar","inclination","ecc","vsini","K")}
     fixed["omega"]=cfg.get_float("omega",np.nan)
     if fixed["ecc"]==0 and not np.isfinite(fixed["omega"]): fixed["omega"]=90.
