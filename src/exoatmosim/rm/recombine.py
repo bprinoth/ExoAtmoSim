@@ -213,19 +213,50 @@ def main():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig,ax=plt.subplots(3,1,sharex=True,figsize=(10,9))
     times={r["exposure"]:r["bjd"] for r in rows}
-    for a,result,label in zip(ax,(baseline,weighted,optimized),("All formal","Eligible empirical","Optimized")):
+    def display_series(result):
         epochs,v,u=result
         t=np.array([times[i]-tc for i in epochs])
-        orb=orbit(t,P,e,w,K*1000)
+        residual=v-orbit(t,P,e,w,K*1000)
         oot=np.isin(epochs,oot_epochs)
-        residual=v-orb;residual-=np.mean(residual[oot])
-        a.errorbar(t*24,residual,yerr=u,fmt=".",label=label)
-        h=settings["duration_hours"]/2;a.axvspan(-h,h,alpha=.12);a.axvline(-h,ls="--",color=".5");a.axvline(h,ls="--",color=".5")
-        a.set_ylabel("Orbit-subtracted RV [m/s]");a.legend()
+        if not np.any(oot):raise ValueError("No OOT points for plotting zero point")
+        return t*24,residual-np.mean(residual[oot]),u
+    def decorate(a):
+        h=settings["duration_hours"]/2
+        a.axvspan(-h,h,alpha=.10,color="tab:blue")
+        for contact in (-h,0,h):a.axvline(contact,ls="--",color=".5",lw=.8)
+        a.axhline(0,color=".6",lw=.7)
+        a.set_ylabel("Orbit-subtracted RV [m/s]")
+    datasets=[(baseline,"All formal"),(weighted,"Eligible empirical"),(optimized,"Optimized")]
+    series=[(display_series(result),label) for result,label in datasets]
+    fig,ax=plt.subplots(3,1,sharex=True,sharey=True,figsize=(10,9))
+    for a,((t,v,u),label) in zip(ax,series):
+        a.errorbar(t,v,yerr=u,fmt=".",label=f"{label} | median error {np.median(u):.1f} m/s")
+        decorate(a);a.legend()
     ax[-1].set_xlabel("Hours from mid-transit")
-    fig.tight_layout();fig.savefig(args.output/"comparison.png",dpi=150);plt.close(fig)
+    fig.tight_layout();fig.savefig(args.output/"comparison.png",dpi=150)
+    limits=ax[0].get_ylim();plt.close(fig)
+    fig,a=plt.subplots(figsize=(11,5))
+    for (t,v,u),label in series:
+        a.errorbar(t,v,yerr=u,fmt=".-",alpha=.65,lw=.7,label=label)
+    decorate(a);a.set_ylim(limits);a.legend()
+    a.set_xlabel("Hours from mid-transit")
+    fig.tight_layout();fig.savefig(args.output/"overlay.png",dpi=150);plt.close(fig)
+    detectors=[]
+    for detector in sorted({s.split("_")[0] for s in selected}):
+        folder=args.output/detector
+        with (folder/"combined.csv").open() as f:rr=list(csv.DictReader(f))
+        detectors.append((detector,display_series(([int(r["native_index"]) for r in rr],
+            np.array([float(r["rv_ms"]) for r in rr]),np.array([float(r["error_ms"]) for r in rr])))))
+    if detectors:
+        fig,axes=plt.subplots(len(detectors),1,sharex=True,sharey=True,figsize=(10,3*len(detectors)),squeeze=False)
+        ot,ov,ou=series[-1][0]
+        for a,(label,(t,v,u)) in zip(axes[:,0],detectors):
+            a.errorbar(t,v,yerr=u,fmt=".",label=label)
+            a.plot(ot,ov,color="k",alpha=.55,lw=1,label="Optimized all detectors")
+            decorate(a);a.legend()
+        axes[-1,0].set_xlabel("Hours from mid-transit")
+        fig.tight_layout();fig.savefig(args.output/"detectors.png",dpi=150);plt.close(fig)
     print("Selected:",selected,"CV RMS:",best["cv_rms_ms"],flush=True)
 
 
