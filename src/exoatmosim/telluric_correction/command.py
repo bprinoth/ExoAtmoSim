@@ -24,7 +24,7 @@ def add_arguments(p):
     p.add_argument('--input',required=True,type=Path)
     p.add_argument('--output',type=Path,help='Additional corrected FITS copies with original filenames and layout')
     p.add_argument('--data-dir',type=Path,default=Path('data'))
-    p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__STARE_*.fits')
+    p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__*.fits')
     p.add_argument('--fits-target',help='Override FITS OBJECT name; default accepts planet or host name')
     p.add_argument('--cache-dir',type=Path,default=Path('telluric_data'))
     p.add_argument('--atm',type=Path,help='Local MIPAS equ.atm reference profile')
