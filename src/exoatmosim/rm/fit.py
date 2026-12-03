@@ -40,7 +40,9 @@ def main():
         p.error("Invalid sampling, limb darkening or beta")
     for sigma in (args.vsini_sigma,args.k_sigma):
         if sigma is not None and (not np.isfinite(sigma) or sigma<=0): p.error("Prior sigma must be positive")
-    from rmfit import RMHirano, get_rv_curve
+    from rmfit import RMHirano
+    from radvel.orbit import timetrans_to_timeperi
+    from radvel.kepler import rv_drive
     import emcee
     import matplotlib
     matplotlib.use("Agg")
@@ -107,7 +109,11 @@ def main():
         d=dict(fixed);d.update(zip(names,x));return d
     def model(x,times,rm=True):
         d=unpack(x)
-        orbital=get_rv_curve(times,P=d["P"],tc=0.,e=d["ecc"],omega=d["omega"],K=d["K"])
+        # Relative days are valid for RadVel, but some rmfit releases convert
+        # get_rv_curve inputs into calendar dates and reject JD near zero.
+        omega_rad=np.deg2rad(d["omega"])
+        t_peri=timetrans_to_timeperi(tc=0.,per=d["P"],ecc=d["ecc"],omega=omega_rad)
+        orbital=rv_drive(np.asarray(times,dtype=float),[d["P"],t_peri,d["ecc"],omega_rad,d["K"]])
         if not rm:return orbital,np.zeros_like(orbital)
         anomaly=RMHirano(d["lambda_deg"],d["vsini"],d["P"],0.,d["aRstar"],d["inclination"],
                          d["RpRstar"],d["ecc"],d["omega"],[args.u1,args.u2],args.beta,
