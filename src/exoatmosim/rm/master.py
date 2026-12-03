@@ -1,0 +1,189 @@
+"""Regularized out-of-transit master and native-pixel differential RV diagnostic.
+
+The master is fitted directly to the reference pixels, with a Gaussian
+resolution operator for each exposure. No target spectrum is resampled.
+"""
+import argparse
+import json
+from pathlib import Path
+import numpy as np
+from scipy.interpolate import BSpline
+from scipy.sparse import diags, vstack
+from scipy.sparse.linalg import lsqr
+from scipy.optimize import minimize_scalar, brentq
+from .differential import load_epoch
+from .extract import write_csv
+from .rv import C
+
+GH_X, GH_W = np.polynomial.hermite.hermgauss(9)
+GH_W = GH_W / np.sqrt(np.pi)
+
+
+def extra_sigma(resolution, base_resolution):
+    return C / np.sqrt(8*np.log(2)) * np.sqrt(max(0., resolution**-2-base_resolution**-2))
+
+
+def design(x, knots, width):
+    a = None
+    for q, w in zip(GH_X, GH_W):
+        b = BSpline.design_matrix(x+np.sqrt(2)*width*q, knots, 3)*w
+        a = b if a is None else a+b
+    return a
+
+
+def coverage(x, ref):
+    """Count only reference intervals bounded by adjacent good pixels."""
+    w, _, _, m, _ = ref
+    j = np.searchsorted(w, x)
+    left = np.clip(j-1,0,len(w)-1)
+    right = np.clip(j,0,len(w)-1)
+    return ((j>0)&(j<len(w))&m[left]&m[right]
+            &((w[right]-w[left])<1.6*np.median(np.diff(w))))
+
+
+def master(refs, base_resolution, spacing=1., penalty=.3):
+    lo = min(r[0][0] for r in refs)-12
+    hi = max(r[0][-1] for r in refs)+12
+    edges = np.linspace(lo,hi,int(np.ceil((hi-lo)/spacing))+1)
+    knots = np.r_[np.repeat(lo,3),edges,np.repeat(hi,3)]
+    matrices=[]; vectors=[]; weights=[]
+    for x,f,s,m,r in refs:
+        a=design(x[m],knots,extra_sigma(r,base_resolution))
+        matrices.append(a.multiply(1/s[m,None]))
+        vectors.append(f[m]/s[m]); weights.extend(1/s[m])
+    n=len(knots)-4
+    d=diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
+    # Penalize curvature and weakly anchor completely unconstrained coefficients.
+    strength=np.median(weights)*penalty
+    anchor=diags(np.full(n,np.median(weights)*.001))
+    a=vstack([*matrices,d*strength,anchor]).tocsr()
+    y=np.r_[*vectors,np.zeros(n-2),np.full(n,np.median(weights)*.001)]
+    sol=lsqr(a,y,atol=1e-10,btol=1e-10,iter_lim=10*n)
+    if sol[1] not in (1,2,4,5): raise ValueError(f"Master solver failed: {sol[1]}")
+    spline=BSpline(knots,sol[0],3,extrapolate=False)
+    grid=np.arange(lo,hi,.1)
+    count=sum(coverage(grid,r).astype(int) for r in refs)
+    return spline,grid,count
+
+
+def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2):
+    x,f,s,m,r=epoch
+    spline,grid,count=model
+    width=extra_sigma(r,base_resolution)
+    margin=half_width+np.sqrt(2)*width*max(abs(GH_X))+.1
+    # Require coverage throughout the velocity-search and convolution interval.
+    bad=np.r_[0,np.cumsum(count<minimum_refs)]
+    left=np.searchsorted(grid,x-margin,side="left")
+    right=np.searchsorted(grid,x+margin,side="right")
+    good=m&(left>0)&(right<len(grid))&(right>left)&(bad[right]==bad[left])
+    q,y,e=x[good],f[good],s[good]
+    if len(q)<100 or np.ptp(q)<=0: raise ValueError("Insufficient supported master pixels")
+    p=np.polynomial.legendre.legvander(2*(q-q.min())/np.ptp(q)-1,2)
+    def spectrum(v):
+        return sum(w*spline(q-v+np.sqrt(2)*width*z) for z,w in zip(GH_X,GH_W))
+    def profile(v):
+        a=spectrum(v)[:,None]*p/e[:,None]
+        coef,_,rank,_=np.linalg.lstsq(a,y/e,rcond=None)
+        if rank!=3: return np.inf
+        residual=y/e-a@coef
+        return float(residual@residual)
+    vgrid=np.linspace(-half_width,half_width,401)
+    chi=np.array([profile(v) for v in vgrid])
+    j=int(np.argmin(chi))
+    if j in (0,len(chi)-1) or not np.isfinite(chi[j]): raise ValueError("Minimum at boundary or invalid")
+    opt=minimize_scalar(profile,bounds=(vgrid[j-1],vgrid[j+1]),method="bounded",options={"xatol":1e-8})
+    if not opt.success: raise ValueError("RV optimizer failed")
+    v=opt.x; best=opt.fun
+    crossings=[]
+    for edge in (-half_width,half_width):
+        prev=v
+        for t in np.linspace(v,edge,401)[1:]:
+            if profile(t)-best>1:
+                crossings.append(brentq(lambda z:profile(z)-best-1,min(prev,t),max(prev,t)))
+                break
+            prev=t
+    minima=np.flatnonzero((chi[1:-1]<chi[:-2])&(chi[1:-1]<chi[2:]))+1
+    others=[chi[k]-best for k in minima if abs(vgrid[k]-v)>.025]
+    competing=min(others,default=np.inf)
+    error=(crossings[1]-crossings[0])*500 if len(crossings)==2 else np.nan
+    status="ambiguous" if competing<9 or not np.isfinite(error) else "ok"
+    return dict(rv_ms=v*1000,error_ms=error,chi2_red=best/(len(q)-4),
+                pixels=len(q),second_min_delta_chi2=competing,status=status),vgrid*1000,chi-best
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--night",type=Path,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--segment",default="D3_04_01")
+    p.add_argument("--references",nargs="+",type=int,required=True)
+    p.add_argument("--transmission",type=float,default=0.)
+    p.add_argument("--spacing",type=float,default=1.)
+    p.add_argument("--penalty",type=float,default=.3)
+    p.add_argument("--half-width",type=float,default=1.)
+    args=p.parse_args()
+    refs=sorted(set(args.references))
+    if len(refs)<3 or not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
+        p.error("Require >=3 distinct references and valid fit settings")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    meta=json.loads((args.night/"processing.json").read_text())["exposures"]
+    epochs={}; failures=[]
+    for folder in sorted((args.night/"native").glob("exposure_*")):
+        suffix=folder.name.removeprefix("exposure_")
+        if not suffix.isdecimal(): continue
+        i=int(suffix)
+        if i>=len(meta): raise ValueError("Unexpected native exposure index")
+        try: epochs[i]=load_epoch(folder/(args.segment+".npz"),meta[i],args.transmission)
+        except (OSError,ValueError,KeyError) as exc: failures.append(dict(native_index=i,reason=str(exc)))
+    if not set(refs)<=epochs.keys(): raise ValueError(f"Missing reference exposures: {set(refs)-epochs.keys()}")
+    base=max(r[-1] for r in epochs.values())
+    full=master([epochs[i] for i in refs],base,args.spacing,args.penalty)
+    args.output.mkdir(parents=True,exist_ok=False)
+    spline,grid,count=full
+    np.savez_compressed(args.output/"master.npz",wavelength_nm=np.exp(grid/C),flux=spline(grid),
+                        reference_count=count,reference_indices=refs,resolution=base)
+    (args.output/"settings.json").write_text(json.dumps(dict(references=refs,segment=args.segment,
+        base_resolution=base,spacing=args.spacing,penalty=args.penalty,transmission=args.transmission,
+        uncertainty="conditional on master and telluric calibration; shared covariance not included"),indent=2))
+    fig,ax=plt.subplots(figsize=(13,4))
+    for i in refs:
+        x,f,s,m,r=epochs[i]
+        ax.plot(np.exp(x/C),np.where(m,f,np.nan),alpha=.4,lw=.6,label=str(i))
+    ax.plot(np.exp(grid/C),np.where(count>=2,spline(grid),np.nan),"k",lw=.8,label="Master at base R")
+    ax.set(xlabel="Calibrated vacuum wavelength [nm]",ylabel="Normalized flux"); ax.legend()
+    fig.tight_layout(); fig.savefig(args.output/"master.png",dpi=150); plt.close(fig)
+    rows=[]; curves={}
+    for i,epoch in sorted(epochs.items()):
+        row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,status="failed")
+        try:
+            # Leave each OOT epoch out of its own reference to avoid self-fit.
+            model=master([epochs[j] for j in refs if j!=i],base,args.spacing,args.penalty) if i in refs else full
+            result,v,chi=fit_epoch(epoch,model,base,args.half_width)
+            row.update(result); curves[str(i)]=np.stack([v,chi])
+        except (ValueError,np.linalg.LinAlgError) as exc: row["reason"]=str(exc)
+        rows.append(row)
+        print(i,row["status"],row.get("rv_ms",""),flush=True)
+    write_csv(args.output/"rv.csv",rows)
+    if failures: write_csv(args.output/"failed.csv",failures)
+    np.savez_compressed(args.output/"likelihoods.npz",**curves)
+    fig,ax=plt.subplots(figsize=(9,5))
+    for r in rows:
+        if str(r["native_index"]) in curves:
+            v,chi=curves[str(r["native_index"])]
+            ax.plot(v,chi,alpha=.4,lw=.8)
+    ax.set(xlabel="Relative RV [m/s]",ylabel="Delta chi squared",ylim=(0,30))
+    fig.tight_layout(); fig.savefig(args.output/"likelihoods.png",dpi=150); plt.close(fig)
+    fig,ax=plt.subplots(figsize=(9,4))
+    origin=meta[refs[0]]["bjd_tdb"]
+    for status in ("ok","ambiguous"):
+        rr=[r for r in rows if r["status"]==status]
+        if rr: ax.errorbar([(r["bjd"]-origin)*24 for r in rr],[r["rv_ms"] for r in rr],
+                           yerr=[r["error_ms"] for r in rr],fmt=".",label=status)
+    ax.set(xlabel="Hours from first reference",ylabel="Relative RV [m/s]"); ax.legend()
+    fig.tight_layout(); fig.savefig(args.output/"rv.png",dpi=150); plt.close(fig)
+
+
+if __name__=="__main__":
+    main()
