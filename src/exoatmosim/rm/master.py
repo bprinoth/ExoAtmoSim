@@ -7,6 +7,7 @@ import argparse
 import json
 from pathlib import Path
 import numpy as np
+from .timing import resolve_timing, select_references
 from scipy.interpolate import BSpline
 from scipy.sparse import diags, vstack
 from scipy.sparse.linalg import lsqr
@@ -129,7 +130,7 @@ def main():
     p.add_argument("--night",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--segment",default="D3_04_01")
-    p.add_argument("--references",nargs="+",type=int,required=True)
+    p.add_argument("--references",nargs="+",type=int)
     p.add_argument("--transmission",type=float,default=0.)
     p.add_argument("--spacing",type=float,default=1.)
     p.add_argument("--penalty",type=float,default=.3)
@@ -137,28 +138,22 @@ def main():
     p.add_argument("--edge-pixels",type=int,default=100)
     p.add_argument("--clip-sigma",type=float,default=5.)
     p.add_argument("--clip-iterations",type=int,default=2)
-    p.add_argument("--mid-transit",type=float,required=True,help="BJD TDB of this transit")
-    p.add_argument("--duration-hours",type=float,required=True)
+    p.add_argument("--config",type=Path,help="Planet config containing P, Tc, T14")
+    p.add_argument("--mid-transit",type=float,help="BJD TDB of this transit")
+    p.add_argument("--duration-hours",type=float)
     p.add_argument("--oot-margin-minutes",type=float,default=5.)
     args=p.parse_args()
-    if not np.isfinite([args.mid_transit,args.duration_hours,args.oot_margin_minutes,args.clip_sigma]).all() or args.edge_pixels<0 or args.clip_sigma<0 or args.clip_iterations<0 or args.duration_hours<=0 or args.oot_margin_minutes<0:
+    if not np.isfinite([args.oot_margin_minutes,args.clip_sigma]).all() or args.edge_pixels<0 or args.clip_sigma<0 or args.clip_iterations<0 or args.oot_margin_minutes<0:
         p.error("Invalid clipping or transit settings")
-    refs=sorted(set(args.references))
-    if len(refs)<3 or not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
+    if not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
         p.error("Require >=3 distinct references and valid fit settings")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     meta=json.loads((args.night/"processing.json").read_text())["exposures"]
+    oot=resolve_timing(args,meta)
     t1=args.mid_transit-args.duration_hours/48
     t4=args.mid_transit+args.duration_hours/48
-    margin=args.oot_margin_minutes/1440
-    def oot(i):
-        m=meta[i]
-        t=m["bjd_tdb"]; half=m["exposure_s"]/172800
-        return t+half<=t1-margin or t-half>=t4+margin
-    if any(i<0 or i>=len(meta) or not oot(i) for i in refs):
-        p.error("Reference exposures must lie entirely outside transit plus safety margin")
     print(f"Transit BJD TDB: T1={t1:.9f}, center={args.mid_transit:.9f}, T4={t4:.9f}",flush=True)
     epochs={}; failures=[]
     for folder in sorted((args.night/"native").glob("exposure_*")):
@@ -168,7 +163,8 @@ def main():
         if i>=len(meta): raise ValueError("Unexpected native exposure index")
         try: epochs[i]=load_epoch(folder/(args.segment+".npz"),meta[i],args.transmission,edge_pixels=args.edge_pixels)
         except (OSError,ValueError,KeyError) as exc: failures.append(dict(native_index=i,reason=str(exc)))
-    if not set(refs)<=epochs.keys(): raise ValueError(f"Missing reference exposures: {set(refs)-epochs.keys()}")
+    refs=select_references(args.references,epochs.keys(),oot)
+    print(f"OOT references: {refs}",flush=True)
     base=max(r[-1] for r in epochs.values())
     full=master([epochs[i] for i in refs],base,args.spacing,args.penalty)
     args.output.mkdir(parents=True,exist_ok=False)
