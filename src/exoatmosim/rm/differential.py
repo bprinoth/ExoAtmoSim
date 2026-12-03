@@ -15,8 +15,14 @@ from .extract import read_segment, write_csv
 from .rv import C, log_doppler
 
 
-def load_epoch(path, meta, threshold):
+def load_epoch(path, meta, threshold, edge_pixels=0):
     w, f, s, mask, t, drift, resolution = read_segment(path, threshold)
+    if edge_pixels < 0 or 2*edge_pixels >= len(w):
+        raise ValueError("Invalid detector edge trim")
+    if edge_pixels:
+        mask = mask.copy()
+        mask[:edge_pixels] = False
+        mask[-edge_pixels:] = False
     x = np.full(w.shape, np.nan)
     valid = np.isfinite(w) & (w > 0)
     x[valid] = C*(np.log(w[valid])+log_doppler(meta["berv_kms"])-log_doppler(drift))
