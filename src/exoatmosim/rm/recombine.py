@@ -83,20 +83,20 @@ def main():
         folders={int(p.name.split("_")[-1]):p for p in (args.night/"native").glob("exposure_*") if p.is_dir() and p.name.split("_")[-1].isdigit()}
         for r in rows:
             if not r["oot"]:continue
-            w,f,e,m,t,_,_=read_segment(folders[r["exposure"]]/(r["segment"]+".npz"),float(settings.get("transmission",0)))
+            wave,flux,sigma,mask,transmission,_,_=read_segment(folders[r["exposure"]]/(r["segment"]+".npz"),float(settings.get("transmission",0)))
             edge=int(settings.get("edge_pixels",0))
-            if edge:m[:edge]=False;m[-edge:]=False
-            good=np.flatnonzero(m)
+            if edge:mask[:edge]=False;mask[-edge:]=False
+            good=np.flatnonzero(mask)
             if len(good)<100:raise ValueError("Insufficient pixels for telluric information proxy")
             # Differentiate only contiguous valid runs; never bridge masked gaps.
             numerator=denominator=0.
             for run in np.split(good,np.flatnonzero(np.diff(good)>1)+1):
                 if len(run)<9:continue
-                x=np.log(w[run])
+                x=np.log(wave[run])
                 if not (np.all(np.diff(x)>0) or np.all(np.diff(x)<0)):continue
-                derivative=np.gradient(gaussian_filter1d(f[run],2),x)
-                info=(derivative/e[run])**2
-                info=info[3:-3];trans=t[run][3:-3]
+                derivative=np.gradient(gaussian_filter1d(flux[run],2),x)
+                info=(derivative/sigma[run])**2
+                info=info[3:-3];trans=transmission[run][3:-3]
                 numerator+=np.sum(info*np.clip(trans,0,1)**2)
                 denominator+=np.sum(info)
             if not np.isfinite(denominator) or denominator<=0:raise ValueError("No spectral information")
