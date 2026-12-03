@@ -32,6 +32,12 @@ def main():
     p.add_argument("--u1-sigma",type=float)
     p.add_argument("--u2-sigma",type=float)
     p.add_argument("--beta-sigma",type=float)
+    p.add_argument("--lambda-prior-deg",type=float,help="Literature projected obliquity prior center")
+    p.add_argument("--lambda-sigma-deg",type=float,help="Angular Gaussian prior width")
+    p.add_argument("--lambda-unsigned",action="store_true",help="Allow both signs of literature obliquity")
+    p.add_argument("--atm-width-max-kms",type=float,default=30.)
+    p.add_argument("--atm-wind-max-kms",type=float,default=30.)
+    p.add_argument("--atm-strength-max",type=float,default=.1)
     p.add_argument("--atmosphere",action="store_true",help="Borsa-inspired IR absorption response")
     p.add_argument("--kp-kms",type=float,help="Planet orbital semi-amplitude; otherwise derive from geometry")
     p.add_argument("--atm-width-kms",type=float,default=5.,help="Atmospheric Gaussian dispersion initial value")
@@ -49,7 +55,13 @@ def main():
         if getattr(args,arg) is None and key in cfg: setattr(args,arg,cfg.get_float(key))
     if args.kp_kms is not None and (not np.isfinite(args.kp_kms) or args.kp_kms<=0):
         p.error("Invalid Kp")
-    if not 0.5<=args.atm_width_kms<=30: p.error("Atmospheric width must be 0.5–30 km/s")
+    if (args.lambda_prior_deg is None)!=(args.lambda_sigma_deg is None):
+        p.error("Supply both lambda prior center and sigma")
+    if args.lambda_prior_deg is not None and (not np.isfinite([args.lambda_prior_deg,args.lambda_sigma_deg]).all() or abs(args.lambda_prior_deg)>180 or args.lambda_sigma_deg<=0):
+        p.error("Invalid lambda prior")
+    if args.lambda_unsigned and args.lambda_prior_deg is None: p.error("Unsigned prior needs a center")
+    if not np.isfinite([args.atm_width_max_kms,args.atm_wind_max_kms,args.atm_strength_max]).all() or not .5<=args.atm_width_kms<=args.atm_width_max_kms or args.atm_width_max_kms<=.5 or args.atm_wind_max_kms<=0 or not 0<args.atm_strength_max<=1:
+        p.error("Invalid atmospheric prior bounds")
     if any(v is None for v in (args.u1,args.u2,args.beta)):
         p.error("Supply --u1, --u2, --beta or config rm_u1, rm_u2, rm_beta_kms for the observed band")
     if not 0<=args.burn<args.steps or not np.isfinite([args.u1,args.u2,args.beta]).all() or args.beta<=0 or args.u1<0 or args.u1+args.u2>1 or args.u1+2*args.u2<0:
@@ -118,6 +130,17 @@ def main():
     bounds=[(-180.,180.),(0.,max(500.,10*scale))]
     centers=[0.,min(scale,bounds[1][1]/2)]
     prior={"lambda_deg":{"uniform":bounds[0]},"jitter_ms":{"uniform":bounds[1]}}
+    if args.lambda_prior_deg is not None:
+        prior["lambda_deg"]={"angular_normal":[args.lambda_prior_deg,args.lambda_sigma_deg],"unsigned":args.lambda_unsigned,"bounds":bounds[0]}
+    def angle_delta(angle,center):
+        return (angle-center+180)%360-180
+    def lambda_logprior(angle):
+        if args.lambda_prior_deg is None:return 0.
+        center=args.lambda_prior_deg; sig=args.lambda_sigma_deg
+        lp=-.5*(angle_delta(angle,center)/sig)**2
+        if args.lambda_unsigned:
+            lp=np.logaddexp(lp,-.5*(angle_delta(angle,-center)/sig)**2)-np.log(2.)
+        return float(lp)
     for name,value,sigma in (("vsini",fixed["vsini"],args.vsini_sigma),("K",fixed["K"],args.k_sigma)):
         if sigma is not None:
             names.append(name);bounds.append((max(1e-8,value-8*sigma),value+8*sigma));centers.append(value)
@@ -135,9 +158,9 @@ def main():
             centers.append(value);prior[name]={"normal":[value,sigma],"bounds":bounds[-1]}
     if args.atmosphere:
         for name,limits,center in (
-            ("atm_strength",(0.,.1),.001),
-            ("atm_wind_kms",(-30.,30.),0.),
-            ("atm_width_kms",(.5,30.),args.atm_width_kms)):
+            ("atm_strength",(0.,args.atm_strength_max),min(.001,args.atm_strength_max/2)),
+            ("atm_wind_kms",(-args.atm_wind_max_kms,args.atm_wind_max_kms),0.),
+            ("atm_width_kms",(.5,args.atm_width_max_kms),args.atm_width_kms)):
             names.append(name);bounds.append(limits);centers.append(center);prior[name]={"uniform":limits}
     def unpack(x):
         d=dict(fixed);d.update(zip(names,x));return d
@@ -187,9 +210,11 @@ def main():
         for name,spec in prior.items():
             if "normal" in spec:
                 mu,sigma=spec["normal"];val-=.5*((d[name]-mu)/sigma)**2
+        if rm: val+=lambda_logprior(d["lambda_deg"])
         return float(val) if np.isfinite(val) else -np.inf
     trials=[]
-    for angle in np.linspace(-165,165,12):
+    angles=np.linspace(-165,165,12) if args.lambda_prior_deg is None else np.array([args.lambda_prior_deg,*([-args.lambda_prior_deg] if args.lambda_unsigned else [])])
+    for angle in angles:
         start=np.array(centers);start[0]=angle
         opt=minimize(lambda x:-likelihood(x),start,bounds=bounds,method="Powell")
         if np.isfinite(opt.fun):trials.append(opt)
@@ -202,7 +227,11 @@ def main():
     for i in range(nwalkers):
         for attempt in range(1000):
             x=best.copy()
-            x[0]=rng.uniform(-180,180)
+            if args.lambda_prior_deg is None:
+                x[0]=rng.uniform(-180,180)
+            else:
+                mu=args.lambda_prior_deg*(-1 if args.lambda_unsigned and i%2 else 1)
+                x[0]=angle_delta(rng.normal(mu,args.lambda_sigma_deg),0.)
             x[1]=rng.uniform(.01,min(bounds[1][1],max(1.,best[1]*3+scale)))
             for k in range(2,len(names)):
                 lo,hi=bounds[k];spec=prior[names[k]]
