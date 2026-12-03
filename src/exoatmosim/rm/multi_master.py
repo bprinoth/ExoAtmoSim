@@ -27,6 +27,9 @@ def main():
     p.add_argument("--clip-sigma",type=float,default=5.)
     p.add_argument("--clip-iterations",type=int,default=2)
     p.add_argument("--transmission",type=float,default=0.)
+    p.add_argument("--align-stellar",action="store_true")
+    p.add_argument("--align-iterations",type=int,default=8)
+    p.add_argument("--align-tolerance-ms",type=float,default=2.)
     p.add_argument("--exclude",nargs="*",default=[])
     args=p.parse_args()
     import matplotlib
@@ -56,6 +59,9 @@ def main():
         out=args.output/segment
         cmd=[sys.executable,"-u","-m","exoatmosim.rm.master","--night",str(args.night),
              "--output",str(out),"--segment",segment]
+        if args.align_stellar:
+            cmd.extend(["--align-stellar","--align-iterations",str(args.align_iterations),
+                        "--align-tolerance-ms",str(args.align_tolerance_ms)])
         if args.references is not None: cmd.extend(["--references",*map(str,args.references)])
         for key in ("mid_transit","duration_hours","oot_margin_minutes","edge_pixels",
                     "clip_sigma","clip_iterations","transmission"):
