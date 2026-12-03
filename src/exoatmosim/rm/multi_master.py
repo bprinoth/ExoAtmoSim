@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import numpy as np
+from .timing import resolve_timing, select_references
 from .extract import combine, write_csv, read_segment
 
 
@@ -17,9 +18,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--night",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--references",type=int,nargs="+",required=True)
-    p.add_argument("--mid-transit",type=float,required=True)
-    p.add_argument("--duration-hours",type=float,required=True)
+    p.add_argument("--references",type=int,nargs="+")
+    p.add_argument("--config",type=Path,help="Planet config containing P, Tc, T14")
+    p.add_argument("--mid-transit",type=float)
+    p.add_argument("--duration-hours",type=float)
     p.add_argument("--oot-margin-minutes",type=float,default=5.)
     p.add_argument("--edge-pixels",type=int,default=100)
     p.add_argument("--clip-sigma",type=float,default=5.)
@@ -38,6 +40,12 @@ def main():
         i=int(suffix)
         if i>=len(meta) or i in folders: raise ValueError(f"Invalid native index {i}")
         folders[i]=folder
+    oot=resolve_timing(args,meta)
+    # Auto mode selects usable OOT spectra independently for each segment.
+    if args.references is not None:
+        args.references=select_references(args.references,folders.keys(),oot)
+    else:
+        print("Candidate OOT indices:",[i for i in sorted(folders) if oot(i)],flush=True)
     segments=sorted({f.stem for folder in folders.values() for f in folder.glob("D*.npz")})
     if not segments: raise ValueError("No native segments")
     args.output.mkdir(parents=True,exist_ok=False)
@@ -47,7 +55,8 @@ def main():
         print("Segment",segment,flush=True)
         out=args.output/segment
         cmd=[sys.executable,"-u","-m","exoatmosim.rm.master","--night",str(args.night),
-             "--output",str(out),"--segment",segment,"--references",*map(str,args.references)]
+             "--output",str(out),"--segment",segment]
+        if args.references is not None: cmd.extend(["--references",*map(str,args.references)])
         for key in ("mid_transit","duration_hours","oot_margin_minutes","edge_pixels",
                     "clip_sigma","clip_iterations","transmission"):
             cmd.extend(["--"+key.replace("_","-"),str(getattr(args,key))])
