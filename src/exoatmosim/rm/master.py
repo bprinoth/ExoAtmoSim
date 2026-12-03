@@ -125,6 +125,47 @@ def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip
                 pixels=len(q),initial_pixels=initial_pixels,clipped_pixels=initial_pixels-len(q),second_min_delta_chi2=competing,status=status),vgrid*1000,chi-best
 
 
+def aligned_master(epochs, refs, base_resolution, spacing, penalty,
+                   half_width=1., iterations=8, tolerance_ms=2.,
+                   clip_sigma=5., clip_iterations=2):
+    """Align training references only, in a fixed zero-mean velocity gauge.
+
+    Shift wavelength coordinates, never interpolate flux or modify input arrays.
+    The withheld target must not appear in refs. Each iteration measures
+    residual shifts against a master built without that reference.
+    """
+    refs=list(refs)
+    if len(refs)<4:
+        raise ValueError("Iterative alignment needs at least four training references")
+    shifts=np.zeros(len(refs))
+    history=[]
+    def shifted(i):
+        x,f,s,m,r=epochs[refs[i]]
+        return x-shifts[i],f,s,m,r
+    for iteration in range(iterations):
+        updates=[]
+        for i in range(len(refs)):
+            model=master([shifted(j) for j in range(len(refs)) if j!=i],
+                         base_resolution,spacing,penalty)
+            result,_,_=fit_epoch(shifted(i),model,base_resolution,half_width,
+                                 clip_sigma=clip_sigma,clip_iterations=clip_iterations)
+            if result["status"]!="ok":
+                raise ValueError(f"Unidentifiable alignment RV for reference {refs[i]}")
+            updates.append(result["rv_ms"]/1000)
+        updates=np.asarray(updates)
+        updates-=updates.mean()
+        # Damping avoids overshooting the leave-one-out fixed point.
+        shifts+=.7*updates
+        shifts-=shifts.mean()
+        maximum=float(np.max(np.abs(updates))*1000)
+        history.append(maximum)
+        if maximum<=tolerance_ms:break
+    converged=history[-1]<=tolerance_ms
+    model=master([shifted(i) for i in range(len(refs))],base_resolution,spacing,penalty)
+    return model,dict(reference_indices=refs,shifts_kms=shifts.tolist(),
+                      max_update_ms=history,converged=converged)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--night",type=Path,required=True)
@@ -132,6 +173,9 @@ def main():
     p.add_argument("--segment",default="D3_04_01")
     p.add_argument("--references",nargs="+",type=int)
     p.add_argument("--transmission",type=float,default=0.)
+    p.add_argument("--align-stellar",action="store_true",help="Iteratively align OOT reference spectra only")
+    p.add_argument("--align-iterations",type=int,default=8)
+    p.add_argument("--align-tolerance-ms",type=float,default=2.)
     p.add_argument("--spacing",type=float,default=1.)
     p.add_argument("--penalty",type=float,default=.3)
     p.add_argument("--half-width",type=float,default=1.)
@@ -147,6 +191,8 @@ def main():
         p.error("Invalid clipping or transit settings")
     if not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
         p.error("Require >=3 distinct references and valid fit settings")
+    if args.align_iterations<1 or not np.isfinite(args.align_tolerance_ms) or args.align_tolerance_ms<=0:
+        p.error("Invalid alignment settings")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -166,12 +212,32 @@ def main():
     refs=select_references(args.references,epochs.keys(),oot)
     print(f"OOT references: {refs}",flush=True)
     base=max(r[-1] for r in epochs.values())
-    full=master([epochs[i] for i in refs],base,args.spacing,args.penalty)
+    alignment={}
+    def build(training):
+        if not args.align_stellar:
+            return master([epochs[i] for i in training],base,args.spacing,args.penalty),0.
+        model,diag=aligned_master(epochs,training,base,args.spacing,args.penalty,
+            args.half_width,args.align_iterations,args.align_tolerance_ms,
+            args.clip_sigma,args.clip_iterations)
+        alignment["full" if list(training)==list(refs) else str(next(i for i in refs if i not in training))]=diag
+        if not diag["converged"]:
+            raise ValueError(f"Stellar alignment failed to converge: {diag}")
+        # A LOO template has its own arbitrary zero point. Transfer it into
+        # the full template gauge using shifts of shared training references.
+        gauge=0.
+        if list(training)!=list(refs):
+            full_shifts=dict(zip(alignment["full"]["reference_indices"],alignment["full"]["shifts_kms"]))
+            gauge=float(np.mean([full_shifts[i]-v for i,v in zip(training,diag["shifts_kms"])]))
+        return model,gauge
+    if args.align_stellar and len(refs)<5:
+        raise ValueError("Aligned extraction requires at least five OOT references for independent LOO alignment")
+    full,_=build(refs)
     args.output.mkdir(parents=True,exist_ok=False)
     spline,grid,count=full
     np.savez_compressed(args.output/"master.npz",wavelength_nm=np.exp(grid/C),flux=spline(grid),
                         reference_count=count,reference_indices=refs,resolution=base)
     (args.output/"settings.json").write_text(json.dumps(dict(references=refs,segment=args.segment,
+        align_stellar=args.align_stellar,align_iterations=args.align_iterations,align_tolerance_ms=args.align_tolerance_ms,
         base_resolution=base,spacing=args.spacing,penalty=args.penalty,transmission=args.transmission,
         edge_pixels=args.edge_pixels,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations,
         mid_transit=args.mid_transit,duration_hours=args.duration_hours,oot_margin_minutes=args.oot_margin_minutes,
@@ -179,6 +245,7 @@ def main():
     fig,ax=plt.subplots(figsize=(13,4))
     for i in refs:
         x,f,s,m,r=epochs[i]
+        if args.align_stellar:x=x-alignment["full"]["shifts_kms"][refs.index(i)]
         ax.plot(np.exp(x/C),np.where(m,f,np.nan),alpha=.4,lw=.6,label=str(i))
     ax.plot(np.exp(grid/C),np.where(count>=2,spline(grid),np.nan),"k",lw=.8,label="Master at base R")
     ax.set(xlabel="Calibrated vacuum wavelength [nm]",ylabel="Normalized flux"); ax.legend()
@@ -188,9 +255,10 @@ def main():
         row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,out_of_transit=oot(i),hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,status="failed")
         try:
             # Leave each OOT epoch out of its own reference to avoid self-fit.
-            model=master([epochs[j] for j in refs if j!=i],base,args.spacing,args.penalty) if i in refs else full
+            model,gauge=build([j for j in refs if j!=i]) if i in refs else (full,0.)
             result,v,chi=fit_epoch(epoch,model,base,args.half_width,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations)
-            row.update(result); curves[str(i)]=np.stack([v,chi])
+            result["rv_ms"]+=1000*gauge
+            row.update(result); curves[str(i)]=np.stack([v+1000*gauge,chi])
         except (ValueError,np.linalg.LinAlgError) as exc: row["reason"]=str(exc)
         rows.append(row)
         print(i,row["status"],row.get("rv_ms",""),flush=True)
@@ -200,6 +268,8 @@ def main():
     for r in rows:
         r["rv_outlier_flag"]=bool(r["status"]=="ok" and np.isfinite(scatter) and scatter>0
             and abs(r["rv_ms"]-center)>5*np.hypot(scatter,r["error_ms"]))
+    if args.align_stellar:
+        (args.output/"alignment.json").write_text(json.dumps(alignment,indent=2))
     write_csv(args.output/"rv.csv",rows)
     if failures: write_csv(args.output/"failed.csv",failures)
     np.savez_compressed(args.output/"likelihoods.npz",**curves)
