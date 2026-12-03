@@ -25,6 +25,16 @@ def main():
     p.add_argument("--beta",type=float,help="Gaussian line dispersion in km/s; defaults to config rm_beta_kms")
     p.add_argument("--vsini-sigma",type=float,help="External Gaussian uncertainty in km/s; otherwise fixed")
     p.add_argument("--k-sigma",type=float,help="External Gaussian uncertainty in m/s; otherwise fixed")
+    p.add_argument("--tc-sigma-min",type=float,help="Transit epoch prior uncertainty at observed epoch, minutes")
+    p.add_argument("--ars-sigma",type=float)
+    p.add_argument("--rprs-sigma",type=float)
+    p.add_argument("--inclination-sigma",type=float)
+    p.add_argument("--u1-sigma",type=float)
+    p.add_argument("--u2-sigma",type=float)
+    p.add_argument("--beta-sigma",type=float)
+    p.add_argument("--atmosphere",action="store_true",help="Borsa-inspired IR absorption response")
+    p.add_argument("--kp-kms",type=float,help="Planet orbital semi-amplitude; otherwise derive from geometry")
+    p.add_argument("--atm-width-kms",type=float,default=5.,help="Atmospheric Gaussian dispersion initial value")
     p.add_argument("--steps",type=int,default=3000)
     p.add_argument("--burn",type=int,default=1000)
     p.add_argument("--seed",type=int,default=42)
@@ -34,11 +44,17 @@ def main():
                     ("vsini_sigma","rm_vsini_sigma_kms"),("k_sigma","rm_k_sigma_ms")):
         if getattr(args,arg) is None and key in cfg:
             setattr(args,arg,cfg.get_float(key))
+    for arg in ("tc_sigma_min","ars_sigma","rprs_sigma","inclination_sigma","u1_sigma","u2_sigma","beta_sigma"):
+        key="rm_"+arg
+        if getattr(args,arg) is None and key in cfg: setattr(args,arg,cfg.get_float(key))
+    if args.kp_kms is not None and (not np.isfinite(args.kp_kms) or args.kp_kms<=0):
+        p.error("Invalid Kp")
+    if not 0.5<=args.atm_width_kms<=30: p.error("Atmospheric width must be 0.5–30 km/s")
     if any(v is None for v in (args.u1,args.u2,args.beta)):
         p.error("Supply --u1, --u2, --beta or config rm_u1, rm_u2, rm_beta_kms for the observed band")
     if not 0<=args.burn<args.steps or not np.isfinite([args.u1,args.u2,args.beta]).all() or args.beta<=0 or args.u1<0 or args.u1+args.u2>1 or args.u1+2*args.u2<0:
         p.error("Invalid sampling, limb darkening or beta")
-    for sigma in (args.vsini_sigma,args.k_sigma):
+    for sigma in (args.vsini_sigma,args.k_sigma,args.tc_sigma_min,args.ars_sigma,args.rprs_sigma,args.inclination_sigma,args.u1_sigma,args.u2_sigma,args.beta_sigma):
         if sigma is not None and (not np.isfinite(sigma) or sigma<=0): p.error("Prior sigma must be positive")
     from rmfit import RMHirano
     from radvel.orbit import timetrans_to_timeperi
@@ -53,6 +69,7 @@ def main():
     if not np.isfinite(list(fixed.values())).all(): raise ValueError("Nonfinite required orbital/stellar config values")
     if not (fixed["P"]>0 and fixed["Tc"]>2400000 and 0<fixed["T14"]<24*fixed["P"] and fixed["aRstar"]>1 and 0<fixed["RpRstar"]<1 and 0<fixed["inclination"]<180 and 0<=fixed["ecc"]<1 and fixed["vsini"]>0 and fixed["K"]>=0):
         raise ValueError("Unphysical config values")
+    fixed.update(dt_min=0.,u1=args.u1,u2=args.u2,beta=args.beta,atm_strength=0.,atm_wind_kms=0.,atm_width_kms=args.atm_width_kms)
     fixed["K"]*=1000 # ExoAtmoSim config km/s, rmfit m/s
     meta=json.loads((args.night/"processing.json").read_text())["exposures"]
     with args.rv.open() as f: rows=list(csv.DictReader(f))
@@ -105,30 +122,71 @@ def main():
         if sigma is not None:
             names.append(name);bounds.append((max(1e-8,value-8*sigma),value+8*sigma));centers.append(value)
             prior[name]={"normal":[value,sigma],"bounds":bounds[-1]}
+    for name,value,sigma,physical in (
+        ("dt_min",0.,args.tc_sigma_min,(-fixed["P"]*720,fixed["P"]*720)),
+        ("aRstar",fixed["aRstar"],args.ars_sigma,(1.00001,np.inf)),
+        ("RpRstar",fixed["RpRstar"],args.rprs_sigma,(1e-5,.999)),
+        ("inclination",fixed["inclination"],args.inclination_sigma,(1e-5,179.999)),
+        ("u1",args.u1,args.u1_sigma,(0.,2.)),
+        ("u2",args.u2,args.u2_sigma,(-1.,1.)),
+        ("beta",args.beta,args.beta_sigma,(.1,np.inf))):
+        if sigma is not None:
+            names.append(name);bounds.append((max(physical[0],value-8*sigma),min(physical[1],value+8*sigma)))
+            centers.append(value);prior[name]={"normal":[value,sigma],"bounds":bounds[-1]}
+    if args.atmosphere:
+        for name,limits,center in (
+            ("atm_strength",(0.,.1),.001),
+            ("atm_wind_kms",(-30.,30.),0.),
+            ("atm_width_kms",(.5,30.),args.atm_width_kms)):
+            names.append(name);bounds.append(limits);centers.append(center);prior[name]={"uniform":limits}
     def unpack(x):
         d=dict(fixed);d.update(zip(names,x));return d
     def model(x,times,rm=True):
         d=unpack(x)
         # Relative days are valid for RadVel, but some rmfit releases convert
         # get_rv_curve inputs into calendar dates and reject JD near zero.
+        center=d["dt_min"]/1440
         omega_rad=np.deg2rad(d["omega"])
-        t_peri=timetrans_to_timeperi(tc=0.,per=d["P"],ecc=d["ecc"],omega=omega_rad)
+        t_peri=timetrans_to_timeperi(tc=center,per=d["P"],ecc=d["ecc"],omega=omega_rad)
         orbital=rv_drive(np.asarray(times,dtype=float),[d["P"],t_peri,d["ecc"],omega_rad,d["K"]])
-        if not rm:return orbital,np.zeros_like(orbital)
-        anomaly=RMHirano(d["lambda_deg"],d["vsini"],d["P"],0.,d["aRstar"],d["inclination"],
-                         d["RpRstar"],d["ecc"],d["omega"],[args.u1,args.u2],args.beta,
+        if not rm:return orbital,np.zeros_like(orbital),np.zeros_like(orbital)
+        anomaly=RMHirano(d["lambda_deg"],d["vsini"],d["P"],center,d["aRstar"],d["inclination"],
+                         d["RpRstar"],d["ecc"],d["omega"],[d["u1"],d["u2"]],d["beta"],
                          d["vsini"]/1.31,supersample_factor=1,exp_time=0.,limb_dark="quadratic").evaluate(times)
-        return orbital,anomaly
+        atmospheric=np.zeros_like(orbital)
+        if args.atmosphere:
+            from rmfit import get_lc_batman
+            # Planet velocity relative to star, opposite stellar reflex.
+            # aRstar * Rs is the relative orbital semi-major axis.
+            rs=cfg.get_float("Rs")
+            kp=args.kp_kms if args.kp_kms is not None else (
+                2*np.pi*d["aRstar"]*rs*695700*np.sin(np.deg2rad(d["inclination"])) /
+                (d["P"]*86400*np.sqrt(1-d["ecc"]**2))-d["K"]/1000)
+            if not np.isfinite(kp) or kp<=0: raise ValueError("Invalid planetary Kp; supply --kp-kms")
+            vp=-rv_drive(np.asarray(times,dtype=float),[d["P"],t_peri,d["ecc"],omega_rad,kp+d["K"]/1000])+d["atm_wind_kms"]
+            # Use broadband transit flux as illumination/overlap proxy.
+            flux=get_lc_batman(times,center,d["P"],d["inclination"],d["RpRstar"],
+                               d["aRstar"],d["ecc"],d["omega"],u=[d["u1"],d["u2"]],
+                               supersample_factor=1,exp_time=0.,limbdark="quadratic")
+            envelope=np.maximum(0.,1-flux)/d["RpRstar"]**2
+            # Linearized velocity response to an extra absorption Gaussian
+            # in an effective Gaussian stellar line (not an exact pixel model).
+            ss=np.hypot(d["vsini"]/1.31,d["beta"])
+            sa=d["atm_width_kms"]
+            atmospheric=1000*d["atm_strength"]*envelope*vp*(2*ss**2/(ss**2+sa**2))**1.5*np.exp(-vp**2/(2*(ss**2+sa**2)))
+        return orbital,anomaly,atmospheric
     def integrated(x,rm=True):
         return tuple(v.reshape(len(t),9)@weights for v in model(x,sample,rm))
     def likelihood(x,rm=True):
         if any(not lo<=v<=hi for v,(lo,hi) in zip(x,bounds)):return -np.inf
         d=unpack(x); variance=eigen+d["jitter_ms"]**2
-        a,b=integrated(x,rm)
-        res=z-W@(a+b)
+        if d["u1"]<0 or d["u1"]+d["u2"]>1 or d["u1"]+2*d["u2"]<0: return -np.inf
+        a,b,c=integrated(x,rm)
+        res=z-W@(a+b+c)
         val=-.5*np.sum(res**2/variance+np.log(2*np.pi*variance))
-        for name,sigma in (("vsini",args.vsini_sigma),("K",args.k_sigma)):
-            if sigma is not None: val-=.5*((d[name]-fixed[name])/sigma)**2
+        for name,spec in prior.items():
+            if "normal" in spec:
+                mu,sigma=spec["normal"];val-=.5*((d[name]-mu)/sigma)**2
         return float(val) if np.isfinite(val) else -np.inf
     trials=[]
     for angle in np.linspace(-165,165,12):
@@ -147,13 +205,14 @@ def main():
             x[0]=rng.uniform(-180,180)
             x[1]=rng.uniform(.01,min(bounds[1][1],max(1.,best[1]*3+scale)))
             for k in range(2,len(names)):
-                lo,hi=bounds[k];x[k]=np.clip(rng.normal(centers[k],prior[names[k]]["normal"][1]),lo+1e-10,hi-1e-10)
+                lo,hi=bounds[k];spec=prior[names[k]]
+                x[k]=np.clip(rng.normal(centers[k],spec["normal"][1]),lo+1e-10,hi-1e-10) if "normal" in spec else rng.uniform(lo,hi)
             if np.isfinite(likelihood(x)):break
         else:raise ValueError("Could not initialize walkers")
         initial[i]=x
     args.output.mkdir(parents=True,exist_ok=False)
     (args.output/"priors.json").write_text(json.dumps(dict(fixed_config=fixed,free=prior,mid_transit_bjd=tc,
-        u1=args.u1,u2=args.u2,beta_kms=args.beta,sigma_model="vsini/1.31",covariance=covariance_source,
+        atmosphere=args.atmosphere,kp_kms=args.kp_kms,atmospheric_model="Borsa-inspired Gaussian absorption response; not pixel-level IR calibration",u1=args.u1,u2=args.u2,beta_kms=args.beta,sigma_model="vsini/1.31",covariance=covariance_source,
         offset="arbitrary constant removed by orthonormal contrasts",config=str(args.config),
         input_rv=str(args.rv),indices=indices,seed=args.seed,steps=args.steps,burn=args.burn,
         caveat="Formal covariance excludes shared template/calibration noise; no time-correlated noise model"),indent=2))
@@ -177,22 +236,26 @@ def main():
                 rm_log_posterior=likelihood(best),orbit_only_log_posterior=likelihood(null.x,False),
                 warning="Posterior convergence and systematics must be checked; log posterior difference is not a detection significance.")
     (args.output/"summary.json").write_text(json.dumps(report,indent=2))
-    a,b=integrated(best); offset=float(np.mean(y-a-b))
-    residual=y-a-b-offset
+    a,b,c=integrated(best); offset=float(np.mean(y-a-b-c))
+    residual=y-a-b-c-offset
     write_csv(args.output/"fit.csv",[dict(native_index=i,bjd=float(tt+tc),rv_ms=float(v),error_ms=float(e),
-        orbit_ms=float(oo),rm_ms=float(rr),offset_ms=offset,model_ms=float(oo+rr+offset),residual_ms=float(res))
-        for i,tt,v,e,oo,rr,res in zip(indices,t,y,err,a,b,residual)])
-    dense=np.linspace(t.min(),t.max(),1000);oa,ob=model(best,dense)
+        orbit_ms=float(oo),rm_ms=float(rr),atmosphere_ms=float(aa),offset_ms=offset,model_ms=float(oo+rr+aa+offset),residual_ms=float(res))
+        for i,tt,v,e,oo,rr,aa,res in zip(indices,t,y,err,a,b,c,residual)])
+    dense=np.linspace(t.min(),t.max(),1000);oa,ob,oc=model(best,dense)
     fig,ax=plt.subplots(3,1,sharex=True,figsize=(10,9))
     ax[0].errorbar(t*24,y,yerr=err,fmt=".k",label="Observed RV")
-    ax[0].plot(dense*24,oa+ob+offset,label="MAP orbit + RM")
+    ax[0].plot(dense*24,oa+ob+oc+offset,label="MAP total")
     ax[0].plot(dense*24,oa+offset,"--",label="Orbit + offset")
     ax[1].errorbar(t*24,y-a-offset,yerr=err,fmt=".k")
-    ax[1].plot(dense*24,ob,label="MAP RM")
+    ax[1].plot(dense*24,ob+oc,label="MAP total RM")
+    if args.atmosphere:
+        ax[1].plot(dense*24,ob,"--",label="Classical RM")
+        ax[1].plot(dense*24,oc,":",label="Atmospheric response")
     ax[2].errorbar(t*24,residual,yerr=err,fmt=".k")
     for axis,label in zip(ax,("RV [m/s]","Orbit-subtracted RV [m/s]","Residual [m/s]")):
-        axis.axvspan(-h*24,h*24,alpha=.1);axis.axvline(-h*24,ls="--",color=".5")
-        axis.axvline(h*24,ls="--",color=".5");axis.axhline(0,color=".7",lw=.6);axis.set_ylabel(label)
+        shift=unpack(best)["dt_min"]/60
+        axis.axvspan(shift-h*24,shift+h*24,alpha=.1);axis.axvline(shift-h*24,ls="--",color=".5")
+        axis.axvline(shift+h*24,ls="--",color=".5");axis.axvline(shift,ls=":",color=".5");axis.axhline(0,color=".7",lw=.6);axis.set_ylabel(label)
     ax[0].legend();ax[1].legend();ax[-1].set_xlabel("Hours from config mid-transit")
     fig.tight_layout();fig.savefig(args.output/"fit.png",dpi=160);plt.close(fig)
     fig,axes=plt.subplots(len(names),1,sharex=True,figsize=(10,2*len(names)),squeeze=False)
