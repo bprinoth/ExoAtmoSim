@@ -139,7 +139,7 @@ def main(argv=None):
     p.add_argument('--libraries',type=Path,required=True)
     p.add_argument('--master-library',type=Path)
     p.add_argument('--master-pressure-tolerance-hpa',type=float,default=0.)
-    p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__STARE_*.fits')
+    p.add_argument('--pattern',default='VIPER_Extr1D_PRIMARY__*.fits')
     p.add_argument('--reference',default='D2_05_01')
     p.add_argument('--adaptive-iterations',type=int,default=4)
     p.add_argument('--adaptive-tolerance',type=float,default=.02)
