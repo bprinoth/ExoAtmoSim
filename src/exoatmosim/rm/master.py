@@ -66,7 +66,7 @@ def master(refs, base_resolution, spacing=1., penalty=.3):
     return spline,grid,count
 
 
-def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2):
+def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip_sigma=0., clip_iterations=2):
     x,f,s,m,r=epoch
     spline,grid,count=model
     width=extra_sigma(r,base_resolution)
@@ -81,19 +81,32 @@ def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2):
     p=np.polynomial.legendre.legvander(2*(q-q.min())/np.ptp(q)-1,2)
     def spectrum(v):
         return sum(w*spline(q-v+np.sqrt(2)*width*z) for z,w in zip(GH_X,GH_W))
-    def profile(v):
+    def residuals(v):
         a=spectrum(v)[:,None]*p/e[:,None]
         coef,_,rank,_=np.linalg.lstsq(a,y/e,rcond=None)
-        if rank!=3: return np.inf
-        residual=y/e-a@coef
+        if rank!=3: raise ValueError('Singular continuum fit')
+        return y/e-a@coef
+    def profile(v):
+        residual=residuals(v)
         return float(residual@residual)
     vgrid=np.linspace(-half_width,half_width,401)
-    chi=np.array([profile(v) for v in vgrid])
-    j=int(np.argmin(chi))
-    if j in (0,len(chi)-1) or not np.isfinite(chi[j]): raise ValueError("Minimum at boundary or invalid")
-    opt=minimize_scalar(profile,bounds=(vgrid[j-1],vgrid[j+1]),method="bounded",options={"xatol":1e-8})
-    if not opt.success: raise ValueError("RV optimizer failed")
-    v=opt.x; best=opt.fun
+    initial_pixels=len(q)
+    for iteration in range(clip_iterations+1):
+        chi=np.array([profile(v) for v in vgrid])
+        j=int(np.argmin(chi))
+        if j in (0,len(chi)-1) or not np.isfinite(chi[j]): raise ValueError("Minimum at boundary or invalid")
+        opt=minimize_scalar(profile,bounds=(vgrid[j-1],vgrid[j+1]),method="bounded",options={"xatol":1e-8})
+        if not opt.success: raise ValueError("RV optimizer failed")
+        v=opt.x; best=opt.fun
+        if not clip_sigma or iteration==clip_iterations: break
+        res=residuals(v)
+        center=np.median(res)
+        scale=max(1.,1.4826*np.median(abs(res-center)))
+        keep=abs(res-center)<=clip_sigma*scale
+        if keep.all(): break
+        if keep.sum()<100 or keep.sum()<.8*initial_pixels:
+            raise ValueError("Excessive spectral clipping")
+        q,y,e,p=q[keep],y[keep],e[keep],p[keep]
     crossings=[]
     for edge in (-half_width,half_width):
         prev=v
@@ -108,7 +121,7 @@ def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2):
     error=(crossings[1]-crossings[0])*500 if len(crossings)==2 else np.nan
     status="ambiguous" if competing<9 or not np.isfinite(error) else "ok"
     return dict(rv_ms=v*1000,error_ms=error,chi2_red=best/(len(q)-4),
-                pixels=len(q),second_min_delta_chi2=competing,status=status),vgrid*1000,chi-best
+                pixels=len(q),initial_pixels=initial_pixels,clipped_pixels=initial_pixels-len(q),second_min_delta_chi2=competing,status=status),vgrid*1000,chi-best
 
 
 def main():
@@ -121,7 +134,15 @@ def main():
     p.add_argument("--spacing",type=float,default=1.)
     p.add_argument("--penalty",type=float,default=.3)
     p.add_argument("--half-width",type=float,default=1.)
+    p.add_argument("--edge-pixels",type=int,default=100)
+    p.add_argument("--clip-sigma",type=float,default=5.)
+    p.add_argument("--clip-iterations",type=int,default=2)
+    p.add_argument("--mid-transit",type=float,required=True,help="BJD TDB of this transit")
+    p.add_argument("--duration-hours",type=float,required=True)
+    p.add_argument("--oot-margin-minutes",type=float,default=5.)
     args=p.parse_args()
+    if not np.isfinite([args.mid_transit,args.duration_hours,args.oot_margin_minutes,args.clip_sigma]).all() or args.edge_pixels<0 or args.clip_sigma<0 or args.clip_iterations<0 or args.duration_hours<=0 or args.oot_margin_minutes<0:
+        p.error("Invalid clipping or transit settings")
     refs=sorted(set(args.references))
     if len(refs)<3 or not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
         p.error("Require >=3 distinct references and valid fit settings")
@@ -129,13 +150,23 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     meta=json.loads((args.night/"processing.json").read_text())["exposures"]
+    t1=args.mid_transit-args.duration_hours/48
+    t4=args.mid_transit+args.duration_hours/48
+    margin=args.oot_margin_minutes/1440
+    def oot(i):
+        m=meta[i]
+        t=m["bjd_tdb"]; half=m["exposure_s"]/172800
+        return t+half<=t1-margin or t-half>=t4+margin
+    if any(i<0 or i>=len(meta) or not oot(i) for i in refs):
+        p.error("Reference exposures must lie entirely outside transit plus safety margin")
+    print(f"Transit BJD TDB: T1={t1:.9f}, center={args.mid_transit:.9f}, T4={t4:.9f}",flush=True)
     epochs={}; failures=[]
     for folder in sorted((args.night/"native").glob("exposure_*")):
         suffix=folder.name.removeprefix("exposure_")
         if not suffix.isdecimal(): continue
         i=int(suffix)
         if i>=len(meta): raise ValueError("Unexpected native exposure index")
-        try: epochs[i]=load_epoch(folder/(args.segment+".npz"),meta[i],args.transmission)
+        try: epochs[i]=load_epoch(folder/(args.segment+".npz"),meta[i],args.transmission,edge_pixels=args.edge_pixels)
         except (OSError,ValueError,KeyError) as exc: failures.append(dict(native_index=i,reason=str(exc)))
     if not set(refs)<=epochs.keys(): raise ValueError(f"Missing reference exposures: {set(refs)-epochs.keys()}")
     base=max(r[-1] for r in epochs.values())
@@ -146,6 +177,8 @@ def main():
                         reference_count=count,reference_indices=refs,resolution=base)
     (args.output/"settings.json").write_text(json.dumps(dict(references=refs,segment=args.segment,
         base_resolution=base,spacing=args.spacing,penalty=args.penalty,transmission=args.transmission,
+        edge_pixels=args.edge_pixels,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations,
+        mid_transit=args.mid_transit,duration_hours=args.duration_hours,oot_margin_minutes=args.oot_margin_minutes,
         uncertainty="conditional on master and telluric calibration; shared covariance not included"),indent=2))
     fig,ax=plt.subplots(figsize=(13,4))
     for i in refs:
@@ -156,15 +189,21 @@ def main():
     fig.tight_layout(); fig.savefig(args.output/"master.png",dpi=150); plt.close(fig)
     rows=[]; curves={}
     for i,epoch in sorted(epochs.items()):
-        row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,status="failed")
+        row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,out_of_transit=oot(i),hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,status="failed")
         try:
             # Leave each OOT epoch out of its own reference to avoid self-fit.
             model=master([epochs[j] for j in refs if j!=i],base,args.spacing,args.penalty) if i in refs else full
-            result,v,chi=fit_epoch(epoch,model,base,args.half_width)
+            result,v,chi=fit_epoch(epoch,model,base,args.half_width,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations)
             row.update(result); curves[str(i)]=np.stack([v,chi])
         except (ValueError,np.linalg.LinAlgError) as exc: row["reason"]=str(exc)
         rows.append(row)
         print(i,row["status"],row.get("rv_ms",""),flush=True)
+    baseline=np.array([r["rv_ms"] for r in rows if r["status"]=="ok" and r["out_of_transit"]])
+    center=np.median(baseline) if len(baseline)>=3 else np.nan
+    scatter=1.4826*np.median(abs(baseline-center)) if len(baseline)>=3 else np.nan
+    for r in rows:
+        r["rv_outlier_flag"]=bool(r["status"]=="ok" and np.isfinite(scatter) and scatter>0
+            and abs(r["rv_ms"]-center)>5*np.hypot(scatter,r["error_ms"]))
     write_csv(args.output/"rv.csv",rows)
     if failures: write_csv(args.output/"failed.csv",failures)
     np.savez_compressed(args.output/"likelihoods.npz",**curves)
@@ -176,12 +215,21 @@ def main():
     ax.set(xlabel="Relative RV [m/s]",ylabel="Delta chi squared",ylim=(0,30))
     fig.tight_layout(); fig.savefig(args.output/"likelihoods.png",dpi=150); plt.close(fig)
     fig,ax=plt.subplots(figsize=(9,4))
-    origin=meta[refs[0]]["bjd_tdb"]
+    origin=args.mid_transit
+    ax.axvspan(-args.duration_hours/2,args.duration_hours/2,color="tab:blue",alpha=.10,label="Transit")
+    for t,label in [(-args.duration_hours/2,"Ingress"),(0.,"Mid-transit"),(args.duration_hours/2,"Egress")]:
+        ax.axvline(t,ls="--",color="0.5",lw=.8)
+        ax.text(t,.98,label,transform=ax.get_xaxis_transform(),rotation=90,va="top",ha="right",fontsize=8,clip_on=True)
     for status in ("ok","ambiguous"):
         rr=[r for r in rows if r["status"]==status]
         if rr: ax.errorbar([(r["bjd"]-origin)*24 for r in rr],[r["rv_ms"] for r in rr],
                            yerr=[r["error_ms"] for r in rr],fmt=".",label=status)
-    ax.set(xlabel="Hours from first reference",ylabel="Relative RV [m/s]"); ax.legend()
+    flagged=[r for r in rows if r["rv_outlier_flag"]]
+    if flagged: ax.scatter([r["hours_from_mid"] for r in flagged],[r["rv_ms"] for r in flagged],
+                           facecolors="none",edgecolors="red",s=65,label="RV flag (retained)")
+    times=[r["hours_from_mid"] for r in rows]
+    ax.set_xlim(min(times)-.15,max(times)+.15)
+    ax.set(xlabel="Hours from mid-transit",ylabel="Relative RV [m/s]"); ax.legend()
     fig.tight_layout(); fig.savefig(args.output/"rv.png",dpi=150); plt.close(fig)
 
 
