@@ -67,7 +67,7 @@ def master(refs, base_resolution, spacing=1., penalty=.3):
     return spline,grid,count
 
 
-def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip_sigma=0., clip_iterations=2):
+def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip_sigma=0., clip_iterations=2, min_pixels=100):
     x,f,s,m,r=epoch
     spline,grid,count=model
     width=extra_sigma(r,base_resolution)
@@ -78,7 +78,7 @@ def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip
     right=np.searchsorted(grid,x+margin,side="right")
     good=m&(left>0)&(right<len(grid))&(right>left)&(bad[right]==bad[left])
     q,y,e=x[good],f[good],s[good]
-    if len(q)<100 or np.ptp(q)<=0: raise ValueError("Insufficient supported master pixels")
+    if len(q)<min_pixels or np.ptp(q)<=0: raise ValueError("Insufficient supported master pixels")
     p=np.polynomial.legendre.legvander(2*(q-q.min())/np.ptp(q)-1,2)
     def spectrum(v):
         return sum(w*spline(q-v+np.sqrt(2)*width*z) for z,w in zip(GH_X,GH_W))
@@ -105,7 +105,7 @@ def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip
         scale=max(1.,1.4826*np.median(abs(res-center)))
         keep=abs(res-center)<=clip_sigma*scale
         if keep.all(): break
-        if keep.sum()<100 or keep.sum()<.8*initial_pixels:
+        if keep.sum()<min_pixels or keep.sum()<.8*initial_pixels:
             raise ValueError("Excessive spectral clipping")
         q,y,e,p=q[keep],y[keep],e[keep],p[keep]
     crossings=[]
@@ -173,6 +173,15 @@ def main():
     p.add_argument("--segment",default="D3_04_01")
     p.add_argument("--references",nargs="+",type=int)
     p.add_argument("--transmission",type=float,default=0.)
+    p.add_argument("--clean-master",action="store_true")
+    p.add_argument("--phoenix-wave",type=Path)
+    p.add_argument("--phoenix-flux",type=Path)
+    p.add_argument("--phoenix-vsini",type=float)
+    p.add_argument("--phoenix-rv",type=float,help="Barycentric systemic velocity in km/s")
+    p.add_argument("--clean-transmission",type=float,default=.85)
+    p.add_argument("--clean-depth",type=float,default=.01)
+    p.add_argument("--clean-fraction",type=float,default=.7)
+    p.add_argument("--clean-penalty",type=float,default=3.)
     p.add_argument("--align-stellar",action="store_true",help="Iteratively align OOT reference spectra only")
     p.add_argument("--align-iterations",type=int,default=8)
     p.add_argument("--align-tolerance-ms",type=float,default=2.)
@@ -193,6 +202,18 @@ def main():
         p.error("Require >=3 distinct references and valid fit settings")
     if args.align_iterations<1 or not np.isfinite(args.align_tolerance_ms) or args.align_tolerance_ms<=0:
         p.error("Invalid alignment settings")
+    if args.clean_master:
+        if args.config is not None:
+            from ..config import Config
+            cfg=Config.from_file(args.config)
+            if args.phoenix_vsini is None:args.phoenix_vsini=cfg.get_float("vsini")
+            if args.phoenix_rv is None:args.phoenix_rv=cfg.get_float("vsys")
+        if args.phoenix_wave is None or args.phoenix_flux is None or args.phoenix_vsini is None or args.phoenix_rv is None:
+            p.error("Clean mode needs PHOENIX wavelength/flux files and vsini/systemic RV (CLI or config)")
+        if not np.isfinite([args.phoenix_vsini,args.phoenix_rv,args.clean_transmission,args.clean_depth,args.clean_fraction,args.clean_penalty]).all() or args.phoenix_vsini<0 or not 0<=args.clean_transmission<=1 or not 0<args.clean_depth<1 or not .5<=args.clean_fraction<=1 or args.clean_penalty<=0:
+            p.error("Invalid clean master parameters")
+        from .clean import load_phoenix,select_lines
+        phoenix=load_phoenix(args.phoenix_wave,args.phoenix_flux)
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -213,9 +234,46 @@ def main():
     print(f"OOT references: {refs}",flush=True)
     base=max(r[-1] for r in epochs.values())
     alignment={}
+    clean_diagnostics={}
+    clean_epochs={}
+    if args.clean_master:
+        for folder in sorted((args.night/"native").glob("exposure_*")):
+            suffix=folder.name.removeprefix("exposure_")
+            if not suffix.isdecimal() or int(suffix) not in epochs:continue
+            i=int(suffix)
+            try:clean_epochs[i]=load_epoch(folder/(args.segment+".npz"),meta[i],max(args.transmission,args.clean_transmission),edge_pixels=args.edge_pixels)
+            except (OSError,ValueError,KeyError):pass
+    def clean(model,training,diag=None):
+        if not args.clean_master:return model
+        shifts=dict(zip(diag["reference_indices"],diag["shifts_kms"])) if diag else {}
+        rr=[]
+        for i in training:
+            if i not in clean_epochs:continue
+            x,f,s,m,r=clean_epochs[i]
+            rr.append((x-shifts.get(i,0.),f,s,m,r))
+        if len(rr)<max(3,int(np.ceil(args.clean_fraction*len(training)))):
+            raise ValueError("Too few telluric-screened training references")
+        # A stronger regularization suppresses high-frequency empirical noise.
+        # PHOENIX selects windows but does not contribute any fitted flux.
+        regularized=master(rr,base,args.spacing,args.clean_penalty)
+        mask,predicted,lines,info=select_lines(regularized,rr,phoenix,args.phoenix_vsini,base,
+            args.phoenix_rv,min_depth=args.clean_depth,min_fraction=args.clean_fraction)
+        spline,grid,count=regularized
+        support=count>=max(2,int(np.ceil(args.clean_fraction*len(rr))))
+        mask &= support
+        if not mask.any():raise ValueError("No supported clean line windows")
+        key="full" if list(training)==list(refs) else str(next(i for i in refs if i not in training))
+        clean_diagnostics[key]=dict(lines=lines,**info)
+        if key=="full":
+            clean_diagnostics[key].update(grid=grid,predicted=predicted,mask=mask,raw=model)
+        # Excluded pixels have no support; fit_epoch requires the entire
+        # trial-shift and convolution interval to remain inside the mask.
+        return spline,grid,np.where(mask,count,0)
+
     def build(training):
         if not args.align_stellar:
-            return master([epochs[i] for i in training],base,args.spacing,args.penalty),0.
+            model=master([epochs[i] for i in training],base,args.spacing,args.penalty)
+            return clean(model,training),0.
         model,diag=aligned_master(epochs,training,base,args.spacing,args.penalty,
             args.half_width,args.align_iterations,args.align_tolerance_ms,
             args.clip_sigma,args.clip_iterations)
@@ -228,7 +286,9 @@ def main():
         if list(training)!=list(refs):
             full_shifts=dict(zip(alignment["full"]["reference_indices"],alignment["full"]["shifts_kms"]))
             gauge=float(np.mean([full_shifts[i]-v for i,v in zip(training,diag["shifts_kms"])]))
-        return model,gauge
+        return clean(model,training,diag),gauge
+    if args.clean_master and len(refs)<4:
+        raise ValueError("Clean extraction requires at least four OOT references")
     if args.align_stellar and len(refs)<5:
         raise ValueError("Aligned extraction requires at least five OOT references for independent LOO alignment")
     full,_=build(refs)
@@ -238,6 +298,9 @@ def main():
                         reference_count=count,reference_indices=refs,resolution=base)
     (args.output/"settings.json").write_text(json.dumps(dict(references=refs,segment=args.segment,
         align_stellar=args.align_stellar,align_iterations=args.align_iterations,align_tolerance_ms=args.align_tolerance_ms,
+        clean_master=args.clean_master,phoenix_wave=str(args.phoenix_wave),phoenix_flux=str(args.phoenix_flux),
+        phoenix_vsini=args.phoenix_vsini,phoenix_rv=args.phoenix_rv,clean_transmission=args.clean_transmission,
+        clean_depth=args.clean_depth,clean_fraction=args.clean_fraction,clean_penalty=args.clean_penalty,
         base_resolution=base,spacing=args.spacing,penalty=args.penalty,transmission=args.transmission,
         edge_pixels=args.edge_pixels,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations,
         mid_transit=args.mid_transit,duration_hours=args.duration_hours,oot_margin_minutes=args.oot_margin_minutes,
@@ -246,19 +309,54 @@ def main():
     for i in refs:
         x,f,s,m,r=epochs[i]
         if args.align_stellar:x=x-alignment["full"]["shifts_kms"][refs.index(i)]
-        ax.plot(np.exp(x/C),np.where(m,f,np.nan),alpha=.4,lw=.6,label=str(i))
-    ax.plot(np.exp(grid/C),np.where(count>=2,spline(grid),np.nan),"k",lw=.8,label="Master at base R")
-    ax.set(xlabel="Calibrated vacuum wavelength [nm]",ylabel="Normalized flux"); ax.legend()
+        ax.plot(np.exp(x/C),np.where(m,f,np.nan),alpha=.18 if args.clean_master else .4,lw=.6,label=("OOT spectra" if i==refs[0] else "_nolegend_") if args.clean_master else str(i))
+    if args.clean_master:
+        d=clean_diagnostics["full"]
+        raw_spline,raw_grid,raw_count=d["raw"]
+        ax.plot(np.exp(raw_grid/C),np.where(raw_count>=2,raw_spline(raw_grid),np.nan),
+                color=".35",lw=.8,label="Original empirical master")
+        ax.plot(np.exp(grid/C),d["predicted"],color="tab:orange",lw=1.,label="PHOENIX (broadened, aligned)")
+        ax.plot(np.exp(grid/C),np.where(d["mask"],spline(grid),np.nan),
+                color="tab:blue",lw=1.5,label="Final clean master (fit windows)")
+        for line in d["lines"]:
+            if line["accepted"]:
+                c=C*np.log(line["wavelength_nm"]);h=line["half_width_kms"]
+                ax.axvspan(np.exp((c-h)/C),np.exp((c+h)/C),color="tab:green",alpha=.08)
+        np.savez_compressed(args.output/"clean_master.npz",wavelength_nm=np.exp(grid/C),
+            flux=np.where(d["mask"],spline(grid),1.),empirical_flux=spline(grid),
+            phoenix_flux=d["predicted"],rv_mask=d["mask"],reference_count=count,resolution=base)
+        write_csv(args.output/"line_quality.csv",d["lines"])
+        ax.legend(loc="upper center",bbox_to_anchor=(.5,1.22),ncol=3,fontsize=8)
+    else:
+        ax.plot(np.exp(grid/C),np.where(count>=2,spline(grid),np.nan),"k",lw=.8,label="Master at base R")
+        ax.legend()
+    ax.set(xlabel="Calibrated vacuum wavelength [nm]",ylabel="Normalized flux")
     fig.tight_layout(); fig.savefig(args.output/"master.png",dpi=150); plt.close(fig)
-    rows=[]; curves={}
+    rows=[]; curves={}; line_rvs=[]
     for i,epoch in sorted(epochs.items()):
         row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,out_of_transit=oot(i),hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,status="failed")
         try:
             # Leave each OOT epoch out of its own reference to avoid self-fit.
             model,gauge=build([j for j in refs if j!=i]) if i in refs else (full,0.)
-            result,v,chi=fit_epoch(epoch,model,base,args.half_width,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations)
+            target=clean_epochs.get(i) if args.clean_master else epoch
+            if target is None:raise ValueError("No usable telluric-screened target pixels")
+            result,v,chi=fit_epoch(target,model,base,args.half_width,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations,min_pixels=30 if args.clean_master else 100)
             result["rv_ms"]+=1000*gauge
             row.update(result); curves[str(i)]=np.stack([v+1000*gauge,chi])
+            if args.clean_master:
+                key=str(i) if i in refs else "full"
+                sp,g,cnt=model
+                for line in clean_diagnostics[key]["lines"]:
+                    if not line["accepted"]:continue
+                    center=C*np.log(line["wavelength_nm"])
+                    lc=np.where(abs(g-center)<=line["half_width_kms"],cnt,0)
+                    lr=dict(native_index=i,wavelength_nm=line["wavelength_nm"],status="failed")
+                    try:
+                        fit,_,_=fit_epoch(target,(sp,g,lc),base,args.half_width,
+                            clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations,min_pixels=12)
+                        fit["rv_ms"]+=1000*gauge;lr.update(fit)
+                    except (ValueError,np.linalg.LinAlgError) as exc:lr["reason"]=str(exc)
+                    line_rvs.append(lr)
         except (ValueError,np.linalg.LinAlgError) as exc: row["reason"]=str(exc)
         rows.append(row)
         print(i,row["status"],row.get("rv_ms",""),flush=True)
@@ -270,6 +368,11 @@ def main():
             and abs(r["rv_ms"]-center)>5*np.hypot(scatter,r["error_ms"]))
     if args.align_stellar:
         (args.output/"alignment.json").write_text(json.dumps(alignment,indent=2))
+    if args.clean_master:
+        if line_rvs:write_csv(args.output/"line_rvs.csv",line_rvs)
+        (args.output/"clean_selection.json").write_text(json.dumps({
+            k:{a:b for a,b in d.items() if a not in ("grid","predicted","mask","raw")}
+            for k,d in clean_diagnostics.items()},indent=2))
     write_csv(args.output/"rv.csv",rows)
     if failures: write_csv(args.output/"failed.csv",failures)
     np.savez_compressed(args.output/"likelihoods.npz",**curves)
