@@ -27,11 +27,30 @@ def main():
     p.add_argument("--clip-sigma",type=float,default=5.)
     p.add_argument("--clip-iterations",type=int,default=2)
     p.add_argument("--transmission",type=float,default=0.)
+    p.add_argument("--clean-master",action="store_true")
+    p.add_argument("--phoenix-wave",type=Path)
+    p.add_argument("--phoenix-flux",type=Path)
+    p.add_argument("--phoenix-vsini",type=float)
+    p.add_argument("--phoenix-rv",type=float)
+    p.add_argument("--clean-transmission",type=float,default=.85)
+    p.add_argument("--clean-depth",type=float,default=.01)
+    p.add_argument("--clean-fraction",type=float,default=.7)
+    p.add_argument("--clean-penalty",type=float,default=3.)
     p.add_argument("--align-stellar",action="store_true")
     p.add_argument("--align-iterations",type=int,default=8)
     p.add_argument("--align-tolerance-ms",type=float,default=2.)
     p.add_argument("--exclude",nargs="*",default=[])
     args=p.parse_args()
+    if args.clean_master:
+        if args.config is not None:
+            from ..config import Config
+            cfg=Config.from_file(args.config)
+            if args.phoenix_vsini is None:args.phoenix_vsini=cfg.get_float("vsini")
+            if args.phoenix_rv is None:args.phoenix_rv=cfg.get_float("vsys")
+        if args.phoenix_wave is None or args.phoenix_flux is None or args.phoenix_vsini is None or args.phoenix_rv is None:
+            p.error("Clean mode needs PHOENIX wave, flux, vsini and systemic RV")
+        if not args.phoenix_wave.is_file() or not args.phoenix_flux.is_file():
+            p.error("PHOENIX file not found")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -59,6 +78,10 @@ def main():
         out=args.output/segment
         cmd=[sys.executable,"-u","-m","exoatmosim.rm.master","--night",str(args.night),
              "--output",str(out),"--segment",segment]
+        if args.clean_master:
+            cmd.append("--clean-master")
+            for key in ("phoenix_wave","phoenix_flux","phoenix_vsini","phoenix_rv","clean_transmission","clean_depth","clean_fraction","clean_penalty"):
+                cmd.extend(["--"+key.replace("_","-"),str(getattr(args,key))])
         if args.align_stellar:
             cmd.extend(["--align-stellar","--align-iterations",str(args.align_iterations),
                         "--align-tolerance-ms",str(args.align_tolerance_ms)])
@@ -75,7 +98,7 @@ def main():
         for i,folder in sorted(folders.items()):
             r=dict(parsed.get(i,{"status":"failed","reason":"Missing fit; see segment log"}))
             r.update(segment=segment,exposure=i,native_index=i,bjd=meta[i]["bjd_tdb"],
-                     hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,
+                     out_of_transit=oot(i),hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,
                      berv_kms=meta[i]["berv_kms"],airmass=meta[i].get("airmass",np.nan))
             try:
                 w,f,s,m,t,drift,resolution=read_segment(folder/(segment+".npz"),args.transmission)
