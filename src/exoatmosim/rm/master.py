@@ -127,7 +127,7 @@ def fit_epoch(epoch, model, base_resolution, half_width=1., minimum_refs=2, clip
 
 def aligned_master(epochs, refs, base_resolution, spacing, penalty,
                    half_width=1., iterations=8, tolerance_ms=2.,
-                   clip_sigma=5., clip_iterations=2):
+                   clip_sigma=5., clip_iterations=2, groups=0):
     """Align training references only, in a fixed zero-mean velocity gauge.
 
     Shift wavelength coordinates, never interpolate flux or modify input arrays.
@@ -143,27 +143,35 @@ def aligned_master(epochs, refs, base_resolution, spacing, penalty,
         x,f,s,m,r=epochs[refs[i]]
         return x-shifts[i],f,s,m,r
     for iteration in range(iterations):
-        updates=[]
-        for i in range(len(refs)):
-            model=master([shifted(j) for j in range(len(refs)) if j!=i],
+        updates=np.empty(len(refs))
+        # Optional interleaved cross-fitting: each reference is evaluated
+        # against a master excluding its entire group, not only itself.
+        folds=[np.array([i]) for i in range(len(refs))] if not groups else [
+            np.arange(k,len(refs),min(groups,len(refs))) for k in range(min(groups,len(refs)))]
+        print(f"Alignment iteration {iteration+1}/{iterations}: {len(refs)} references, {len(folds)} training masters",flush=True)
+        for fold in folds:
+            held=set(fold.tolist())
+            model=master([shifted(j) for j in range(len(refs)) if j not in held],
                          base_resolution,spacing,penalty)
-            result,_,_=fit_epoch(shifted(i),model,base_resolution,half_width,
-                                 clip_sigma=clip_sigma,clip_iterations=clip_iterations)
-            if result["status"]!="ok":
-                raise ValueError(f"Unidentifiable alignment RV for reference {refs[i]}")
-            updates.append(result["rv_ms"]/1000)
-        updates=np.asarray(updates)
+            for i in fold:
+                result,_,_=fit_epoch(shifted(i),model,base_resolution,half_width,
+                                     clip_sigma=clip_sigma,clip_iterations=clip_iterations)
+                if result["status"]!="ok":
+                    raise ValueError(f"Unidentifiable alignment RV for reference {refs[i]}")
+                updates[i]=result["rv_ms"]/1000
+                print(f"  reference {refs[i]}: residual {result['rv_ms']:.2f} m/s",flush=True)
         updates-=updates.mean()
         # Damping avoids overshooting the leave-one-out fixed point.
         shifts+=.7*updates
         shifts-=shifts.mean()
         maximum=float(np.max(np.abs(updates))*1000)
         history.append(maximum)
+        print(f"Alignment maximum centered update: {maximum:.3f} m/s",flush=True)
         if maximum<=tolerance_ms:break
     converged=history[-1]<=tolerance_ms
     model=master([shifted(i) for i in range(len(refs))],base_resolution,spacing,penalty)
     return model,dict(reference_indices=refs,shifts_kms=shifts.tolist(),
-                      max_update_ms=history,converged=converged)
+                      max_update_ms=history,converged=converged,crossfit_groups=groups)
 
 
 def main():
@@ -183,6 +191,8 @@ def main():
     p.add_argument("--clean-fraction",type=float,default=.7)
     p.add_argument("--clean-penalty",type=float,default=3.)
     p.add_argument("--align-stellar",action="store_true",help="Iteratively align OOT reference spectra only")
+    p.add_argument("--align-groups",type=int,default=0,help="Interleaved training cross-fit groups; 0 uses exact leave-one-out")
+    p.add_argument("--master-only",action="store_true",help="Save full master and diagnostics without extracting target RVs")
     p.add_argument("--align-iterations",type=int,default=8)
     p.add_argument("--align-tolerance-ms",type=float,default=2.)
     p.add_argument("--spacing",type=float,default=1.)
@@ -200,6 +210,7 @@ def main():
         p.error("Invalid clipping or transit settings")
     if not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
         p.error("Require >=3 distinct references and valid fit settings")
+    if args.align_groups not in (0,3,4,5):p.error("Use 0, 3, 4 or 5 alignment groups")
     if args.align_iterations<1 or not np.isfinite(args.align_tolerance_ms) or args.align_tolerance_ms<=0:
         p.error("Invalid alignment settings")
     if args.clean_master:
@@ -274,9 +285,10 @@ def main():
         if not args.align_stellar:
             model=master([epochs[i] for i in training],base,args.spacing,args.penalty)
             return clean(model,training),0.
+        print(f"Building aligned master from {len(training)} OOT references",flush=True)
         model,diag=aligned_master(epochs,training,base,args.spacing,args.penalty,
             args.half_width,args.align_iterations,args.align_tolerance_ms,
-            args.clip_sigma,args.clip_iterations)
+            args.clip_sigma,args.clip_iterations,args.align_groups)
         alignment["full" if list(training)==list(refs) else str(next(i for i in refs if i not in training))]=diag
         if not diag["converged"]:
             raise ValueError(f"Stellar alignment failed to converge: {diag}")
@@ -297,7 +309,7 @@ def main():
     np.savez_compressed(args.output/"master.npz",wavelength_nm=np.exp(grid/C),flux=spline(grid),
                         reference_count=count,reference_indices=refs,resolution=base)
     (args.output/"settings.json").write_text(json.dumps(dict(references=refs,segment=args.segment,
-        align_stellar=args.align_stellar,align_iterations=args.align_iterations,align_tolerance_ms=args.align_tolerance_ms,
+        align_stellar=args.align_stellar,align_groups=args.align_groups,align_iterations=args.align_iterations,align_tolerance_ms=args.align_tolerance_ms,
         clean_master=args.clean_master,phoenix_wave=str(args.phoenix_wave),phoenix_flux=str(args.phoenix_flux),
         phoenix_vsini=args.phoenix_vsini,phoenix_rv=args.phoenix_rv,clean_transmission=args.clean_transmission,
         clean_depth=args.clean_depth,clean_fraction=args.clean_fraction,clean_penalty=args.clean_penalty,
@@ -332,6 +344,15 @@ def main():
         ax.legend()
     ax.set(xlabel="Calibrated vacuum wavelength [nm]",ylabel="Normalized flux")
     fig.tight_layout(); fig.savefig(args.output/"master.png",dpi=150); plt.close(fig)
+    if args.master_only:
+        if args.align_stellar:
+            (args.output/"alignment.json").write_text(json.dumps(alignment,indent=2))
+        if args.clean_master:
+            (args.output/"clean_selection.json").write_text(json.dumps({
+                k:{a:b for a,b in d.items() if a not in ("grid","predicted","mask","raw")}
+                for k,d in clean_diagnostics.items()},indent=2))
+        print("Master-only diagnostics complete; no RVs extracted.",flush=True)
+        return
     rows=[]; curves={}; line_rvs=[]
     for i,epoch in sorted(epochs.items()):
         row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,out_of_transit=oot(i),hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,status="failed")
