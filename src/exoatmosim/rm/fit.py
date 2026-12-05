@@ -367,7 +367,22 @@ def main():
         axes[i,0].plot(chain[:,:,i],alpha=.2,lw=.5);axes[i,0].set_ylabel(name)
     axes[-1,0].set_xlabel("MCMC step");fig.tight_layout();fig.savefig(args.output/"trace.png",dpi=150);plt.close(fig)
     import corner
-    fig=corner.corner(flat,labels=names);fig.savefig(args.output/"corner.png",dpi=150);plt.close(fig)
+    fig=corner.corner(flat,labels=names)
+    axes=np.asarray(fig.axes).reshape(len(names),len(names))
+    for j,name in enumerate(names):
+        values=flat[:,j]
+        # Angular parameters need circular statistics across the wrap boundary.
+        if name in ("lambda_deg","domega_deg"):
+            resultant=np.mean(np.exp(1j*np.deg2rad(values)))
+            origin=np.rad2deg(np.angle(resultant))
+            delta=(values-origin+180)%360-180
+            median=(origin+np.median(delta)+180)%360-180
+            std=np.rad2deg(np.sqrt(-2*np.log(np.clip(abs(resultant),np.finfo(float).tiny,1.))))
+        else:
+            median=np.median(values)
+            std=np.std(values,ddof=1)
+        axes[j,j].set_title(f"{name}\n{median:.5g} ± {std:.3g}",fontsize=10)
+    fig.savefig(args.output/"corner.png",dpi=150,bbox_inches="tight");plt.close(fig)
     print(json.dumps(report,indent=2))
 
 
