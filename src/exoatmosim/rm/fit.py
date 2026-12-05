@@ -14,6 +14,36 @@ from ..config import Config
 from .extract import write_csv
 
 
+def contact_offsets(period, ars, rprs, inclination, ecc, omega):
+    """Contact times in days relative to inferior conjunction (batman convention).
+
+    Solve projected separation = 1 + Rp/Rs on either side of conjunction.
+    Supports arrays for posterior summaries. Invalid geometry returns NaN.
+    """
+    P,a,k,i,e,w=np.broadcast_arrays(period,ars,rprs,np.deg2rad(inclination),ecc,np.deg2rad(omega))
+    f0=np.pi/2-w
+    def sep(df):
+        f=f0+df
+        r=a*(1-e*e)/(1+e*np.cos(f))
+        return r*np.sqrt(np.sin(df)**2+np.cos(i)**2*np.cos(df)**2)
+    valid=(a*(1-e)>1+k)&(sep(0)<1+k)&(e>=0)&(e<1)
+    def root(sign):
+        lo=np.zeros_like(f0);hi=np.full_like(f0,np.pi/2)
+        for _ in range(40):
+            mid=(lo+hi)/2
+            outside=sep(sign*mid)>1+k
+            hi=np.where(outside,mid,hi);lo=np.where(outside,lo,mid)
+        return sign*(lo+hi)/2
+    def mean_anomaly(f):
+        E=2*np.arctan2(np.sqrt(1-e)*np.sin(f/2),np.sqrt(1+e)*np.cos(f/2))
+        return E-e*np.sin(E)
+    M0=mean_anomaly(f0)
+    # Contacts lie within one orbit of conjunction; preserve the side.
+    before=-((M0-mean_anomaly(f0+root(-1)))%(2*np.pi))*P/(2*np.pi)
+    after=((mean_anomaly(f0+root(1))-M0)%(2*np.pi))*P/(2*np.pi)
+    return np.where(valid,before,np.nan),np.where(valid,after,np.nan)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rv",type=Path,required=True,help="combined.csv or master rv.csv")
@@ -26,6 +56,10 @@ def main():
     p.add_argument("--vsini-sigma",type=float,help="External Gaussian uncertainty in km/s; otherwise fixed")
     p.add_argument("--k-sigma",type=float,help="External Gaussian uncertainty in m/s; otherwise fixed")
     p.add_argument("--tc-sigma-min",type=float,help="Transit epoch prior uncertainty at observed epoch, minutes")
+    p.add_argument("--tc-window-min",type=float,help="Uniform transit-center offset within +/- minutes; overrides config timing sigma")
+    p.add_argument("--ecc-sigma",type=float,help="Gaussian eccentricity prior width")
+    p.add_argument("--omega-sigma-deg",type=float,help="Gaussian angular prior width in degrees")
+    p.add_argument("--duration-sigma-min",type=float,help="Optional Gaussian prior on derived T14, centered on config")
     p.add_argument("--ars-sigma",type=float)
     p.add_argument("--rprs-sigma",type=float)
     p.add_argument("--inclination-sigma",type=float)
@@ -50,9 +84,13 @@ def main():
                     ("vsini_sigma","rm_vsini_sigma_kms"),("k_sigma","rm_k_sigma_ms")):
         if getattr(args,arg) is None and key in cfg:
             setattr(args,arg,cfg.get_float(key))
-    for arg in ("tc_sigma_min","ars_sigma","rprs_sigma","inclination_sigma","u1_sigma","u2_sigma","beta_sigma"):
+    for arg in ("tc_sigma_min","ecc_sigma","omega_sigma_deg","duration_sigma_min","ars_sigma","rprs_sigma","inclination_sigma","u1_sigma","u2_sigma","beta_sigma"):
         key="rm_"+arg
         if getattr(args,arg) is None and key in cfg: setattr(args,arg,cfg.get_float(key))
+    if args.tc_window_min is not None:
+        if not np.isfinite(args.tc_window_min) or args.tc_window_min<=0:p.error("Invalid transit center window")
+        args.tc_sigma_min=None
+    if args.omega_sigma_deg is not None and args.omega_sigma_deg>180:p.error("Omega sigma must be <=180 deg")
     if args.kp_kms is not None and (not np.isfinite(args.kp_kms) or args.kp_kms<=0):
         p.error("Invalid Kp")
     if (args.lambda_prior_deg is None)!=(args.lambda_sigma_deg is None):
@@ -66,7 +104,7 @@ def main():
         p.error("Supply --u1, --u2, --beta or config rm_u1, rm_u2, rm_beta_kms for the observed band")
     if not 0<=args.burn<args.steps or not np.isfinite([args.u1,args.u2,args.beta]).all() or args.beta<=0 or args.u1<0 or args.u1+args.u2>1 or args.u1+2*args.u2<0:
         p.error("Invalid sampling, limb darkening or beta")
-    for sigma in (args.vsini_sigma,args.k_sigma,args.tc_sigma_min,args.ars_sigma,args.rprs_sigma,args.inclination_sigma,args.u1_sigma,args.u2_sigma,args.beta_sigma):
+    for sigma in (args.vsini_sigma,args.k_sigma,args.tc_sigma_min,args.ecc_sigma,args.omega_sigma_deg,args.duration_sigma_min,args.ars_sigma,args.rprs_sigma,args.inclination_sigma,args.u1_sigma,args.u2_sigma,args.beta_sigma):
         if sigma is not None and (not np.isfinite(sigma) or sigma<=0): p.error("Prior sigma must be positive")
     from rmfit import RMHirano
     from radvel.orbit import timetrans_to_timeperi
@@ -156,6 +194,18 @@ def main():
         if sigma is not None:
             names.append(name);bounds.append((max(physical[0],value-8*sigma),min(physical[1],value+8*sigma)))
             centers.append(value);prior[name]={"normal":[value,sigma],"bounds":bounds[-1]}
+    if args.tc_window_min is not None:
+        if args.tc_window_min>=fixed["P"]*720:p.error("Transit center window must be shorter than half the period")
+        names.append("dt_min");bounds.append((-args.tc_window_min,args.tc_window_min));centers.append(0.)
+        prior["dt_min"]={"uniform":bounds[-1]}
+    if args.ecc_sigma is not None:
+        value=fixed["ecc"];sig=args.ecc_sigma
+        names.append("ecc");bounds.append((max(0.,value-8*sig),min(.999,value+8*sig)));centers.append(value)
+        prior["ecc"]={"normal":[value,sig],"bounds":bounds[-1]}
+    if args.omega_sigma_deg is not None:
+        sig=args.omega_sigma_deg
+        names.append("domega_deg");bounds.append((-min(180.,8*sig),min(180.,8*sig)));centers.append(0.)
+        prior["domega_deg"]={"normal":[0.,sig],"bounds":bounds[-1]}
     if args.atmosphere:
         for name,limits,center in (
             ("atm_strength",(0.,args.atm_strength_max),min(.001,args.atm_strength_max/2)),
@@ -163,7 +213,7 @@ def main():
             ("atm_width_kms",(.5,args.atm_width_max_kms),args.atm_width_kms)):
             names.append(name);bounds.append(limits);centers.append(center);prior[name]={"uniform":limits}
     def unpack(x):
-        d=dict(fixed);d.update(zip(names,x));return d
+        d=dict(fixed);d.update(zip(names,x));d["omega"]=(d["omega"]+d.get("domega_deg",0.))%360;return d
     def model(x,times,rm=True):
         d=unpack(x)
         # Relative days are valid for RadVel, but some rmfit releases convert
@@ -204,12 +254,22 @@ def main():
         if any(not lo<=v<=hi for v,(lo,hi) in zip(x,bounds)):return -np.inf
         d=unpack(x); variance=eigen+d["jitter_ms"]**2
         if d["u1"]<0 or d["u1"]+d["u2"]>1 or d["u1"]+2*d["u2"]<0: return -np.inf
+        # Reject intersecting or nontransiting geometries, including for the
+        # orbit-only comparison (the system is independently known to transit).
+        if d["aRstar"]*(1-d["ecc"])<=1+d["RpRstar"]:return -np.inf
+        impact=abs(d["aRstar"]*(1-d["ecc"]**2)/(1+d["ecc"]*np.sin(np.deg2rad(d["omega"])))*np.cos(np.deg2rad(d["inclination"])))
+        if impact>=1+d["RpRstar"]:return -np.inf
+        duration_lp=0.
+        if args.duration_sigma_min is not None:
+            c1,c4=contact_offsets(d["P"],d["aRstar"],d["RpRstar"],d["inclination"],d["ecc"],d["omega"])
+            duration_lp=-.5*((float(c4-c1)*1440-fixed["T14"]*60)/args.duration_sigma_min)**2
         a,b,c=integrated(x,rm)
         res=z-W@(a+b+c)
         val=-.5*np.sum(res**2/variance+np.log(2*np.pi*variance))
         for name,spec in prior.items():
             if "normal" in spec:
                 mu,sigma=spec["normal"];val-=.5*((d[name]-mu)/sigma)**2
+        val+=duration_lp
         if rm: val+=lambda_logprior(d["lambda_deg"])
         return float(val) if np.isfinite(val) else -np.inf
     trials=[]
@@ -240,7 +300,7 @@ def main():
         else:raise ValueError("Could not initialize walkers")
         initial[i]=x
     args.output.mkdir(parents=True,exist_ok=False)
-    (args.output/"priors.json").write_text(json.dumps(dict(fixed_config=fixed,free=prior,mid_transit_bjd=tc,
+    (args.output/"priors.json").write_text(json.dumps(dict(fixed_config=fixed,free=prior,mid_transit_bjd=tc,duration_prior_sigma_min=args.duration_sigma_min,duration_definition="Projected separation contacts relative to inferior conjunction; omega follows existing RM model convention",
         atmosphere=args.atmosphere,kp_kms=args.kp_kms,atmospheric_model="Borsa-inspired Gaussian absorption response; not pixel-level IR calibration",u1=args.u1,u2=args.u2,beta_kms=args.beta,sigma_model="vsini/1.31",covariance=covariance_source,
         offset="arbitrary constant removed by orthonormal contrasts",config=str(args.config),
         input_rv=str(args.rv),indices=indices,seed=args.seed,steps=args.steps,burn=args.burn,
@@ -248,7 +308,16 @@ def main():
     sampler=emcee.EnsembleSampler(nwalkers,len(names),likelihood)
     sampler.run_mcmc(initial,args.steps,progress=True)
     chain=sampler.get_chain();flat=sampler.get_chain(discard=args.burn,flat=True)
-    np.savez_compressed(args.output/"posterior.npz",chain=chain,log_probability=sampler.get_log_prob(),names=names)
+    def column(name):
+        return flat[:,names.index(name)] if name in names else np.full(len(flat),fixed[name])
+    omega=(fixed["omega"]+(column("domega_deg") if "domega_deg" in names else 0.))%360
+    omega=np.broadcast_to(omega,(len(flat),))
+    c1,c4=contact_offsets(fixed["P"],column("aRstar"),column("RpRstar"),column("inclination"),column("ecc"),omega)
+    duration=(c4-c1)*24
+    mid=tc+column("dt_min")/1440
+    np.savez_compressed(args.output/"posterior.npz",chain=chain,log_probability=sampler.get_log_prob(),names=names,
+        derived_duration_hours=duration,derived_mid_transit_bjd=mid,derived_omega_deg=omega,
+        derived_t1_bjd=mid+c1,derived_t4_bjd=mid+c4)
     quant={name:dict(zip(("p16","p50","p84"),map(float,np.percentile(flat[:,i],[16,50,84])))) for i,name in enumerate(names)}
     # Lambda is circular; linear percentiles can mislead near +/-180.
     angles=np.deg2rad(flat[:,0]); circular=np.angle(np.mean(np.exp(1j*angles)),deg=True)
@@ -264,6 +333,12 @@ def main():
                 chain_length_after_burn=args.steps-args.burn,
                 rm_log_posterior=likelihood(best),orbit_only_log_posterior=likelihood(null.x,False),
                 warning="Posterior convergence and systematics must be checked; log posterior difference is not a detection significance.")
+    d=unpack(best)
+    c1map,c4map=contact_offsets(d["P"],d["aRstar"],d["RpRstar"],d["inclination"],d["ecc"],d["omega"])
+    report["derived_map"]=dict(duration_hours=float(c4map-c1map)*24,mid_transit_bjd=tc+d["dt_min"]/1440,omega_deg=d["omega"],
+        t1_bjd=tc+d["dt_min"]/1440+float(c1map),t4_bjd=tc+d["dt_min"]/1440+float(c4map))
+    report["derived_percentiles"]={name:dict(zip(("p16","p50","p84"),map(float,np.percentile(v,[16,50,84]))))
+        for name,v in (("duration_hours",duration),("mid_transit_bjd",mid),("omega_offset_deg",(omega-fixed["omega"]+180)%360-180),("t1_bjd",mid+c1),("t4_bjd",mid+c4))}
     (args.output/"summary.json").write_text(json.dumps(report,indent=2))
     a,b,c=integrated(best); offset=float(np.mean(y-a-b-c))
     residual=y-a-b-c-offset
@@ -283,8 +358,8 @@ def main():
     ax[2].errorbar(t*24,residual,yerr=err,fmt=".k")
     for axis,label in zip(ax,("RV [m/s]","Orbit-subtracted RV [m/s]","Residual [m/s]")):
         shift=unpack(best)["dt_min"]/60
-        axis.axvspan(shift-h*24,shift+h*24,alpha=.1);axis.axvline(shift-h*24,ls="--",color=".5")
-        axis.axvline(shift+h*24,ls="--",color=".5");axis.axvline(shift,ls=":",color=".5");axis.axhline(0,color=".7",lw=.6);axis.set_ylabel(label)
+        axis.axvspan(shift+float(c1map)*24,shift+float(c4map)*24,alpha=.1);axis.axvline(shift+float(c1map)*24,ls="--",color=".5")
+        axis.axvline(shift+float(c4map)*24,ls="--",color=".5");axis.axvline(shift,ls=":",color=".5");axis.axhline(0,color=".7",lw=.6);axis.set_ylabel(label)
     ax[0].legend();ax[1].legend();ax[-1].set_xlabel("Hours from config mid-transit")
     fig.tight_layout();fig.savefig(args.output/"fit.png",dpi=160);plt.close(fig)
     fig,axes=plt.subplots(len(names),1,sharex=True,figsize=(10,2*len(names)),squeeze=False)
