@@ -44,6 +44,25 @@ def contact_offsets(period, ars, rprs, inclination, ecc, omega):
     return np.where(valid,before,np.nan),np.where(valid,after,np.nan)
 
 
+def bin_operator(t, indices, errors, size, gap_factor=3.):
+    """Fixed inverse-formal-variance weights; avoid missing exposures and long gaps."""
+    t=np.asarray(t);indices=np.asarray(indices);errors=np.asarray(errors)
+    if size<1 or gap_factor<=0:raise ValueError("Invalid binning")
+    order=np.argsort(t)
+    if size==1:return np.eye(len(t)),[[int(i)] for i in range(len(t))]
+    cadence=np.median(np.diff(t[order]))
+    groups=[];group=[]
+    for j in order:
+        if group and (len(group)>=size or indices[j]!=indices[group[-1]]+1 or t[j]-t[group[-1]]>gap_factor*cadence):
+            groups.append(group);group=[]
+        group.append(int(j))
+    if group:groups.append(group)
+    B=np.zeros((len(groups),len(t)))
+    for k,g in enumerate(groups):
+        w=1/errors[g]**2;B[k,g]=w/w.sum()
+    return B,groups
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rv",type=Path,required=True,help="combined.csv or master rv.csv")
@@ -75,10 +94,13 @@ def main():
     p.add_argument("--atmosphere",action="store_true",help="Borsa-inspired IR absorption response")
     p.add_argument("--kp-kms",type=float,help="Planet orbital semi-amplitude; otherwise derive from geometry")
     p.add_argument("--atm-width-kms",type=float,default=5.,help="Atmospheric Gaussian dispersion initial value")
+    p.add_argument("--bin-size",type=int,default=1,help="Combine up to N consecutive exposures in the likelihood")
+    p.add_argument("--bin-gap-factor",type=float,default=3.,help="Start a new bin across gaps exceeding this multiple of median cadence")
     p.add_argument("--steps",type=int,default=3000)
     p.add_argument("--burn",type=int,default=1000)
     p.add_argument("--seed",type=int,default=42)
     args=p.parse_args()
+    if args.bin_size<1 or not np.isfinite(args.bin_gap_factor) or args.bin_gap_factor<=0:p.error("Invalid RV binning")
     cfg=Config.from_file(args.config)
     for arg,key in (("u1","rm_u1"),("u2","rm_u2"),("beta","rm_beta_kms"),
                     ("vsini_sigma","rm_vsini_sigma_kms"),("k_sigma","rm_k_sigma_ms")):
@@ -144,7 +166,6 @@ def main():
     if not np.any(abs(t)<=h) or not np.any(abs(t)-exposure/172800>h): raise ValueError("Need in-transit and out-of-transit data")
     # Remove the arbitrary constant gauge using orthonormal contrasts. This
     # works for both singular zero-mean combined covariance and single orders.
-    Q=null_space(np.ones((1,len(t))))
     covpath=args.rv.parent/"covariance_ms2.npy"
     if args.rv.name=="combined.csv" and covpath.exists():
         cov=np.load(covpath,allow_pickle=False)
@@ -155,16 +176,28 @@ def main():
     else:
         cov=np.diag(err**2)
         covariance_source="Diagonal formal errors only"
-    eigen,U=np.linalg.eigh(Q.T@cov@Q)
+    native_t=t.copy();native_y=y.copy();native_err=err.copy()
+    B,groups=bin_operator(t,indices,err,args.bin_size,args.bin_gap_factor)
+    t=B@native_t;y=B@native_y;cov=B@cov@B.T
+    err=np.sqrt(np.maximum(np.diag(cov),0.))
+    if len(t)<8:raise ValueError("Need at least eight RV bins")
+    Q=null_space(np.ones((1,len(t))))
+    # Whiten the propagated independent native-exposure jitter covariance,
+    # then diagonalize the formal covariance in the contrast space.
+    J=Q.T@B@B.T@Q
+    L=np.linalg.cholesky(J)
+    contrast=np.linalg.solve(L,Q.T)
+    eigen,U=np.linalg.eigh(contrast@cov@contrast.T)
     if np.any(eigen<=0): raise ValueError("Nonpositive contrast covariance")
-    W=U.T@Q.T
+    W=U.T@contrast
     z=W@y
+    print(f"RV binning: {len(native_t)} exposures -> {len(t)} bins",flush=True)
     # Integrate the complete model, not just transit flux, across each exposure.
     nodes,weights=np.polynomial.legendre.leggauss(9)
     weights=weights/2
-    sample=(t[:,None]+exposure[:,None]/172800*nodes).ravel()
+    sample=(native_t[:,None]+exposure[:,None]/172800*nodes).ravel()
     names=["lambda_deg","jitter_ms"]
-    scale=max(10.,np.std(y),np.median(err))
+    scale=max(10.,np.std(native_y),np.median(native_err))
     bounds=[(-180.,180.),(0.,max(500.,10*scale))]
     centers=[0.,min(scale,bounds[1][1]/2)]
     prior={"lambda_deg":{"uniform":bounds[0]},"jitter_ms":{"uniform":bounds[1]}}
@@ -249,7 +282,7 @@ def main():
             atmospheric=1000*d["atm_strength"]*envelope*vp*(2*ss**2/(ss**2+sa**2))**1.5*np.exp(-vp**2/(2*(ss**2+sa**2)))
         return orbital,anomaly,atmospheric
     def integrated(x,rm=True):
-        return tuple(v.reshape(len(t),9)@weights for v in model(x,sample,rm))
+        return tuple(B@(v.reshape(len(native_t),9)@weights) for v in model(x,sample,rm))
     def likelihood(x,rm=True):
         if any(not lo<=v<=hi for v,(lo,hi) in zip(x,bounds)):return -np.inf
         d=unpack(x); variance=eigen+d["jitter_ms"]**2
@@ -300,10 +333,11 @@ def main():
         else:raise ValueError("Could not initialize walkers")
         initial[i]=x
     args.output.mkdir(parents=True,exist_ok=False)
+    np.savez_compressed(args.output/"binning.npz",operator=B,native_indices=indices,native_bjd=native_t+tc,formal_covariance_ms2=cov,jitter_covariance_factor=B@B.T)
     (args.output/"priors.json").write_text(json.dumps(dict(fixed_config=fixed,free=prior,mid_transit_bjd=tc,duration_prior_sigma_min=args.duration_sigma_min,duration_definition="Projected separation contacts relative to inferior conjunction; omega follows existing RM model convention",
         atmosphere=args.atmosphere,kp_kms=args.kp_kms,atmospheric_model="Borsa-inspired Gaussian absorption response; not pixel-level IR calibration",u1=args.u1,u2=args.u2,beta_kms=args.beta,sigma_model="vsini/1.31",covariance=covariance_source,
         offset="arbitrary constant removed by orthonormal contrasts",config=str(args.config),
-        input_rv=str(args.rv),indices=indices,seed=args.seed,steps=args.steps,burn=args.burn,
+        input_rv=str(args.rv),indices=indices,bin_size=args.bin_size,bin_gap_factor=args.bin_gap_factor,bin_members=[[indices[j] for j in g] for g in groups],jitter_definition="Independent native-exposure jitter propagated through bin operator",seed=args.seed,steps=args.steps,burn=args.burn,
         caveat="Formal covariance excludes shared template/calibration noise; no time-correlated noise model"),indent=2))
     sampler=emcee.EnsembleSampler(nwalkers,len(names),likelihood)
     sampler.run_mcmc(initial,args.steps,progress=True)
@@ -344,11 +378,16 @@ def main():
     residual=y-a-b-c-offset
     write_csv(args.output/"fit.csv",[dict(native_index=i,bjd=float(tt+tc),rv_ms=float(v),error_ms=float(e),
         orbit_ms=float(oo),rm_ms=float(rr),atmosphere_ms=float(aa),offset_ms=offset,model_ms=float(oo+rr+aa+offset),residual_ms=float(res))
-        for i,tt,v,e,oo,rr,aa,res in zip(indices,t,y,err,a,b,c,residual)])
+        for i,tt,v,e,oo,rr,aa,res in zip([indices[g[0]] for g in groups],t,y,err,a,b,c,residual)])
+    write_csv(args.output/"bins.csv",[dict(bin_index=k,n_exposures=len(g),native_indices=";".join(str(indices[j]) for j in g),bjd=float(t[k]+tc),rv_ms=float(y[k]),error_ms=float(err[k]),jitter_scale=float(np.sqrt(np.sum(B[k]**2)))) for k,g in enumerate(groups)])
     dense=np.linspace(t.min(),t.max(),1000);oa,ob,oc=model(best,dense)
     fig,ax=plt.subplots(3,1,sharex=True,figsize=(10,9))
-    ax[0].errorbar(t*24,y,yerr=err,fmt=".k",label="Observed RV")
+    if args.bin_size>1:ax[0].errorbar(native_t*24,native_y,yerr=native_err,fmt=".",color=".75",alpha=.4,label="Native RVs")
+    ax[0].errorbar(t*24,y,yerr=err,fmt=".k",label="Binned RV" if args.bin_size>1 else "Observed RV")
     ax[0].plot(dense*24,oa+ob+oc+offset,label="MAP total")
+    if args.bin_size>1:
+        ax[0].plot(t*24,a+b+c+offset,"o",mfc="none",label="Binned model")
+        ax[1].plot(t*24,b+c,"o",mfc="none",label="Binned model")
     ax[0].plot(dense*24,oa+offset,"--",label="Orbit + offset")
     ax[1].errorbar(t*24,y-a-offset,yerr=err,fmt=".k")
     ax[1].plot(dense*24,ob+oc,label="MAP total RM")
