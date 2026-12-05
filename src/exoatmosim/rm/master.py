@@ -192,6 +192,8 @@ def main():
     p.add_argument("--clean-penalty",type=float,default=3.)
     p.add_argument("--align-stellar",action="store_true",help="Iteratively align OOT reference spectra only")
     p.add_argument("--align-groups",type=int,default=0,help="Interleaved training cross-fit groups; 0 uses exact leave-one-out")
+    p.add_argument("--validation-groups",type=int,default=0,help="Hold out interleaved OOT groups instead of individual references; 0 retains exact LOO")
+    p.add_argument("--skip-line-rvs",action="store_true",help="Skip optional individual line RV fits")
     p.add_argument("--master-only",action="store_true",help="Save full master and diagnostics without extracting target RVs")
     p.add_argument("--align-iterations",type=int,default=8)
     p.add_argument("--align-tolerance-ms",type=float,default=2.)
@@ -210,6 +212,7 @@ def main():
         p.error("Invalid clipping or transit settings")
     if not 0<=args.transmission<=1 or not .3<=args.spacing<=3 or not 0<args.penalty<=10 or not .05<=args.half_width<=3:
         p.error("Require >=3 distinct references and valid fit settings")
+    if args.validation_groups not in (0,3,4,5):p.error("Use 0, 3, 4 or 5 validation groups")
     if args.align_groups not in (0,3,4,5):p.error("Use 0, 3, 4 or 5 alignment groups")
     if args.align_iterations<1 or not np.isfinite(args.align_tolerance_ms) or args.align_tolerance_ms<=0:
         p.error("Invalid alignment settings")
@@ -254,6 +257,11 @@ def main():
             i=int(suffix)
             try:clean_epochs[i]=load_epoch(folder/(args.segment+".npz"),meta[i],max(args.transmission,args.clean_transmission),edge_pixels=args.edge_pixels)
             except (OSError,ValueError,KeyError):pass
+    validation_folds=[refs[k::args.validation_groups] for k in range(args.validation_groups)] if args.validation_groups else [[i] for i in refs]
+    validation_folds=[fold for fold in validation_folds if fold]
+    fold_by_ref={i:fold for fold in validation_folds for i in fold}
+    def training_key(training):
+        return "full" if list(training)==list(refs) else "held_"+ "_".join(str(i) for i in refs if i not in training)
     def clean(model,training,diag=None):
         if not args.clean_master:return model
         shifts=dict(zip(diag["reference_indices"],diag["shifts_kms"])) if diag else {}
@@ -273,7 +281,7 @@ def main():
         support=count>=max(2,int(np.ceil(args.clean_fraction*len(rr))))
         mask &= support
         if not mask.any():raise ValueError("No supported clean line windows")
-        key="full" if list(training)==list(refs) else str(next(i for i in refs if i not in training))
+        key=training_key(training)
         clean_diagnostics[key]=dict(lines=lines,**info)
         if key=="full":
             clean_diagnostics[key].update(grid=grid,predicted=predicted,mask=mask,raw=model)
@@ -289,7 +297,7 @@ def main():
         model,diag=aligned_master(epochs,training,base,args.spacing,args.penalty,
             args.half_width,args.align_iterations,args.align_tolerance_ms,
             args.clip_sigma,args.clip_iterations,args.align_groups)
-        alignment["full" if list(training)==list(refs) else str(next(i for i in refs if i not in training))]=diag
+        alignment[training_key(training)]=diag
         if not diag["converged"]:
             raise ValueError(f"Stellar alignment failed to converge: {diag}")
         # A LOO template has its own arbitrary zero point. Transfer it into
@@ -303,12 +311,15 @@ def main():
         raise ValueError("Clean extraction requires at least four OOT references")
     if args.align_stellar and len(refs)<5:
         raise ValueError("Aligned extraction requires at least five OOT references for independent LOO alignment")
+    if args.validation_groups and min(len(refs)-len(fold) for fold in validation_folds)<(4 if args.align_stellar else 3):
+        raise ValueError("Too few references in validation training groups")
     full,_=build(refs)
     args.output.mkdir(parents=True,exist_ok=False)
     spline,grid,count=full
     np.savez_compressed(args.output/"master.npz",wavelength_nm=np.exp(grid/C),flux=spline(grid),
                         reference_count=count,reference_indices=refs,resolution=base)
     (args.output/"settings.json").write_text(json.dumps(dict(references=refs,segment=args.segment,
+        validation_groups=args.validation_groups,skip_line_rvs=args.skip_line_rvs,validation_folds=validation_folds,
         align_stellar=args.align_stellar,align_groups=args.align_groups,align_iterations=args.align_iterations,align_tolerance_ms=args.align_tolerance_ms,
         clean_master=args.clean_master,phoenix_wave=str(args.phoenix_wave),phoenix_flux=str(args.phoenix_flux),
         phoenix_vsini=args.phoenix_vsini,phoenix_rv=args.phoenix_rv,clean_transmission=args.clean_transmission,
@@ -353,19 +364,32 @@ def main():
                 for k,d in clean_diagnostics.items()},indent=2))
         print("Master-only diagnostics complete; no RVs extracted.",flush=True)
         return
-    rows=[]; curves={}; line_rvs=[]
+    rows=[]; curves={}; line_rvs=[]; validation_models={}; validation_failures={}
+    print("Full master saved; starting exposure RV extraction",flush=True)
     for i,epoch in sorted(epochs.items()):
         row=dict(native_index=i,bjd=meta[i]["bjd_tdb"],reference=i in refs,out_of_transit=oot(i),hours_from_mid=(meta[i]["bjd_tdb"]-args.mid_transit)*24,status="failed")
         try:
             # Leave each OOT epoch out of its own reference to avoid self-fit.
-            model,gauge=build([j for j in refs if j!=i]) if i in refs else (full,0.)
+            print(f"Exposure {i}: starting RV extraction",flush=True)
+            training=[j for j in refs if j not in fold_by_ref[i]] if i in refs else refs
+            key=training_key(training)
+            if i in refs:
+                if key in validation_failures:raise ValueError(validation_failures[key])
+                if key not in validation_models:
+                    print(f"Building validation master {key}",flush=True)
+                    try:validation_models[key]=build(training)
+                    except (ValueError,np.linalg.LinAlgError) as exc:
+                        validation_failures[key]=str(exc)
+                        raise
+                model,gauge=validation_models[key]
+                if not args.validation_groups:validation_models.pop(key)
+            else:model,gauge=full,0.
             target=clean_epochs.get(i) if args.clean_master else epoch
             if target is None:raise ValueError("No usable telluric-screened target pixels")
             result,v,chi=fit_epoch(target,model,base,args.half_width,clip_sigma=args.clip_sigma,clip_iterations=args.clip_iterations,min_pixels=30 if args.clean_master else 100)
             result["rv_ms"]+=1000*gauge
             row.update(result); curves[str(i)]=np.stack([v+1000*gauge,chi])
-            if args.clean_master:
-                key=str(i) if i in refs else "full"
+            if args.clean_master and not args.skip_line_rvs:
                 sp,g,cnt=model
                 for line in clean_diagnostics[key]["lines"]:
                     if not line["accepted"]:continue
@@ -380,6 +404,7 @@ def main():
                     line_rvs.append(lr)
         except (ValueError,np.linalg.LinAlgError) as exc: row["reason"]=str(exc)
         rows.append(row)
+        write_csv(args.output/"rv_partial.csv",rows)
         print(i,row["status"],row.get("rv_ms",""),flush=True)
     baseline=np.array([r["rv_ms"] for r in rows if r["status"]=="ok" and r["out_of_transit"]])
     center=np.median(baseline) if len(baseline)>=3 else np.nan
