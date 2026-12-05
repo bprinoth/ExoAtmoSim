@@ -37,6 +37,9 @@ def main():
     p.add_argument("--clean-fraction",type=float,default=.7)
     p.add_argument("--clean-penalty",type=float,default=3.)
     p.add_argument("--align-stellar",action="store_true")
+    p.add_argument("--align-groups",type=int,choices=(0,3,4,5),default=0)
+    p.add_argument("--validation-groups",type=int,choices=(0,3,4,5),default=0)
+    p.add_argument("--skip-line-rvs",action="store_true")
     p.add_argument("--align-iterations",type=int,default=8)
     p.add_argument("--align-tolerance-ms",type=float,default=2.)
     p.add_argument("--exclude",nargs="*",default=[])
@@ -82,15 +85,27 @@ def main():
             cmd.append("--clean-master")
             for key in ("phoenix_wave","phoenix_flux","phoenix_vsini","phoenix_rv","clean_transmission","clean_depth","clean_fraction","clean_penalty"):
                 cmd.extend(["--"+key.replace("_","-"),str(getattr(args,key))])
+        if args.skip_line_rvs:cmd.append("--skip-line-rvs")
+        cmd.extend(["--validation-groups",str(args.validation_groups)])
         if args.align_stellar:
-            cmd.extend(["--align-stellar","--align-iterations",str(args.align_iterations),
+            cmd.extend(["--align-stellar","--align-groups",str(args.align_groups),"--align-iterations",str(args.align_iterations),
                         "--align-tolerance-ms",str(args.align_tolerance_ms)])
         if args.references is not None: cmd.extend(["--references",*map(str,args.references)])
         for key in ("mid_transit","duration_hours","oot_margin_minutes","edge_pixels",
                     "clip_sigma","clip_iterations","transmission"):
             cmd.extend(["--"+key.replace("_","-"),str(getattr(args,key))])
         with (args.output/(segment+".log")).open("w") as log:
-            result=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT)
+            with subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1) as proc:
+                try:
+                    for line in proc.stdout:
+                        log.write(line);log.flush()
+                        print(f"[{segment}] {line}",end="",flush=True)
+                    proc.wait()
+                except KeyboardInterrupt:
+                    proc.terminate()
+                    proc.wait()
+                    raise
+                result=subprocess.CompletedProcess(cmd,proc.returncode)
         parsed={}
         if (out/"rv.csv").exists() and result.returncode==0:
             with (out/"rv.csv").open() as f:
