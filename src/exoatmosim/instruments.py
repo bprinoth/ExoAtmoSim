@@ -130,8 +130,9 @@ def load_instrument_orders(instrument):
     """
     import numpy as np
     if canonical_instrument(instrument) == 'VIOLA_VIS':
-        # One independent sample per nominal resolution element; no measured order layout.
-        n = int(np.ceil(300000 * np.log(780. / 700.))) + 1
+        # Three detector samples per nominal R=300000 resolution element.
+        # Synthetic sampling, not a measured echelle layout.
+        n = int(np.ceil(900000 * np.log(780. / 700.))) + 1
         return [np.geomspace(700., 780., n)]
     resource = instrument_resource(instrument, 'orders')
     if resource.suffix == '.npz':
