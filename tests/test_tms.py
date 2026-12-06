@@ -73,3 +73,22 @@ def test_model_overlay_and_diagnostic_plots(tmp_path):
     for name in ('model_comparison_absolute.png','model_comparison_differential.png',
                  'model_comparison.csv'):
         assert (tmp_path/name).stat().st_size>0
+
+
+def test_cubic_improves_stellar_null():
+    from exoatmosim.tms import interpolate_cubic
+    wave = np.exp(np.linspace(np.log(759.8),np.log(760.2),1201))
+    rv = np.array([-0.8,-0.4,0.,0.4,0.8])
+    flux = np.array([1e6*(1-.5*np.exp(-((wave/(1+v/C_KMS)-760.)/.002)**2))
+                     for v in rv])
+    target = wave[100:-100]
+    weight = np.array([0.,1.,1.,1.,0.])
+    n,p = recover_order(wave,flux,np.full_like(flux,10.),rv,rv,weight,target)
+    import exoatmosim.tms as tms
+    from unittest.mock import patch
+    with patch.object(tms,'interpolate_cubic',tms.interpolate):
+        a,b = recover_order(wave,flux,np.full_like(flux,10.),rv,rv,weight,target)
+    assert np.nanstd(n/p) < np.nanstd(a/b)
+    f,v = interpolate_cubic(wave,flux[0],np.ones_like(wave),wave[100:-100])
+    np.testing.assert_allclose(f,flux[0,100:-100])
+    np.testing.assert_allclose(v,1.)
