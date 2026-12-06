@@ -60,6 +60,32 @@ def interpolate(wave, flux, variance, target):
     return np.where(valid,f,np.nan), np.where(valid,v,np.nan)
 
 
+def interpolate_cubic(wave, flux, variance, target):
+    """Local four-point cubic on log wavelength, with diagonal noise propagation.
+
+    Fall back to linear interpolation at boundaries or missing stencil pixels.
+    No extrapolation. Signed interpolation weights are squared for variance.
+    """
+    f, v = interpolate(wave, flux, variance, target)
+    if len(wave) < 4:
+        return f, v
+    x, t = np.log(wave), np.log(target)
+    j = np.searchsorted(x, t, side='right') - 1
+    inside = (j >= 1) & (j < len(x)-2)
+    idx = np.clip(j-1, 0, len(x)-4)[:,None] + np.arange(4)
+    nodes = x[idx]
+    coefficients = np.ones_like(nodes)
+    for k in range(4):
+        for l in range(4):
+            if k != l:
+                coefficients[:,k] *= (t-nodes[:,l])/(nodes[:,k]-nodes[:,l])
+    values, variances = flux[idx], variance[idx]
+    good = inside & np.all(np.isfinite(values)&np.isfinite(variances)&(variances>0),axis=1)
+    f[good] = np.sum(coefficients[good]*values[good],axis=1)
+    v[good] = np.sum(coefficients[good]**2*variances[good],axis=1)
+    return f,v
+
+
 def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target, *, diagnostics=None):
     """Return weighted depth numerator and precision on planet rest grid.
 
@@ -82,7 +108,7 @@ def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target,
     variance = np.where(np.isfinite(noise)&(noise>0),noise**2,np.nan)
     fstar, vstar = [], []
     for i, v in enumerate(star_rv):
-        f, var = interpolate(wave,flux[i],variance[i],wave*(1+v/C_KMS))
+        f, var = interpolate_cubic(wave,flux[i],variance[i],wave*(1+v/C_KMS))
         fstar.append(f); vstar.append(var)
     fstar, vstar = np.asarray(fstar), np.asarray(vstar)
     valid = np.isfinite(fstar[outside]) & np.isfinite(vstar[outside]) & (vstar[outside]>0)
@@ -112,7 +138,7 @@ def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target,
                      fstar[i,good]**2*master_var[good]/master[good]**4)
         # Exact relative Doppler factor for the injection convention.
         factor = (1+planet_rv[i]/C_KMS)/(1+star_rv[i]/C_KMS)
-        d, v = interpolate(wave,1-ratio,var,target*factor)
+        d, v = interpolate_cubic(wave,1-ratio,var,target*factor)
         if diagnostics is not None:
             diagnostics['planet_residual'][i] = d
         valid = np.isfinite(d)&np.isfinite(v)&(v>0)
@@ -190,9 +216,17 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
             w=w[0]
         if w.shape!=wave.shape or not np.allclose(w,wave,rtol=0,atol=1e-8):
             raise ValueError(f'Inconsistent wavelength grid: {run}')
-        flux=np.asarray(fits.getdata(run/'order_0.fits'),float)
-        noise=np.asarray(fits.getdata(run/'noise_0.fits'),float)
-        star,planet,weight=recover_orbit(run,len(flux))
+        # Crop before float conversion; retain sufficient margin for both RV shifts.
+        with fits.open(run/'order_0.fits',memmap=True) as hd:
+            star,planet,weight=recover_orbit(run,hd[0].data.shape[0])
+            pad = (3*max(np.max(np.abs(star)),np.max(np.abs(planet)))/C_KMS
+                   * w[-1] + 8*np.max(np.diff(w)))
+            a,b = np.searchsorted(w,[target[0]-pad,target[-1]+pad])
+            section = slice(max(0,a-1),min(len(w),b+1))
+            flux = np.asarray(hd[0].data[:,section],float)
+        with fits.open(run/'noise_0.fits',memmap=True) as hd:
+            noise = np.asarray(hd[0].data[:,section],float)
+        w = w[section]
         n,p=recover_order(w,flux,noise,star,planet,weight,target,
                           diagnostics=diagnostics if seed == seeds[0] else None)
         total_n+=n; total_p+=p
@@ -205,7 +239,8 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
                 if not path.is_file():
                     print(f'[TMS] Control skipped: missing {path}')
                     continue
-                control = np.asarray(fits.getdata(path),float)
+                with fits.open(path,memmap=True) as hd:
+                    control = np.asarray(hd[0].data[:,section],float)
                 cn,cp = recover_order(w,control,noise,star,planet,weight,target)
                 validation[label] = np.divide(cn,cp,out=np.full(len(target),np.nan),where=cp>0)
                 del control
@@ -240,5 +275,6 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
         wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,
         injected_model_path=str(model_path),validation_controls=list(validation),tellurics=cfg.get_bool('tellurics',False),
         method='noisy out-of-transit master in stellar frame; weighted planet-frame depth',
+        interpolation='local cubic in log wavelength; linear at missing stencil or edges',
         uncertainty='diagonal approximation; interpolation and shared master covariance omitted'),indent=2))
     return out
