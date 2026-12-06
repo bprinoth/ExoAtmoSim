@@ -50,6 +50,13 @@ def main(argv=None):
     combine.add_argument('--sysrem', type=int, default=5)
     combine.add_argument('--data-dir', type=Path, default=Path('data'))
     combine.add_argument('--overwrite', action='store_true')
+    tms = sub.add_parser('tms', help='Recover and stack direct transmission spectra')
+    tms.add_argument('config', type=Path)
+    tms.add_argument('--wl-range', nargs=2, type=float, required=True, metavar=('MIN_NM', 'MAX_NM'))
+    tms_seeds = tms.add_mutually_exclusive_group()
+    tms_seeds.add_argument('--seed', type=int, default=0)
+    tms_seeds.add_argument('--seeds', nargs='+', type=int)
+    tms.add_argument('--overwrite', action='store_true')
     observe = sub.add_parser('observe', help='Observe an existing planetary FITS with constant-S/N orders')
     observe.add_argument('config', type=Path)
     observe.add_argument('--seed', type=int, default=42)
@@ -73,6 +80,10 @@ def main(argv=None):
     elif args.command == 'template':
         result = workflow.calculate_template(args.config, species=args.species,
                                              seed=args.seed, overwrite=args.overwrite)
+    elif args.command == 'tms':
+        from .tms import transmission_spectrum
+        result = transmission_spectrum(args.config, seeds=tuple(args.seeds or [args.seed]),
+                                       wl_range=args.wl_range, overwrite=args.overwrite)
     elif args.command == 'combine':
         from .combine import combine_maps
         result = combine_maps(args.planet, instruments=tuple(args.instruments),
