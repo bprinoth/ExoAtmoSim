@@ -221,7 +221,9 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         # The estimator stores barycentric correction separately, and its RVstar
         # Kepler model uses c0=0. Follow frozen previous mock framework observer-frame shifts.
         rv_star_orbit, rv_planet_orbit = rv_star.copy(), rv_planet.copy()
-        berv = velocity_values_kms(estimator.berv)
+        berv = np.asarray(schedule.berv_kms, float)
+        legacy_berv = velocity_values_kms(estimator.berv)
+        print(f'[RV] Scheduler minus estimator BERV max: {np.max(np.abs(berv-legacy_berv))*1000:.6f} m/s')
         rv_star, rv_planet = observer_frame_velocities(
             rv_star_orbit, rv_planet_orbit, cfg.get_float('vsys', 0.), berv)
         print(f'RV ranges (observer frame): star {rv_star.min():.3f} to {rv_star.max():.3f} km/s, '
@@ -248,6 +250,12 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
             snr_fits=out / 'snr_res_0.fits',
             tellurics_enabled=cfg.get_bool('tellurics', False))
         write_observation_times(out / 'obs_times', schedule)
+        np.savetxt(diagnostic / 'rv_kms.csv',
+                   np.column_stack((schedule.midpoint_jd_utc, rv_star_orbit, rv_planet_orbit,
+                                    np.full(len(rv_star), cfg.get_float('vsys', 0.)), berv,
+                                    rv_star, rv_planet, weight)),
+                   header='mid_jd_utc,rvstar_orbit_kms,rvplanet_orbit_kms,vsys_kms,berv_kms,rvstar_observer_kms,rvplanet_observer_kms,transit_weight',
+                   delimiter=',', comments='')
         run_manifest_path.write_text(json.dumps({
             'instrument':instrument,'noise_seed':seed,'config_sha256':cfg_digest,
             'config_snapshot':'config','n_exposures':schedule.n_exposures,
