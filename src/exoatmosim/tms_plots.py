@@ -1,0 +1,115 @@
+"""Diagnostic plots for direct transmission recovery; never used in fitting."""
+import numpy as np
+
+
+def plot_diagnostics(out, data, seed):
+    import matplotlib.pyplot as plt
+    from .plotting import publication_style
+    folder = out/'diagnostics'
+    folder.mkdir(parents=True, exist_ok=True)
+    wave, master = data['wave'], data['master']
+    with publication_style():
+        fig, ax = plt.subplots(figsize=(11,4))
+        ax.plot(wave, master, lw=.7, label='Master out of transit')
+        ax.fill_between(wave, master-data['master_sigma'], master+data['master_sigma'],
+                        alpha=.25, label='Diagonal uncertainty')
+        ax.set(xlabel='Stellar rest wavelength (air nm)', ylabel='Electrons / resolution element',
+               title=f'Seed {seed}: master from {data["outside"].sum()} out-of-transit exposures')
+        ax.legend()
+        fig.tight_layout(); fig.savefig(folder/'master_out_of_transit.png',dpi=180); plt.close(fig)
+        fig, ax = plt.subplots(figsize=(11,4))
+        ax.plot(wave, data['stellar_flux'][data['outside']][0], lw=.5, alpha=.65,
+                label='First out-of-transit exposure')
+        ax.plot(wave, master, lw=.7,label='Master')
+        ax.set(xlabel='Stellar rest wavelength (air nm)',ylabel='Electrons / resolution element')
+        ax.legend()
+        fig.tight_layout(); fig.savefig(folder/'stellar_alignment.png',dpi=180); plt.close(fig)
+        # Shared symmetric colour scale, centred on zero differential absorption.
+        # Remove each row's median only for display; not used in recovery.
+        def differential(matrix):
+            m = matrix.copy()
+            for row in m:
+                if np.isfinite(row).any():
+                    row -= np.nanmedian(row)
+            return m*1e6
+        a = differential(data['stellar_residual'])
+        b = differential(data['planet_residual'])
+        finite = np.abs(a[np.isfinite(a)])
+        limit = max(float(np.percentile(finite,98)) if finite.size else 1.,1.)
+        for name, grid, matrix, frame in (
+            ('stellar_division',wave,a,'Stellar'),
+            ('planet_rest_frame',data['target'],b,'Planet')):
+            fig, ax = plt.subplots(figsize=(11,5))
+            im = ax.pcolormesh(grid,np.arange(len(matrix)),matrix,shading='auto',
+                               cmap='RdBu_r',vmin=-limit,vmax=limit,rasterized=True)
+            ax.set(xlabel=f'{frame} rest wavelength (air nm)',ylabel='Exposure index',
+                   title=f'Seed {seed}: {frame.lower()} frame, row median removed')
+            indices = np.flatnonzero(~data['outside'])
+            for y in (indices[0]-.5,indices[-1]+.5):
+                ax.axhline(y,color='k',ls='--',lw=.8)
+            fig.colorbar(im,ax=ax,label='Differential absorption (ppm)')
+            fig.tight_layout(); fig.savefig(folder/f'{name}.png',dpi=180); plt.close(fig)
+        fig, ax = plt.subplots(figsize=(9,4))
+        ax.plot(data['star_rv'],label='Star (observer frame)')
+        ax.plot(data['planet_rv'],label='Planet (observer frame)')
+        ax.set(xlabel='Exposure index',ylabel='RV (km/s)')
+        ax.legend(loc='upper left')
+        twin=ax.twinx(); twin.plot(data['weight'],color='0.5',ls=':',label='Transit weight')
+        twin.set_ylabel('Transit weight'); twin.set_ylim(-.05,1.05)
+        fig.tight_layout(); fig.savefig(folder/'velocity_and_transit_weight.png',dpi=180); plt.close(fig)
+
+
+def model_on_grid(path, target, resolution, *, is_depth=False):
+    """Read model FITS in air nm; convolve depth with instrumental LSF."""
+    from astropy.io import fits
+    from .observing.spectral_processing import broaden_spectrum
+    with fits.open(path) as hd:
+        wave = np.asarray(hd[1].data,float).ravel()
+        values = np.asarray(hd[2].data,float).ravel()
+    depth = values if is_depth else 1.-values
+    w,d = broaden_spectrum(wave,depth,resolution=resolution)
+    return np.interp(target,w,d,left=np.nan,right=np.nan)
+
+
+def plot_model_comparison(out, model_path, target, depth, sigma, resolution, *,
+                          oxygen_template=None):
+    """Overlay full injected model, approximate LSF only; no model fit."""
+    import matplotlib.pyplot as plt
+    from .plotting import publication_style
+    if not model_path.is_file():
+        print(f'[TMS] Model overlay skipped: missing {model_path}')
+        return 'missing injected model'
+    model = model_on_grid(model_path,target,resolution)
+    valid = np.isfinite(model)&np.isfinite(depth)
+    if not valid.any():
+        print('[TMS] Model overlay skipped: no common valid wavelengths')
+        return 'no common wavelengths'
+    # Separate median subtraction is for shape comparison only. Preserve absolute plot.
+    data_base = np.median(depth[valid])
+    model_base = np.median(model[valid])
+    oxygen = None
+    if oxygen_template is not None and oxygen_template.is_file():
+        oxygen = model_on_grid(oxygen_template,target,resolution,is_depth=True)
+        if not np.isfinite(oxygen).any():
+            oxygen = None
+    with publication_style():
+        for differential in (False,True):
+            fig,ax=plt.subplots(figsize=(12,5))
+            d=(depth-(data_base if differential else 0))*1e6
+            m=(model-(model_base if differential else 0))*1e6
+            ax.errorbar(target,d,yerr=sigma*1e6,fmt='.',ms=1.5,lw=.35,
+                        color='0.5',alpha=.4,label='Recovered (diagonal errors)')
+            ax.plot(target,m,lw=1.1,label=f'Injected full model (R={resolution:,.0f})')
+            if differential and oxygen is not None:
+                ax.plot(target,(oxygen-np.nanmedian(oxygen))*1e6,lw=.8,ls='--',
+                        label='O2-only opacity template (not a no-O2 model)')
+            ax.set(xlabel='Planet rest wavelength (air nm)',
+                   ylabel='Differential absorption (ppm)' if differential else 'Transit depth (ppm)')
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(out/('model_comparison_differential.png' if differential else
+                            'model_comparison_absolute.png'),dpi=180)
+            plt.close(fig)
+    np.savetxt(out/'model_comparison.csv',np.column_stack((target,depth,sigma,model)),
+               delimiter=',',header='wavelength_air_nm,recovered_depth,sigma_diagonal,injected_lsf_depth',comments='')
+    return 'LSF-convolved injected model; separate median subtraction in differential plot'
