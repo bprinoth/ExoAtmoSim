@@ -228,24 +228,54 @@ def plot_binned_products(out, target, depth, sigma, model, *, bin_pixels=1,
             raise ValueError('No valid samples for binned spectrum')
         np.savetxt(out/f'{name}.csv',b,delimiter=',',comments='',
                    header=f'wavelength_{wavelength_medium}_nm,recovered_depth,sigma_diagonal,injected_lsf_depth,n_pixels')
-        with publication_style():
-            for differential in (False,True):
-                fig,ax = plt.subplots(figsize=(11,4.5))
-                common = np.isfinite(model)&np.isfinite(depth)
-                db = np.median(depth[common]) if differential and common.any() else 0.
-                mb = np.median(model[common]) if differential and common.any() else 0.
-                ax.plot(wave[mask],(depth[mask]-db)*1e6,color='0.7',alpha=.4,lw=.5,label='Native samples')
-                ax.errorbar(b[:,0],(b[:,1]-db)*1e6,yerr=b[:,2]*1e6,fmt='o',ms=3,lw=.7,
-                            label=f'Recovered ({bin_pixels} pixels/bin; diagonal errors)')
-                if np.isfinite(b[:,3]).any():
-                    ax.plot(wave[mask],(model[mask]-mb)*1e6,lw=.7,alpha=.45,label='Injected model (native)')
-                    ax.plot(b[:,0],(b[:,3]-mb)*1e6,lw=1.5,label='Injected model (same bins)')
-                ax.set(xlabel=f'Planet rest wavelength ({wavelength_medium} nm)',
-                       ylabel='Differential depth (ppm)' if differential else 'Transit depth (ppm)')
-                if name.startswith('zoom'):
-                    ax.set_xlim(lo,hi)
-                ax.legend()
-                fig.tight_layout()
-                fig.savefig(out/f'{name}_{"differential" if differential else "absolute"}.png',dpi=250)
-                plt.close(fig)
+        render_binned_comparison(out, name, b, wave[mask], depth[mask],
+                                 model[mask], bin_pixels=bin_pixels,
+                                 wavelength_medium=wavelength_medium,
+                                 zoom=(lo,hi) if name.startswith('zoom') else None)
     return products[-1][0]
+
+
+def render_binned_comparison(out, name, b, wave, depth, model, *,
+                             bin_pixels, wavelength_medium, zoom=None):
+    """Render a clean comparison from existing numerical products."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import ScalarFormatter, MaxNLocator
+    from .plotting import publication_style
+    common = np.isfinite(model)&np.isfinite(depth)
+    db = np.median(depth[common]) if common.any() else 0.
+    mb = np.median(model[common]) if common.any() else 0.
+    with publication_style():
+        for differential in (False,True):
+            fig,ax = plt.subplots(figsize=(11,4.8))
+            d0,m0 = (db,mb) if differential else (0.,0.)
+            if differential:
+                ax.axhline(0,color='0.7',lw=.8,ls=':',zorder=0)
+            obs = ax.errorbar(b[:,0],(b[:,1]-d0)*1e6,yerr=b[:,2]*1e6,
+                              fmt='o',ms=3.2 if zoom else 1.8,lw=.65,
+                              color='#2878a0',ecolor='#9bbdce',alpha=.9,
+                              label=f'Recovered ({bin_pixels} pixels/bin)',zorder=2)
+            handles = [obs]
+            if np.isfinite(b[:,3]).any():
+                line, = ax.plot(b[:,0],(b[:,3]-m0)*1e6,color='#b34b27',
+                                lw=1.6,label='Injected model (same bins)',zorder=3)
+                handles.append(line)
+            ax.set_xlabel(f'Planet rest wavelength ({wavelength_medium} nm)',fontsize=13)
+            ax.set_ylabel('Differential depth (ppm)' if differential else 'Transit depth (ppm)',fontsize=13)
+            ax.tick_params(labelsize=11,width=1)
+            for spine in ax.spines.values():
+                spine.set_linewidth(1.)
+            formatter = ScalarFormatter(useOffset=False)
+            formatter.set_scientific(False)
+            ax.xaxis.set_major_formatter(formatter)
+            ax.xaxis.set_major_locator(MaxNLocator(7))
+            if zoom is not None:
+                ax.set_xlim(*zoom)
+            else:
+                ax.set_xlim(wave[0],wave[-1])
+            ax.legend(handles=handles,loc='lower center',bbox_to_anchor=(.5,1.015),
+                      ncol=len(handles),frameon=False,fontsize=11,borderaxespad=0.)
+            fig.text(.5,.015,'Error bars: diagonal approximation',
+                     ha='center',fontsize=9,color='0.4')
+            fig.tight_layout(rect=(0,.045,1,1))
+            fig.savefig(out/f'{name}_{"differential" if differential else "absolute"}.png',dpi=250)
+            plt.close(fig)
