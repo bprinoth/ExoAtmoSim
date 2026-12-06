@@ -60,7 +60,7 @@ def interpolate(wave, flux, variance, target):
     return np.where(valid,f,np.nan), np.where(valid,v,np.nan)
 
 
-def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target):
+def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target, *, diagnostics=None):
     """Return weighted depth numerator and precision on planet rest grid.
 
     Master out-of-transit spectrum is built from noisy observations only.
@@ -91,6 +91,18 @@ def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target)
     master = np.divide(np.sum(np.where(valid,fstar[outside],0.)*inv,axis=0),
                        precision,out=np.full(len(wave),np.nan),where=precision>0)
     master_var = np.divide(1.,precision,out=np.full(len(wave),np.nan),where=precision>0)
+    if diagnostics is not None:
+        crop = (wave >= target[0]) & (wave <= target[-1])
+        diagnostics.update(wave=wave[crop], master=master[crop],
+                           master_sigma=np.sqrt(master_var[crop]),
+                           stellar_flux=fstar[:,crop], outside=outside,
+                           weight=transit_weight.copy(), star_rv=star_rv.copy(),
+                           planet_rv=planet_rv.copy(), target=target.copy(),
+                           stellar_residual=np.full((len(star_rv),crop.sum()),np.nan),
+                           planet_residual=np.full((len(star_rv),len(target)),np.nan))
+        good = np.isfinite(master)&(master>0)&(master>5*np.sqrt(master_var))
+        diagnostics['stellar_residual'][:] = 1-np.divide(fstar[:,crop],master[crop],
+            out=np.full((len(star_rv),crop.sum()),np.nan),where=good[crop])
     numerator, denominator = np.zeros(len(target)),np.zeros(len(target))
     for i in np.flatnonzero(~outside):
         good = np.isfinite(master)&(master>0)&(master>5*np.sqrt(master_var))
@@ -101,6 +113,8 @@ def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target)
         # Exact relative Doppler factor for the injection convention.
         factor = (1+planet_rv[i]/C_KMS)/(1+star_rv[i]/C_KMS)
         d, v = interpolate(wave,1-ratio,var,target*factor)
+        if diagnostics is not None:
+            diagnostics['planet_residual'][i] = d
         valid = np.isfinite(d)&np.isfinite(v)&(v>0)
         w = transit_weight[i]
         numerator[valid] += w*d[valid]/v[valid]
@@ -121,7 +135,7 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
         raise ValueError('Specify increasing wavelength bounds in air nm')
     if not seeds or len(set(seeds)) != len(seeds) or min(seeds)<0:
         raise ValueError('Specify distinct nonnegative seeds')
-    cfg_path, first, _ = _locations(config,seeds[0])
+    cfg_path, first, planet_name = _locations(config,seeds[0])
     cfg = Config.from_file(cfg_path)
     instrument = cfg['instrument'].upper()
     if not instrument.startswith('VIOLA_'):
@@ -138,6 +152,7 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     if out.exists() and not overwrite:
         raise FileExistsError(f'{out} exists; use --overwrite')
     total_n,total_p = np.zeros(len(target)),np.zeros(len(target))
+    diagnostics = {}
     for seed in seeds:
         _,run,_ = _locations(config,seed)
         if Config.from_file(run/'config').to_text()!=cfg.to_text():
@@ -155,7 +170,8 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
         flux=np.asarray(fits.getdata(run/'order_0.fits'),float)
         noise=np.asarray(fits.getdata(run/'noise_0.fits'),float)
         star,planet,weight=recover_orbit(run,len(flux))
-        n,p=recover_order(w,flux,noise,star,planet,weight,target)
+        n,p=recover_order(w,flux,noise,star,planet,weight,target,
+                          diagnostics=diagnostics if seed == seeds[0] else None)
         total_n+=n; total_p+=p
         print(f'[TMS] seed {seed}: {np.count_nonzero(weight>0)} in-transit exposures')
     valid=total_p>0
@@ -176,8 +192,13 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     ax.plot(target,depth*1e6,lw=.6)
     ax.set(xlabel='Planet rest wavelength (air nm)',ylabel='Absorption depth (ppm)')
     fig.tight_layout(); fig.savefig(out/'transmission.png',dpi=180); plt.close(fig)
+    from .tms_plots import plot_diagnostics, plot_model_comparison
+    plot_diagnostics(out, diagnostics, seeds[0])
+    model_status = plot_model_comparison(out, first/f'{planet_name}.fits', target,
+                                         depth, sigma, cfg.get_float('resolution'),
+                                         oxygen_template=first/'templates'/'O2.fits')
     (out/'manifest.json').write_text(json.dumps(dict(instrument=instrument,seeds=list(seeds),
-        wavelength_range_nm=[low,high],tellurics=cfg.get_bool('tellurics',False),
+        wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,tellurics=cfg.get_bool('tellurics',False),
         method='noisy out-of-transit master in stellar frame; weighted planet-frame depth',
         uncertainty='diagonal approximation; interpolation and shared master covariance omitted'),indent=2))
     return out
