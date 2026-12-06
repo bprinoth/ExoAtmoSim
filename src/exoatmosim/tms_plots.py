@@ -113,3 +113,37 @@ def plot_model_comparison(out, model_path, target, depth, sigma, resolution, *,
     np.savetxt(out/'model_comparison.csv',np.column_stack((target,depth,sigma,model)),
                delimiter=',',header='wavelength_air_nm,recovered_depth,sigma_diagonal,injected_lsf_depth',comments='')
     return 'LSF-convolved injected model; separate median subtraction in differential plot'
+
+
+def plot_validation(out, target, depth, controls, model_path, resolution, seed):
+    """Compare first-seed noiseless controls with the full noisy stack."""
+    import matplotlib.pyplot as plt
+    from .plotting import publication_style
+    if not controls:
+        return
+    model = (model_on_grid(model_path,target,resolution) if model_path.is_file()
+             else np.full_like(target,np.nan))
+    null = controls.get('stellar_null',np.full_like(target,np.nan))
+    planet = controls.get('noiseless_planet',np.full_like(target,np.nan))
+    np.savetxt(out/'validation.csv',np.column_stack((target,null,planet,model,depth)),
+               delimiter=',',header='wavelength_air_nm,stellar_null,noiseless_planet,injected_lsf_depth,noisy_stack',comments='')
+    with publication_style():
+        fig,axes = plt.subplots(3,1,figsize=(12,9),sharex=True)
+        axes[0].plot(target,null*1e6,lw=.7)
+        axes[0].axhline(0,color='0.5',ls='--')
+        axes[0].set_title(f'Seed {seed}: stellar-only null')
+        axes[1].plot(target,planet*1e6,lw=.8,label='Noiseless recovery')
+        axes[1].plot(target,model*1e6,lw=.8,label='Injected model (LSF only)')
+        axes[1].legend()
+        axes[1].set_title(f'Seed {seed}: noiseless planet')
+        axes[2].plot(target,depth*1e6,lw=.6,label='Noisy stack')
+        axes[2].plot(target,model*1e6,lw=.8,label='Injected model')
+        axes[2].legend()
+        for ax in axes:
+            ax.set_ylabel('Depth (ppm)')
+        axes[2].set_xlabel('Planet rest wavelength (air nm)')
+        fig.tight_layout(); fig.savefig(out/'validation.png',dpi=180); plt.close(fig)
+    for name, arr in [('stellar null',null),('noiseless minus model',planet-model)]:
+        valid = arr[np.isfinite(arr)]
+        if valid.size:
+            print(f'[TMS] {name}: median={np.median(valid)*1e6:.2f} ppm; RMS={np.std(valid)*1e6:.2f} ppm')
