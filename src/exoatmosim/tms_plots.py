@@ -250,11 +250,15 @@ def render_binned_comparison(out, name, b, wave, depth, model, *,
             d0,m0 = (db,mb) if differential else (0.,0.)
             if differential:
                 ax.axhline(0,color='0.7',lw=.8,ls=':',zorder=0)
+            # Native recovered samples provide context without competing with bins.
+            raw, = ax.plot(wave,(depth-d0)*1e6,linestyle='none',marker='.',
+                           markersize=2,color='0.35',alpha=.09,zorder=1,
+                           label='Unbinned recovery')
             obs = ax.errorbar(b[:,0],(b[:,1]-d0)*1e6,yerr=b[:,2]*1e6,
                               fmt='o',ms=3.2 if zoom else 1.8,lw=.65,
                               color='#2878a0',ecolor='#9bbdce',alpha=.9,
                               label=f'Recovered ({bin_pixels} pixels/bin)',zorder=2)
-            handles = [obs]
+            handles = [raw, obs]
             if np.isfinite(b[:,3]).any():
                 line, = ax.plot(b[:,0],(b[:,3]-m0)*1e6,color='#b34b27',
                                 lw=1.6,label='Injected model (same bins)',zorder=3)
