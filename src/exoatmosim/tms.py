@@ -269,7 +269,8 @@ def find_injected_model(run, planet_name):
     return candidates[0] if candidates else expected
 
 
-def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
+def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False,
+                          zoom=None, bin_pixels=1, wavelength_medium='vacuum'):
     """Stack exposure and transit spectra in a common planet rest frame."""
     from astropy.io import fits
     from .workflow import _locations
@@ -280,6 +281,12 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     low, high = map(float,wl_range)
     if not np.isfinite([low,high]).all() or not 0<low<high:
         raise ValueError('Specify increasing wavelength bounds in air nm')
+    if not isinstance(bin_pixels,int) or bin_pixels<1:
+        raise ValueError('bin_pixels must be a positive integer')
+    if wavelength_medium not in ('air','vacuum'):
+        raise ValueError('wavelength_medium must be air or vacuum')
+    if zoom is not None and (len(zoom)!=2 or not np.isfinite(zoom).all() or zoom[0]>=zoom[1]):
+        raise ValueError('Zoom requires increasing finite bounds')
     if not seeds or len(set(seeds)) != len(seeds) or min(seeds)<0:
         raise ValueError('Specify distinct nonnegative seeds')
     cfg_path, first, planet_name = _locations(config,seeds[0])
@@ -295,6 +302,13 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     target = wave[(wave>=low)&(wave<=high)]
     if len(target)<2:
         raise ValueError('Requested wavelength range does not overlap observation')
+    if zoom is not None:
+        display = target
+        if wavelength_medium == 'vacuum':
+            from tayph.operations import airtovac
+            display = airtovac(target)
+        if not display[0]<=zoom[0]<zoom[1]<=display[-1]:
+            raise ValueError('Zoom outside recovered wavelength range in selected medium')
     out = first.parent.parent.parent/'transmission'/instrument/f'{low:g}-{high:g}nm'/('seeds_'+'_'.join(map(str,seeds)))
     if out.exists() and not overwrite:
         raise FileExistsError(f'{out} exists; use --overwrite')
@@ -371,11 +385,18 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     model_status = plot_model_comparison(out, model_path, target,
                                          depth, sigma, cfg.get_float('resolution'),
                                          oxygen_template=first/'templates'/'O2.fits')
+    if bin_pixels > 1 or zoom is not None:
+        from .tms_plots import plot_binned_products, model_on_grid
+        model = (model_on_grid(model_path,target,cfg.get_float('resolution'))
+                 if model_path.is_file() else np.full_like(target,np.nan))
+        plot_binned_products(out,target,depth,sigma,model,bin_pixels=bin_pixels,
+                             zoom=zoom,wavelength_medium=wavelength_medium)
     plot_validation(out, target, depth, validation, model_path, cfg.get_float('resolution'), seeds[0])
     from .tms_plots import plot_velocity_audit
     plot_velocity_audit(out, velocity_audit)
     (out/'manifest.json').write_text(json.dumps(dict(instrument=instrument,seeds=list(seeds),
-        wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,
+        wavelength_range_nm=[low,high],native_wavelength_medium='air',
+        binned_wavelength_medium=wavelength_medium,bin_pixels=bin_pixels,zoom_nm=zoom,diagnostic_seed=seeds[0],model_overlay=model_status,
         velocity_source=velocity_audit['source'],injected_model_path=str(model_path),validation_controls=list(validation),tellurics=cfg.get_bool('tellurics',False),
         method='native OOT cubic spline stellar reference; native-pixel division; single planet-frame shift',
         interpolation='local cubic in log wavelength; linear at missing stencil or edges',
