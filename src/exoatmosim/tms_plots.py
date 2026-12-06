@@ -175,3 +175,77 @@ def plot_velocity_audit(out, audit):
         axes[1].set(xlabel='Hours since first exposure midpoint',
                     ylabel='Scheduler - estimator (m/s)')
         fig.tight_layout(); fig.savefig(folder/'berv_audit.png',dpi=180); plt.close(fig)
+
+
+def bin_spectrum(wave, depth, sigma, model, bin_pixels):
+    """Non-overlapping native-pixel bins with identical inverse-variance weights."""
+    if not isinstance(bin_pixels, (int, np.integer)) or bin_pixels < 1:
+        raise ValueError('bin_pixels must be a positive integer')
+    wave, depth, sigma, model = map(lambda x: np.asarray(x,float),
+                                    (wave,depth,sigma,model))
+    if wave.ndim != 1 or any(x.shape != wave.shape for x in (depth,sigma,model)):
+        raise ValueError('Incompatible binning arrays')
+    rows = []
+    for i in range(0,len(wave),bin_pixels):
+        sl = slice(i,i+bin_pixels)
+        good = np.isfinite(wave[sl]) & np.isfinite(depth[sl]) & np.isfinite(sigma[sl]) & (sigma[sl]>0)
+        if not good.any():
+            continue
+        w = 1/sigma[sl][good]**2
+        wsum = w.sum()
+        w /= wsum
+        m = model[sl][good]
+        rows.append((np.dot(w,wave[sl][good]),np.dot(w,depth[sl][good]),
+                     1/np.sqrt(wsum),np.dot(w,m) if np.isfinite(m).all() else np.nan,
+                     good.sum()))
+    return np.asarray(rows,float).reshape(-1,5)
+
+
+def plot_binned_products(out, target, depth, sigma, model, *, bin_pixels=1,
+                         zoom=None, wavelength_medium='vacuum'):
+    """Display-only wavelength conversion; native air-grid recovery is untouched."""
+    import matplotlib.pyplot as plt
+    from .plotting import publication_style
+    if wavelength_medium == 'vacuum':
+        from tayph.operations import airtovac
+        wave = np.asarray(airtovac(target),float)
+    elif wavelength_medium == 'air':
+        wave = np.asarray(target,float)
+    else:
+        raise ValueError('Expected air or vacuum wavelength medium')
+    if zoom is not None:
+        lo,hi = map(float,zoom)
+        if not np.isfinite([lo,hi]).all() or not wave[0]<=lo<hi<=wave[-1]:
+            raise ValueError(f'Zoom must lie within {wave[0]:.6f}–{wave[-1]:.6f} {wavelength_medium} nm')
+    products = [('binned',np.ones(len(wave),bool))]
+    if zoom is not None:
+        products.append(('zoom_binned',(wave>=lo)&(wave<=hi)))
+    for name,mask in products:
+        if not mask.any():
+            raise ValueError('No native pixels in zoom')
+        b = bin_spectrum(wave[mask],depth[mask],sigma[mask],model[mask],bin_pixels)
+        if not len(b):
+            raise ValueError('No valid samples for binned spectrum')
+        np.savetxt(out/f'{name}.csv',b,delimiter=',',comments='',
+                   header=f'wavelength_{wavelength_medium}_nm,recovered_depth,sigma_diagonal,injected_lsf_depth,n_pixels')
+        with publication_style():
+            for differential in (False,True):
+                fig,ax = plt.subplots(figsize=(11,4.5))
+                common = np.isfinite(model)&np.isfinite(depth)
+                db = np.median(depth[common]) if differential and common.any() else 0.
+                mb = np.median(model[common]) if differential and common.any() else 0.
+                ax.plot(wave[mask],(depth[mask]-db)*1e6,color='0.7',alpha=.4,lw=.5,label='Native samples')
+                ax.errorbar(b[:,0],(b[:,1]-db)*1e6,yerr=b[:,2]*1e6,fmt='o',ms=3,lw=.7,
+                            label=f'Recovered ({bin_pixels} pixels/bin; diagonal errors)')
+                if np.isfinite(b[:,3]).any():
+                    ax.plot(wave[mask],(model[mask]-mb)*1e6,lw=.7,alpha=.45,label='Injected model (native)')
+                    ax.plot(b[:,0],(b[:,3]-mb)*1e6,lw=1.5,label='Injected model (same bins)')
+                ax.set(xlabel=f'Planet rest wavelength ({wavelength_medium} nm)',
+                       ylabel='Differential depth (ppm)' if differential else 'Transit depth (ppm)')
+                if name.startswith('zoom'):
+                    ax.set_xlim(lo,hi)
+                ax.legend()
+                fig.tight_layout()
+                fig.savefig(out/f'{name}_{"differential" if differential else "absolute"}.png',dpi=250)
+                plt.close(fig)
+    return products[-1][0]
