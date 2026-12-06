@@ -1,9 +1,10 @@
 """Experimental independent VIOLA J/H/K backend: PHOENIX + HDF5 tellurics + ETC-inspired noise.
 
-Output samples are supplied VIOLA wavelength positions; each reports a
+JHK output samples are supplied VIOLA wavelength positions; each reports a
 *resolution-element* electron estimate (lambda/R), even if oversampled.
 Adjacent samples are therefore not statistically independent; noise draws
 are independent as a first approximation, not a detector covariance model.
+VIS instead reports per spectral pixel electrons at three samples per nominal resolution element.
 """
 from __future__ import annotations
 
@@ -119,7 +120,9 @@ def electron_budget(wave_nm, flux_w_m2_um, sky_phi, cfg, *, exposure_s):
     slit = cfg.get_float('viola_slit_width_arcsec', 1.6)
     throughput_default, read_default, nod_default = viola_detector_defaults(cfg.get('instrument', 'VIOLA_J'))
     tau_opt = cfg.get_float('viola_optics_throughput', throughput_default)
-    nx = cfg.get_int('viola_nx', 2)
+    vis = str(cfg.get('instrument', '')).upper() == 'VIOLA_VIS'
+    # VIS: one spectral pixel per extracted sample, ny spatial pixels.
+    nx = cfg.get_int('viola_nx', 1 if vis else 2)
     ny = cfg.get_int('viola_ny', 2)
     spatial_scale = cfg.get_float('viola_spatial_scale_arcsec', 0.8)
     temperature = cfg.get_float('viola_ambient_temperature_k', 275.)
@@ -135,7 +138,9 @@ def electron_budget(wave_nm, flux_w_m2_um, sky_phi, cfg, *, exposure_s):
     tau_slit = math.erf(math.sqrt(math.log(2.))*slit/seeing)
     area = np.pi*(diameter/2.)**2
     wave_um = wave*1e-3
-    width_um = wave_um/R
+    # Fixed VIS detector sampling R_sample=900000, independent of LSF R.
+    sampling_r = 900000. if vis else R
+    width_um = wave_um/sampling_r
     photon_energy = H*C/(wave*1e-9)
     star = flux/photon_energy*width_um*area*exposure_s*tau_opt*tau_slit
     omega_arcsec2 = slit*spatial_scale*ny
@@ -143,7 +148,7 @@ def electron_budget(wave_nm, flux_w_m2_um, sky_phi, cfg, *, exposure_s):
     omega_sr = omega_arcsec2*(np.pi/(180*3600))**2
     nu = C/(wave*1e-9)
     bnu = (2*H*nu**3/C**2)/np.expm1(H*nu/(K_B*temperature))
-    thermal_e = area*omega_sr/(H*R)*emissivity*bnu*exposure_s
+    thermal_e = area*omega_sr/(H*sampling_r)*emissivity*bnu*exposure_s
     dark_e = np.full_like(star, dark*exposure_s*nx*ny)
     variance = viola_etc_variance(star, sky_e, thermal_e, dark_e, nod=nod,
                                   read_noise_e=read, n_reads=1,
@@ -416,7 +421,7 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     for filename, array in data.items():
         hdr=fits.Header({'INSTRUME':instrument,'WAVEMED':'AIR',
                          'BUNIT':'nm' if filename.startswith('wave') else
-                                 'dimensionless' if filename.startswith('snr') else 'electron/resel'})
+                                 'dimensionless' if filename.startswith('snr') else ('electron/pixel' if band == 'VIS' else 'electron/resel')})
         fits.writeto(output_dir/filename,array,header=hdr,overwrite=overwrite)
     # No redundant VIOLA spectral comparison; POSEIDON already has its plot.
     metadata={'backend':'VIOLA_NATIVE_PHOENIX_HDF5_ETC_V0.5', 'instrument':instrument,
@@ -433,7 +438,9 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
               'pwv_note':'External HDF5 grids may use an approximate PWV-to-RH mapping; scientific calibration pending',
               'sky_conditions_csv':'viola_sky_conditions.csv',
               'tellurics':cfg.get_bool('tellurics',False),
-              'sampling':'native supplied centers, resolution-element photon counts; overlapping samples correlated in reality',
+              'sampling':('synthetic R_sample=900000, per spectral pixel photon counts' if band == 'VIS' else 'native supplied centers, resolution-element photon counts; overlapping samples correlated in reality'),
+              'spectral_samples_per_resolution_element':900000./resolution if band == 'VIS' else None,
+              'snr_unit':'per spectral pixel' if band == 'VIS' else 'per resolution element',
               'noise':'independent Gaussian samples are approximation; ETC nod/read variance conventions',
               'stellar_normalization':'monochromatic PHOENIX anchor; synthetic filter photometry pending',
               'n_exposures':n_exp,'n_samples':len(grid)}
