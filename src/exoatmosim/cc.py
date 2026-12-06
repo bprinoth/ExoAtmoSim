@@ -62,9 +62,9 @@ def observation_orbit(run, n_exposures):
         schedule = list(csv.DictReader(fh))
     if len(schedule) != n_exposures:
         raise ValueError('Schedule exposure count does not match FITS')
-    center = .5 * (float(schedule[0]['start_jd_utc']) +
-                    float(schedule[-1]['end_jd_utc']))
-    mode = 'explicit' if cfg.get('Tobs') else 'max_altitude'
+    from .observing.scheduling import observation_window_hours
+    center = float(schedule[0]['start_jd_utc']) + observation_window_hours(cfg)/48.
+    mode = 'Tobs' if 'Tobs' in cfg else 'max_altitude'
     staged = staged_orbital_config(cfg, SimpleNamespace(mode=mode, center_jd_utc=center))
     rows = [line.split() for line in (run / 'obs_times').read_text().splitlines()
             if line.strip() and not line.lstrip().startswith('#')]
@@ -187,7 +187,7 @@ def _write_raw(path, wave_um, flux, phi, berv, weight):
             handle.create_dataset(name, data=value)
 
 
-def _template(path):
+def _template(path, *, resolution=None):
     from astropy.io import fits
     with fits.open(path) as hdul:
         wave = np.asarray(hdul[1].data, float).ravel() / 1000
@@ -200,6 +200,10 @@ def _template(path):
     # the underlying POSEIDON model is computed on a vacuum-micron grid.
     # The observed-order wavelengths are already air->vacuum converted by
     # order_arrays(); make the templates use the very same conversion.
+    if resolution is not None:
+        from .observing.spectral_processing import broaden_spectrum
+        wave_nm, depth = broaden_spectrum(wave * 1000., depth, resolution=resolution)
+        wave = wave_nm / 1000.
     from tayph.operations import airtovac
     vacuum_um = np.asarray(airtovac(wave * 1000.), float) / 1000.
     if not np.isfinite(vacuum_um).all() or np.any(np.diff(vacuum_um) <= 0):
@@ -232,6 +236,18 @@ def cross_correlate_run(config, *, seed=42, sysrem=5, species=('O2','O3','H2O'),
     _, run, _ = _locations(config, seed)
     if not run.is_dir():
         raise FileNotFoundError(f'No simulation run: {run}')
+    from .config import Config
+    cfg = Config.from_file(run / 'config')
+    resolution = cfg.get_float('resolution')
+    if not np.isfinite(resolution) or resolution <= 0:
+        raise ValueError('CC requires finite positive instrumental resolution')
+    is_vis = cfg.get('instrument', '').upper() == 'VIOLA_VIS'
+    if is_vis:
+        wave = np.asarray(fits.getdata(run / 'wave_0.fits'), float)
+        wave = wave[0] if wave.ndim == 2 else wave
+        samples = 1. / (resolution * np.median(np.diff(np.log(wave))))
+        if not np.isfinite(samples) or samples < 2.5:
+            raise ValueError('VIS observation is undersampled; regenerate observe with the new VIS detector grid')
     out = run / 'cc'
     prepared = out / f'sysrem_{sysrem}' / 'prepared'
     order_ids = sorted(int(p.stem.split('_')[-1]) for p in run.glob('order_*.fits')
@@ -273,6 +289,7 @@ def cross_correlate_run(config, *, seed=42, sysrem=5, species=('O2','O3','H2O'),
             'sysrem': sysrem, 'phase_kind': 'true_anomaly_radians',
             'eccentricity': ecc, 'omega_rad': omega_rad, 'orders': names,
             'skipped_short_orders': skipped,
+            'orbit_center_version': 2,
         }, indent=2))
         if prepare_only:
             return prepared
@@ -288,6 +305,8 @@ def cross_correlate_run(config, *, seed=42, sysrem=5, species=('O2','O3','H2O'),
             metadata.get('phase_kind') != 'true_anomaly_radians' or
             metadata.get('orders') != names):
         raise ValueError('Prepared data were produced with incompatible settings; rerun preparation')
+    if metadata.get('orbit_center_version') != 2:
+        raise ValueError('Old CC preparation uses previous orbital-center convention; rerun preparation')
     data = read_high_res_data(str(prepared), names=names)
     # POSEIDON's prepare/read functions do not necessarily retain V_bary from
     # the raw HDF5. Inject the authoritative observer-frame correction directly
@@ -347,7 +366,8 @@ def cross_correlate_run(config, *, seed=42, sysrem=5, species=('O2','O3','H2O'),
             template = run / 'templates' / f'{molecule}.fits'
             if not template.is_file():
                 raise FileNotFoundError(f'Missing template: {template}')
-            wave, depth = _template(template)
+            wave, depth = _template(template, resolution=resolution)
+            print(f'[CC] {molecule}: template convolved to R={resolution:g}')
             ccf_per_order = []
             maps = []
             for name in names:
@@ -363,6 +383,12 @@ def cross_correlate_run(config, *, seed=42, sysrem=5, species=('O2','O3','H2O'),
                                     ('kp_vsys.fits', kpmap), ('rv_axis.fits', rv),
                                     ('kp_axis.fits', kp), ('vsys_axis.fits', vsys)]:
                 fits.writeto(output / filename, array, overwrite=overwrite)
+            (output / 'cc_manifest.json').write_text(json.dumps({
+                'template_resolution': resolution, 'template_lsf': 'Gaussian',
+                'orbit_center_version': 2, 'rv_step_kms': 1.,
+                'vis_samples_per_resolution_element': float(samples) if is_vis else None,
+                'sysrem': sysrem,
+            }, indent=2))
             phi = np.asarray(data[names[0]]['phi'], float)
             from .cc_plots import plot_phase_rv, plot_kp_vsys
             plot_phase_rv(phi, rv, phase_rv, output / 'phase_rv.png')
