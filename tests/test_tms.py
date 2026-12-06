@@ -92,3 +92,28 @@ def test_cubic_improves_stellar_null():
     f,v = interpolate_cubic(wave,flux[0],np.ones_like(wave),wave[100:-100])
     np.testing.assert_allclose(f,flux[0,100:-100])
     np.testing.assert_allclose(v,1.)
+
+
+def test_weighted_display_binning():
+    from exoatmosim.tms_plots import bin_spectrum
+    wave = np.arange(5.)+760
+    depth = np.array([1.,3.,np.nan,5.,7.])
+    sigma = np.array([1.,2.,1.,1.,2.])
+    model = depth*2
+    b = bin_spectrum(wave,depth,sigma,model,2)
+    np.testing.assert_allclose(b[:,0],[760.2,763.,764.])
+    np.testing.assert_allclose(b[:,1],[1.4,5.,7.])
+    np.testing.assert_allclose(b[:,2],[1/np.sqrt(1.25),1.,2.])
+    np.testing.assert_allclose(b[:,3],2*b[:,1])
+    np.testing.assert_array_equal(b[:,4],[2,1,1])
+
+
+def test_binning_common_vacuum_axis():
+    from exoatmosim.tms_plots import bin_spectrum
+    from tayph.operations import airtovac
+    air = np.linspace(766.35,766.75,401)
+    vacuum = airtovac(air)
+    depth = np.exp(-((air-766.487)/.003)**2)
+    b = bin_spectrum(vacuum,depth,np.ones_like(depth),depth,5)
+    np.testing.assert_array_equal(b[:,1],b[:,3])
+    assert abs(b[np.argmax(b[:,1]),0]-airtovac(np.array([766.487]))[0])<.003
