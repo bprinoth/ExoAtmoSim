@@ -86,59 +86,123 @@ def interpolate_cubic(wave, flux, variance, target):
     return f,v
 
 
-def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target, *, diagnostics=None):
-    """Return weighted depth numerator and precision on planet rest grid.
+def fit_stellar_reference(wave, flux, variance, star_rv, outside):
+    """Fit a cubic B-spline directly to native OOT samples in log rest wavelength.
 
-    Master out-of-transit spectrum is built from noisy observations only.
-    Fit depth through zero with known transit weights, retaining partial phases.
+    One knot interval per detector sample: finer evaluation is possible without
+    pretending that the noisy observations constrain arbitrary subpixel structure.
+    The banded normal equations retain the local spline coefficient covariance.
     """
+    from scipy.interpolate import BSpline
+    from scipy.sparse import vstack
+    from scipy.linalg import cholesky_banded, cho_solve_banded
+    x = np.log(wave)
+    step = np.median(np.diff(x))
+    origin = x[0]
+    native = (x[None,:] - np.log1p(star_rv[:,None]/C_KMS)-origin)/step
+    # Restrict the fitted domain to the common OOT coverage. Never extrapolate.
+    lo = int(np.ceil(native[outside,0].max()))
+    hi = int(np.floor(native[outside,-1].min()))
+    if hi-lo < 4:
+        raise ValueError('Insufficient common out-of-transit stellar coverage')
+    knots = np.r_[np.repeat(float(lo),4),np.arange(lo+1,hi,dtype=float),np.repeat(float(hi),4)]
+    blocks, rhs = [], []
+    for i in np.flatnonzero(outside):
+        q = native[i]
+        good = ((q>=lo)&(q<=hi)&np.isfinite(flux[i])&
+                np.isfinite(variance[i])&(variance[i]>0))
+        if not good.any():
+            continue
+        scale = 1/np.sqrt(variance[i,good])
+        blocks.append(BSpline.design_matrix(q[good],knots,3).multiply(scale[:,None]).tocsr())
+        rhs.append(flux[i,good]*scale)
+    if not blocks:
+        raise ValueError('No valid out-of-transit stellar samples')
+    design = vstack(blocks,format='csr')
+    normal = (design.T @ design).tocsc()
+    ncoef = normal.shape[0]
+    band = np.zeros((4,ncoef))
+    for k in range(4):
+        band[k,:ncoef-k] = normal.diagonal(-k)
+    try:
+        chol = cholesky_banded(band,lower=True)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError('Stellar reference fit is singular; check OOT coverage and masked pixels') from exc
+    coeff = cho_solve_banded((chol,True),design.T @ np.concatenate(rhs))
+    # Selected inverse of the banded Cholesky factor (Takahashi recursion).
+    # Only covariance entries within the spline's four-coefficient stencil
+    # are required for prediction variances.
+    cov = np.zeros_like(chol)
+    for i in range(ncoef-1,-1,-1):
+        m = min(3,ncoef-1-i)
+        for j in range(i+m,i-1,-1):
+            value = (1./chol[0,i]**2 if i==j else 0.)
+            for k in range(i+1,i+m+1):
+                value -= chol[k-i,i]/chol[0,i]*cov[abs(k-j),min(k,j)]
+            cov[j-i,i] = value
+    def evaluate(q):
+        q = np.asarray(q,float)
+        good = np.isfinite(q)&(q>=lo)&(q<=hi)
+        f = np.full(q.shape,np.nan)
+        var = np.full(q.shape,np.nan)
+        if good.any():
+            mat = BSpline.design_matrix(q[good],knots,3)
+            f[good] = mat @ coeff
+            idx = mat.indices.reshape(-1,4)
+            weights = mat.data.reshape(-1,4)
+            vv = np.zeros(len(idx))
+            for a in range(4):
+                for b in range(4):
+                    ia,ib = idx[:,a],idx[:,b]
+                    vv += weights[:,a]*weights[:,b]*cov[np.abs(ia-ib),np.minimum(ia,ib)]
+            var[good] = vv
+        return f,var
+    return native, evaluate, origin, step
+
+
+def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target, *, diagnostics=None):
+    """Fit OOT reference in stellar frame, divide on native pixels, shift once."""
     wave, flux, noise = map(lambda a: np.asarray(a,float),(wave,flux,noise))
     star_rv, planet_rv, transit_weight = map(lambda a: np.asarray(a,float),
                                                (star_rv,planet_rv,transit_weight))
     target = np.asarray(target,float)
-    if (wave.ndim != 1 or len(wave)<2 or np.any(np.diff(wave)<=0)
+    if (wave.ndim != 1 or len(wave)<8 or np.any(wave<=0) or np.any(np.diff(wave)<=0)
         or flux.shape != (len(star_rv),len(wave)) or noise.shape != flux.shape
         or planet_rv.shape != star_rv.shape or transit_weight.shape != star_rv.shape
-        or not np.isfinite(np.r_[wave,star_rv,planet_rv,transit_weight]).all()):
+        or not np.isfinite(np.r_[wave,star_rv,planet_rv,transit_weight,target]).all()
+        or np.any((transit_weight<0)|(transit_weight>1))):
         raise ValueError('Invalid wavelength, flux or orbit dimensions')
     outside = transit_weight <= 0
     if not outside.any() or not (~outside).any():
         raise ValueError('Need both in-transit and out-of-transit exposures')
-    # Mask unusable / saturated pixels rather than dividing by zero.
     variance = np.where(np.isfinite(noise)&(noise>0),noise**2,np.nan)
-    fstar, vstar = [], []
-    for i, v in enumerate(star_rv):
-        f, var = interpolate_cubic(wave,flux[i],variance[i],wave*(1+v/C_KMS))
-        fstar.append(f); vstar.append(var)
-    fstar, vstar = np.asarray(fstar), np.asarray(vstar)
-    valid = np.isfinite(fstar[outside]) & np.isfinite(vstar[outside]) & (vstar[outside]>0)
-    inv = np.divide(1.,vstar[outside],out=np.zeros_like(vstar[outside]),where=valid)
-    precision = inv.sum(axis=0)
-    master = np.divide(np.sum(np.where(valid,fstar[outside],0.)*inv,axis=0),
-                       precision,out=np.full(len(wave),np.nan),where=precision>0)
-    master_var = np.divide(1.,precision,out=np.full(len(wave),np.nan),where=precision>0)
-    if diagnostics is not None:
-        crop = (wave >= target[0]) & (wave <= target[-1])
-        diagnostics.update(wave=wave[crop], master=master[crop],
-                           master_sigma=np.sqrt(master_var[crop]),
-                           stellar_flux=fstar[:,crop], outside=outside,
-                           weight=transit_weight.copy(), star_rv=star_rv.copy(),
-                           planet_rv=planet_rv.copy(), target=target.copy(),
-                           stellar_residual=np.full((len(star_rv),crop.sum()),np.nan),
-                           planet_residual=np.full((len(star_rv),len(target)),np.nan))
-        good = np.isfinite(master)&(master>0)&(master>5*np.sqrt(master_var))
-        diagnostics['stellar_residual'][:] = 1-np.divide(fstar[:,crop],master[crop],
-            out=np.full((len(star_rv),crop.sum()),np.nan),where=good[crop])
+    native, evaluate, origin, step = fit_stellar_reference(wave,flux,variance,star_rv,outside)
     numerator, denominator = np.zeros(len(target)),np.zeros(len(target))
-    for i in np.flatnonzero(~outside):
-        good = np.isfinite(master)&(master>0)&(master>5*np.sqrt(master_var))
-        ratio = np.divide(fstar[i],master,out=np.full(len(wave),np.nan),where=good)
+    if diagnostics is not None:
+        master, master_var = evaluate((np.log(target)-origin)/step)
+        diagnostics.update(wave=target.copy(), master=master,
+                           master_sigma=np.sqrt(master_var),
+                           stellar_flux=np.full((len(star_rv),len(target)),np.nan),
+                           outside=outside, weight=transit_weight.copy(),
+                           star_rv=star_rv.copy(),planet_rv=planet_rv.copy(),target=target.copy(),
+                           stellar_residual=np.full((len(star_rv),len(target)),np.nan),
+                           planet_residual=np.full((len(star_rv),len(target)),np.nan))
+    for i in range(len(star_rv)):
+        if outside[i] and diagnostics is None:
+            continue
+        master, master_var = evaluate(native[i])
+        good = np.isfinite(master)&np.isfinite(master_var)&(master_var>=0)&(master>5*np.sqrt(np.maximum(master_var,0)))&(master>0)
+        ratio = np.divide(flux[i],master,out=np.full(len(wave),np.nan),where=good)
         var = np.full(len(wave),np.nan)
-        var[good] = (vstar[i,good]/master[good]**2 +
-                     fstar[i,good]**2*master_var[good]/master[good]**4)
-        # Exact relative Doppler factor for the injection convention.
-        factor = (1+planet_rv[i]/C_KMS)/(1+star_rv[i]/C_KMS)
-        d, v = interpolate_cubic(wave,1-ratio,var,target*factor)
+        var[good] = (variance[i,good]/master[good]**2 +
+                     flux[i,good]**2*master_var[good]/master[good]**4)
+        if diagnostics is not None:
+            q = target*(1+star_rv[i]/C_KMS)
+            diagnostics['stellar_flux'][i],_ = interpolate_cubic(wave,flux[i],variance[i],q)
+            diagnostics['stellar_residual'][i],_ = interpolate_cubic(wave,1-ratio,var,q)
+        if outside[i]:
+            continue
+        d,v = interpolate_cubic(wave,1-ratio,var,target*(1+planet_rv[i]/C_KMS))
         if diagnostics is not None:
             diagnostics['planet_residual'][i] = d
         valid = np.isfinite(d)&np.isfinite(v)&(v>0)
@@ -274,7 +338,8 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     (out/'manifest.json').write_text(json.dumps(dict(instrument=instrument,seeds=list(seeds),
         wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,
         injected_model_path=str(model_path),validation_controls=list(validation),tellurics=cfg.get_bool('tellurics',False),
-        method='noisy out-of-transit master in stellar frame; weighted planet-frame depth',
+        method='native OOT cubic spline stellar reference; native-pixel division; single planet-frame shift',
         interpolation='local cubic in log wavelength; linear at missing stencil or edges',
-        uncertainty='diagonal approximation; interpolation and shared master covariance omitted'),indent=2))
+        stellar_reference='weighted cubic B-spline with one knot interval per detector sample',
+        uncertainty='local spline prediction covariance included; residual interpolation and shared-reference correlations omitted'),indent=2))
     return out
