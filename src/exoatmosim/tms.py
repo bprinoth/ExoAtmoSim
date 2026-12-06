@@ -16,7 +16,7 @@ import numpy as np
 C_KMS = 299792.458
 
 
-def recover_orbit(run, n):
+def recover_orbit(run, n, *, audit=None):
     """Reconstruct exactly the observer-frame shifts used for injection."""
     from .config import Config
     from .independent_crires import staged_orbital_config, velocity_values_kms
@@ -45,7 +45,42 @@ def recover_orbit(run, n):
             depth = np.clip(1.-np.asarray(est.transit,float),0.,1.)
     if depth.shape != (n,) or not np.isfinite(depth).all() or depth.max() <= 0:
         raise ValueError('Invalid transit geometry')
-    return star, planet, depth/depth.max()
+    weight = depth/depth.max()
+    from .cc import read_observation_berv
+    recorded = read_observation_berv(run)
+    scheduler = np.array([float(row['berv_kms']) for row in rows])
+    legacy = velocity_values_kms(est.berv)
+    if any(v.shape != (n,) or not np.isfinite(v).all() for v in (recorded,scheduler,legacy)):
+        raise ValueError('Invalid BERV audit arrays')
+    if not np.allclose(recorded,scheduler,rtol=0,atol=1e-7):
+        raise ValueError('obs_times BERV disagrees with observation schedule')
+    saved = run/'diagnostics'/'rv_kms.csv'
+    source = 'legacy estimator reconstruction'
+    if saved.is_file():
+        table = np.atleast_1d(np.genfromtxt(saved,delimiter=',',names=True))
+        if len(table)!=n or not np.allclose(table['mid_jd_utc'],
+                  [float(row['mid_jd_utc']) for row in rows],rtol=0,atol=1e-8):
+            raise ValueError('Saved injection velocities do not match schedule')
+        saved_star, saved_planet = observer_frame_velocities(
+            table['rvstar_orbit_kms'],table['rvplanet_orbit_kms'],
+            cfg.get_float('vsys',0.),table['berv_kms'])
+        if not (np.allclose(saved_star,table['rvstar_observer_kms'],rtol=0,atol=1e-9)
+                and np.allclose(saved_planet,table['rvplanet_observer_kms'],rtol=0,atol=1e-9)):
+            raise ValueError('Saved observer velocities violate injection convention')
+        star,planet,weight = saved_star,saved_planet,table['transit_weight']
+        if not np.isfinite(weight).all() or np.any((weight<0)|(weight>1)):
+            raise ValueError('Invalid saved transit weights')
+        source = 'saved injection velocities'
+        used = table['berv_kms']
+    else:
+        used = legacy
+    if audit is not None:
+        audit.update(mid_jd_utc=np.array([float(row['mid_jd_utc']) for row in rows]),
+                     scheduler_berv_kms=scheduler,obs_times_berv_kms=recorded,
+                     estimator_berv_kms=legacy,injection_berv_kms=used,
+                     star_observer_kms=star,planet_observer_kms=planet,
+                     transit_weight=weight,source=source)
+    return star, planet, weight
 
 
 def interpolate(wave, flux, variance, target):
@@ -266,6 +301,7 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     total_n,total_p = np.zeros(len(target)),np.zeros(len(target))
     diagnostics = {}
     validation = {}
+    velocity_audit = {}
     for seed in seeds:
         _,run,_ = _locations(config,seed)
         if Config.from_file(run/'config').to_text()!=cfg.to_text():
@@ -282,7 +318,8 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
             raise ValueError(f'Inconsistent wavelength grid: {run}')
         # Crop before float conversion; retain sufficient margin for both RV shifts.
         with fits.open(run/'order_0.fits',memmap=True) as hd:
-            star,planet,weight=recover_orbit(run,hd[0].data.shape[0])
+            star,planet,weight=recover_orbit(run,hd[0].data.shape[0],
+                audit=velocity_audit if seed == seeds[0] else None)
             pad = (3*max(np.max(np.abs(star)),np.max(np.abs(planet)))/C_KMS
                    * w[-1] + 8*np.max(np.diff(w)))
             a,b = np.searchsorted(w,[target[0]-pad,target[-1]+pad])
@@ -335,9 +372,11 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
                                          depth, sigma, cfg.get_float('resolution'),
                                          oxygen_template=first/'templates'/'O2.fits')
     plot_validation(out, target, depth, validation, model_path, cfg.get_float('resolution'), seeds[0])
+    from .tms_plots import plot_velocity_audit
+    plot_velocity_audit(out, velocity_audit)
     (out/'manifest.json').write_text(json.dumps(dict(instrument=instrument,seeds=list(seeds),
         wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,
-        injected_model_path=str(model_path),validation_controls=list(validation),tellurics=cfg.get_bool('tellurics',False),
+        velocity_source=velocity_audit['source'],injected_model_path=str(model_path),validation_controls=list(validation),tellurics=cfg.get_bool('tellurics',False),
         method='native OOT cubic spline stellar reference; native-pixel division; single planet-frame shift',
         interpolation='local cubic in log wavelength; linear at missing stencil or edges',
         stellar_reference='weighted cubic B-spline with one knot interval per detector sample',
