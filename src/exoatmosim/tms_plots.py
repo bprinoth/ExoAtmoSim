@@ -147,3 +147,31 @@ def plot_validation(out, target, depth, controls, model_path, resolution, seed):
         valid = arr[np.isfinite(arr)]
         if valid.size:
             print(f'[TMS] {name}: median={np.median(valid)*1e6:.2f} ppm; RMS={np.std(valid)*1e6:.2f} ppm')
+
+
+def plot_velocity_audit(out, audit):
+    """Compare BERV sources without changing the recovered spectra."""
+    import matplotlib.pyplot as plt
+    from .plotting import publication_style
+    keys = ('mid_jd_utc','scheduler_berv_kms','obs_times_berv_kms',
+            'estimator_berv_kms','injection_berv_kms','star_observer_kms',
+            'planet_observer_kms','transit_weight')
+    folder = out/'diagnostics'
+    folder.mkdir(parents=True,exist_ok=True)
+    np.savetxt(folder/'velocity_audit.csv',np.column_stack([audit[k] for k in keys]),
+               delimiter=',',header=','.join(keys),comments='')
+    x = (audit['mid_jd_utc']-audit['mid_jd_utc'][0])*24
+    delta = (audit['scheduler_berv_kms']-audit['estimator_berv_kms'])*1000
+    print(f'[TMS] Velocity source: {audit["source"]}')
+    print(f'[TMS] Scheduler minus estimator BERV max: {np.max(np.abs(delta)):.6f} m/s')
+    with publication_style():
+        fig,axes = plt.subplots(2,1,figsize=(10,6),sharex=True)
+        for key,label in (('scheduler_berv_kms','Scheduler'),('estimator_berv_kms','Estimator'),
+                          ('injection_berv_kms','Injection (saved or reconstructed)')):
+            axes[0].plot(x,audit[key],label=label)
+        axes[0].set_ylabel('BERV (km/s)')
+        axes[0].legend()
+        axes[1].plot(x,delta)
+        axes[1].set(xlabel='Hours since first exposure midpoint',
+                    ylabel='Scheduler - estimator (m/s)')
+        fig.tight_layout(); fig.savefig(folder/'berv_audit.png',dpi=180); plt.close(fig)
