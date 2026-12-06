@@ -218,6 +218,23 @@ def resolve_viola_sky_dir(cfg, config_path):
     return path if path.is_absolute() else site_path.parent/path
 
 
+def project_viola_flux(high, grid, star_wave, star_shape, pw, pf,
+                       rv_star, rv_planet, weight, transmission, resolution):
+    """Shared forward projection for science observations and numerical audits."""
+    rest_star = high/(1.+rv_star/299792.458)
+    rest_planet = high/(1.+rv_planet/299792.458)
+    if rest_star[0] < star_wave[0] or rest_star[-1] > star_wave[-1]:
+        raise ValueError('Stellar RV shifted beyond model coverage')
+    stellar_high = np.interp(rest_star, star_wave, star_shape)
+    planet_high = 1.+weight*(np.interp(rest_planet,pw,pf,left=1.,right=1.)-1.)
+    flux_star_high = stellar_high*transmission
+    flux_model_high = flux_star_high*planet_high
+    lsf_star_wave, star_blurred = broaden_spectrum(high,flux_star_high,resolution=resolution)
+    lsf_model_wave, model_blurred = broaden_spectrum(high,flux_model_high,resolution=resolution)
+    return (np.interp(grid,lsf_star_wave,star_blurred),
+            np.interp(grid,lsf_model_wave,model_blurred))
+
+
 def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
                                   cfg, config_path, planet_wave_nm, planet_factor,
                                   output_dir, *, seed=42, overwrite=False,
@@ -380,21 +397,9 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     rng = np.random.default_rng(seed)
     stars, models, sigmas, draws, snrs = [], [], [], [], []
     for i in range(n_exp):
-        rest_star = high/(1.+rv_star[i]/299792.458)
-        rest_planet = high/(1.+rv_planet[i]/299792.458)
-        if rest_star[0] < star_wave[0] or rest_star[-1] > star_wave[-1]:
-            raise ValueError(f'{stellar_source} RV shifted beyond model coverage')
-        stellar_high = np.interp(rest_star, star_wave, star_shape)
-        planet_high = 1.+weight[i]*(np.interp(rest_planet,pw,pf,left=1.,right=1.)-1.)
-        # Convolve the *combined* star x planet x atmosphere once.
-        flux_star_high = stellar_high*transmission[i]
-        flux_model_high = flux_star_high*planet_high
-        lsf_star_wave, star_blurred = broaden_spectrum(high,flux_star_high,resolution=resolution)
-        lsf_model_wave, model_blurred = broaden_spectrum(high,flux_model_high,resolution=resolution)
-        # broaden_spectrum resamples to a log-wavelength grid. Use its returned
-        # wavelength axis, never the original `high` axis: the lengths can differ.
-        star_grid = np.interp(grid, lsf_star_wave, star_blurred)
-        model_grid = np.interp(grid, lsf_model_wave, model_blurred)
+        star_grid, model_grid = project_viola_flux(
+            high, grid, star_wave, star_shape, pw, pf, rv_star[i],
+            rv_planet[i], weight[i], transmission[i], resolution)
         star_e, var, _ = electron_budget(grid,star_grid,sky_by_exp[i],cfg,
                                          exposure_s=cfg.get_float('exposure_time'))
         model_e, _, _ = electron_budget(grid,model_grid,sky_by_exp[i],cfg,
