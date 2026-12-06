@@ -25,9 +25,21 @@ def _run_snr_weight(run):
         medians.append(float(np.median(valid)))
     snr = float(np.median(medians))
     weight = snr ** 2
+    # VIS now stores S/N per spectral pixel, not per resolution element.
+    # Convert to a common approximate resolution-element scale for stacking.
+    manifest = run / 'viola_native_manifest.json'
+    kind = 'median_exposure_snr_squared'
+    if manifest.is_file():
+        meta = json.loads(manifest.read_text())
+        if meta.get('snr_unit') == 'per spectral pixel':
+            samples = float(meta['spectral_samples_per_resolution_element'])
+            if not np.isfinite(samples) or samples <= 0:
+                raise ValueError(f'Invalid detector sampling: {manifest}')
+            weight *= samples
+            kind = 'median_pixel_snr_squared_times_samples_per_resel'
     if not np.isfinite(weight) or weight <= 0:
         raise ValueError(f'Invalid S/N weight: {path}')
-    return weight, 'median_exposure_snr_squared'
+    return weight, kind
 
 
 def combine_maps(planet, *, instruments, seeds, species=('O2', 'O3', 'H2O'),
