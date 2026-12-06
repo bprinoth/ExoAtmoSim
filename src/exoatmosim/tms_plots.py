@@ -260,6 +260,10 @@ def render_binned_comparison(out, name, b, wave, depth, model, *,
                               label=f'Recovered ({bin_pixels} pixels/bin)',zorder=2)
             handles = [raw, obs]
             if np.isfinite(b[:,3]).any():
+                native_model, = ax.plot(wave,(model-m0)*1e6,
+                                        color='#b34b27',lw=.8,alpha=.25,zorder=1.5,
+                                        label='Injected model (unbinned)')
+                handles.append(native_model)
                 line, = ax.plot(b[:,0],(b[:,3]-m0)*1e6,color='#b34b27',
                                 lw=1.6,label='Injected model (same bins)',zorder=3)
                 handles.append(line)
@@ -277,7 +281,7 @@ def render_binned_comparison(out, name, b, wave, depth, model, *,
             else:
                 ax.set_xlim(wave[0],wave[-1])
             ax.legend(handles=handles,loc='lower center',bbox_to_anchor=(.5,1.015),
-                      ncol=len(handles),frameon=False,fontsize=11,borderaxespad=0.)
+                      ncol=2,frameon=False,fontsize=10,borderaxespad=0.)
             fig.text(.5,.015,'Error bars: diagonal approximation',
                      ha='center',fontsize=9,color='0.4')
             fig.tight_layout(rect=(0,.045,1,1))
