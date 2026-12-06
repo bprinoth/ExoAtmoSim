@@ -122,6 +122,28 @@ def recover_order(wave, flux, noise, star_rv, planet_rv, transit_weight, target,
     return numerator, denominator
 
 
+def find_injected_model(run, planet_name):
+    """Find the original three-HDU planet spectrum even in renamed folders."""
+    from astropy.io import fits
+    expected = run / f'{planet_name}.fits'
+    if expected.is_file():
+        return expected
+    candidates = []
+    for path in sorted(run.glob('*.fits')):
+        with fits.open(path, memmap=True) as hd:
+            if len(hd) != 3:
+                continue
+            wave, factor = hd[1].data, hd[2].data
+            if (wave is not None and factor is not None and wave.ndim == 1
+                    and wave.shape == factor.shape and len(wave) > 2
+                    and np.isfinite(wave).all() and np.all(np.diff(wave)>0)
+                    and np.isfinite(factor).all() and np.all((factor>=0)&(factor<=1))):
+                candidates.append(path)
+    if len(candidates)>1:
+        raise ValueError(f'Ambiguous injected planetary FITS in {run}: {candidates}')
+    return candidates[0] if candidates else expected
+
+
 def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     """Stack exposure and transit spectra in a common planet rest frame."""
     from astropy.io import fits
@@ -153,6 +175,7 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
         raise FileExistsError(f'{out} exists; use --overwrite')
     total_n,total_p = np.zeros(len(target)),np.zeros(len(target))
     diagnostics = {}
+    validation = {}
     for seed in seeds:
         _,run,_ = _locations(config,seed)
         if Config.from_file(run/'config').to_text()!=cfg.to_text():
@@ -173,6 +196,19 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
         n,p=recover_order(w,flux,noise,star,planet,weight,target,
                           diagnostics=diagnostics if seed == seeds[0] else None)
         total_n+=n; total_p+=p
+        # First-seed controls use the exact same recovery and uncertainty weights.
+        # Never substitute these noiseless inputs for the science result.
+        if seed == seeds[0]:
+            for label, filename in (('stellar_null','stellar_flux_0.fits'),
+                                    ('noiseless_planet','model_flux_0.fits')):
+                path = run/filename
+                if not path.is_file():
+                    print(f'[TMS] Control skipped: missing {path}')
+                    continue
+                control = np.asarray(fits.getdata(path),float)
+                cn,cp = recover_order(w,control,noise,star,planet,weight,target)
+                validation[label] = np.divide(cn,cp,out=np.full(len(target),np.nan),where=cp>0)
+                del control
         print(f'[TMS] seed {seed}: {np.count_nonzero(weight>0)} in-transit exposures')
     valid=total_p>0
     if not valid.any():
@@ -192,13 +228,17 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False):
     ax.plot(target,depth*1e6,lw=.6)
     ax.set(xlabel='Planet rest wavelength (air nm)',ylabel='Absorption depth (ppm)')
     fig.tight_layout(); fig.savefig(out/'transmission.png',dpi=180); plt.close(fig)
-    from .tms_plots import plot_diagnostics, plot_model_comparison
+    from .tms_plots import plot_diagnostics, plot_model_comparison, plot_validation
     plot_diagnostics(out, diagnostics, seeds[0])
-    model_status = plot_model_comparison(out, first/f'{planet_name}.fits', target,
+    model_path = find_injected_model(first, planet_name)
+    print(f'[TMS] Injected model: {model_path}')
+    model_status = plot_model_comparison(out, model_path, target,
                                          depth, sigma, cfg.get_float('resolution'),
                                          oxygen_template=first/'templates'/'O2.fits')
+    plot_validation(out, target, depth, validation, model_path, cfg.get_float('resolution'), seeds[0])
     (out/'manifest.json').write_text(json.dumps(dict(instrument=instrument,seeds=list(seeds),
-        wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,tellurics=cfg.get_bool('tellurics',False),
+        wavelength_range_nm=[low,high],diagnostic_seed=seeds[0],model_overlay=model_status,
+        injected_model_path=str(model_path),validation_controls=list(validation),tellurics=cfg.get_bool('tellurics',False),
         method='noisy out-of-transit master in stellar frame; weighted planet-frame depth',
         uncertainty='diagonal approximation; interpolation and shared master covariance omitted'),indent=2))
     return out
