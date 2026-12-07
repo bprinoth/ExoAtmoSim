@@ -160,7 +160,7 @@ def main():
         # Normalize the reference at the largest stack, not an independent fit.
         idx = np.argmax(counts)
         ax.plot(n,stats[idx,2]*np.sqrt(n/counts[idx]),'--',color='0.5',
-                label=r'$\\sqrt{N}$ reference (normalized at largest stack)')
+                label=r'$\sqrt{N}$ reference (normalized at largest stack)')
         ax.set(xlabel='Number of transits',ylabel='Formal model-recovery S/N',title=planet)
         ax.legend(frameon=False,fontsize=9)
         for spine in ax.spines.values():
