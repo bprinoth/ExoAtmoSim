@@ -86,6 +86,46 @@ def rank(cfg, temperature, mu, max_airmass, exposure, readout,
                 score_per_transit=q,score_per_year=q*np.sqrt(365.25/period))
 
 
+def annual_visibility(cfg, required_hours, max_airmass, year, twilight=-18.):
+    """Count complete predicted events in a UTC calendar year at Paranal.
+
+    NASA Tc is assumed BJD_TDB. Convert to topocentric UTC iteratively.
+    Check endpoints and interior at <=5 minute spacing, no weather/Moon cuts.
+    """
+    from astropy.coordinates import SkyCoord, EarthLocation, AltAz, get_sun
+    from astropy.time import Time
+    from astropy.utils import iers
+    iers.conf.auto_download = False
+    iers.conf.auto_max_age = None
+    site = EarthLocation.from_geodetic(-70.4051*u.deg,-24.6276*u.deg,2635*u.m)
+    target = SkyCoord(cfg['RA'],cfg['DEC'],unit=(u.hourangle,u.deg),frame='icrs')
+    tc, period = cfg.get_float('Tc'),cfg.get_float('P')
+    if not np.isfinite([tc,period]).all() or tc<2400000 or period<=0:
+        raise ValueError('Missing valid BJD transit ephemeris')
+    start = Time(f'{year}-01-01',scale='utc',location=site)
+    stop = Time(f'{year+1}-01-01',scale='utc',location=site)
+    k = np.arange(np.floor((start.tdb.jd-tc)/period)-1,
+                  np.ceil((stop.tdb.jd-tc)/period)+2)
+    bjd = tc+k*period
+    t = Time(bjd,format='jd',scale='tdb',location=site)
+    for _ in range(3):
+        t = Time(bjd,format='jd',scale='tdb',location=site)-t.light_travel_time(target)
+    t = t.utc[(t.utc>=start)&(t.utc<stop)]
+    offsets = np.linspace(-required_hours/2,required_hours/2,
+                          int(np.ceil(required_hours*12))+1)*u.hour
+    accepted = []
+    min_alt = np.rad2deg(np.arcsin(1/max_airmass))
+    for j in range(0,len(t),32):
+        mids = t[j:j+32]
+        samples = mids[:,None]+offsets[None,:]
+        frame = AltAz(obstime=samples,location=site,pressure=0*u.hPa)
+        alt = target.transform_to(frame).alt.degree
+        sun = get_sun(samples).transform_to(frame).alt.degree
+        good = np.all((alt>=min_alt)&(sun<=twilight),axis=1)
+        accepted.extend(mids[good].isot.tolist())
+    return len(t),accepted
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root',type=Path,default=Path('/data/bibi/VIOLA'))
@@ -99,7 +139,11 @@ def main():
     p.add_argument('--fetch-missing',action='store_true',help='Create missing NASA configs; never refresh existing ones')
     p.add_argument('--output',type=Path,default=Path('viola_target_ranking.csv'))
     p.add_argument('lists',type=Path,nargs='*')
+    p.add_argument('--year',type=int,default=2027,help='UTC calendar year for predicted visibility')
+    p.add_argument('--twilight',type=float,default=-18.,help='Maximum solar altitude in degrees')
     a = p.parse_args()
+    if not 1900<=a.year<=2100 or not -90<a.twilight<=0:
+        p.error('Invalid year or twilight limit')
     if not np.isfinite([a.baseline,a.max_night_hours]).all() or a.baseline<=0 or a.max_night_hours<=0:
         p.error('Positive baseline and night duration required')
     if not np.isfinite([a.temperature,a.mu,a.max_airmass,a.exposure,a.readout]).all() or min(a.temperature,a.mu,a.exposure)<=0 or a.readout<0 or a.max_airmass<1:
@@ -114,7 +158,7 @@ def main():
                 if row and row[0].strip():
                     names.setdefault(row[0].strip(),set()).add(path.stem)
     names = {name:sources for name,sources in names.items() if name.casefold().replace(' ','').replace('-','') != 'wasp189b'}
-    good,bad = [],[]
+    good,bad,events = [],[],[]
     for name,sources in names.items():
         path = a.root/'data'/name.replace(' ','_')/'config'
         try:
@@ -123,6 +167,20 @@ def main():
                 path = make_config(name,instrument='VIOLA_VIS',data_dir=a.root/'data')
             cfg = Config.from_file(path)
             row = rank(cfg,a.temperature,a.mu,a.max_airmass,a.exposure,a.readout,a.baseline,a.max_night_hours)
+            try:
+                total, visible = annual_visibility(cfg,row['required_hours'],a.max_airmass,a.year,a.twilight)
+                n = len(visible)
+                row.update(visibility_year=a.year,theoretical_transits=total,
+                           observable_transits=n,visibility_status='estimated',
+                           score_per_observable_year=row['score_per_transit']*np.sqrt(n),
+                           years_for_100_transits=100/n if n else np.inf,
+                           observable_hours=n*row['required_hours'])
+                events.extend(dict(planet=name,mid_utc=t) for t in visible)
+            except Exception as exc:
+                row.update(visibility_year=a.year,theoretical_transits=np.nan,
+                           observable_transits=np.nan,visibility_status=str(exc),
+                           score_per_observable_year=np.nan,years_for_100_transits=np.nan,
+                           observable_hours=np.nan)
             good.append(dict(planet=name,sources=';'.join(sorted(sources)),**row))
         except Exception as exc:
             bad.append(dict(planet=name,reason=str(exc)))
@@ -131,6 +189,12 @@ def main():
     for i,row in enumerate(good,1):
         row['rank']=i
         row['relative_to_L98_59d']=row['score_per_transit']/ref if ref else np.nan
+    annual = sorted([r for r in good if np.isfinite(r['score_per_observable_year'])],
+                    key=lambda r:r['score_per_observable_year'],reverse=True)
+    for row in good:
+        row['annual_rank'] = ''
+    for i,row in enumerate(annual,1):
+        row['annual_rank'] = i
     a.output.parent.mkdir(parents=True,exist_ok=True)
     def write(path,rows,fields):
         with path.open('w',newline='') as f:
@@ -139,9 +203,14 @@ def main():
             writer.writerows(rows)
     write(a.output,good,list(good[0]) if good else ['planet','sources'])
     write(a.output.with_name(a.output.stem+'_skipped.csv'),bad,['planet','reason'])
+    write(a.output.with_name(a.output.stem+'_events.csv'),events,['planet','mid_utc'])
+    print(f'{a.year}: {sum(r["observable_transits"]>0 for r in annual)} targets with at least one complete dark-time event; {len(good)-len(annual)} unknown')
     print(f'Ranked {len(good)} of {len(names)} unique targets; skipped {len(bad)}')
     for row in good[:20]:
-        print(f"{row['rank']:3d} {row['planet']:22s} g={row['g_ms2']:6.2f} ppm/H={row['ppm_per_H']:7.2f} T14={row['T14_hours']:.2f}h window={row['required_hours']:.2f}/{row['geometric_window_hours']:.2f}h Q={row['score_per_transit']:.4f}")
+        print(f"{row['rank']:3d} {row['planet']:22s} g={row['g_ms2']:6.2f} ppm/H={row['ppm_per_H']:7.2f} T14={row['T14_hours']:.2f}h window={row['required_hours']:.2f}/{row['geometric_window_hours']:.2f}h Q={row['score_per_transit']:.4f} N/year={row['observable_transits']}")
+    print('Top annual sensitivity (geometrically observable events):')
+    for row in annual[:20]:
+        print(f"{row['annual_rank']:3d} {row['planet']:22s} N={row['observable_transits']:3d} Q_year={row['score_per_observable_year']:.4f}")
     print(a.output)
 
 
