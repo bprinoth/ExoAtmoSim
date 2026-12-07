@@ -26,7 +26,20 @@ def flux_at(wave, cfg):
     return fref*shape(wave)/shape(anchor), band, mag
 
 
-def rank(cfg, temperature, mu, max_airmass, exposure, readout):
+def visibility_hours(dec, max_airmass):
+    """Longest continuous geometric interval below the airmass limit."""
+    lat, dec = np.deg2rad([-24.6276,dec])
+    a = np.sin(lat)*np.sin(dec)
+    b = np.cos(lat)*np.cos(dec)
+    threshold = 1/max_airmass
+    if b < 1e-12:
+        return 24./1.00273790935 if a >= threshold else 0.
+    x = (threshold-a)/b
+    return 2*np.rad2deg(np.arccos(np.clip(x,-1,1)))/15/1.00273790935
+
+
+def rank(cfg, temperature, mu, max_airmass, exposure, readout,
+         baseline=1., max_night_hours=10.):
     if not cfg.get_bool('transit_flag',False):
         raise ValueError('Not a confirmed transiting target')
     rp, mp, rs, duration, period = [cfg.get_float(k) for k in ('Rp','Mp','Rs','T14','P')]
@@ -45,23 +58,31 @@ def rank(cfg, temperature, mu, max_airmass, exposure, readout):
     airmass = 1/np.cos(np.deg2rad(zenith))
     if airmass>max_airmass:
         raise ValueError(f'Minimum airmass {airmass:.2f} exceeds limit')
+    available = visibility_hours(dec,max_airmass)
+    required = duration+2*baseline
+    if required > min(available,max_night_hours):
+        raise ValueError(f'Full transit + baseline requires {required:.2f} h; '
+                         f'geometric window {available:.2f} h, night cap {max_night_hours:.2f} h')
     wave = np.array([760.])
     flux,band,mag = flux_at(wave,cfg)
     cfg = Config.from_mapping(dict(cfg))
     cfg.set('instrument','VIOLA_VIS')
     cfg.set('resolution',300000)
     electrons,var,_ = electron_budget(wave,flux,np.zeros_like(wave),cfg,exposure_s=exposure)
-    # Equal-duration out-of-transit reference, independent diagonal noise.
+    # Separate in-transit and total out-of-transit exposure counts.
     n = duration*3600/(exposure+readout)
+    n_out = 2*baseline*3600/(exposure+readout)
     if not np.isfinite(electrons[0]) or electrons[0]<=0 or not np.isfinite(var[0]) or var[0]<=0:
         raise ValueError('Invalid photon budget')
-    sigma = np.sqrt(2*var[0]/n)/electrons[0]
+    sigma = np.sqrt(var[0]*(1/n+1/n_out))/electrons[0]
     depth = 2*rp*height/rs**2
     q = depth/sigma
     return dict(g_ms2=g,loggp_cgs=np.log10(g*100),scale_height_km=height/1000,
                 ppm_per_H=depth*1e6,dec_deg=dec,min_airmass=airmass,
                 photometry_band=band,anchor_mag=mag,flux760_W_m2_um=flux[0],
-                T14_hours=duration,period_days=period,sigma_pixel_transit_ppm=sigma*1e6,
+                T14_hours=duration,baseline_each_side_hours=baseline,required_hours=required,
+                geometric_window_hours=available,night_cap_hours=max_night_hours,
+                period_days=period,sigma_pixel_transit_ppm=sigma*1e6,
                 score_per_transit=q,score_per_year=q*np.sqrt(365.25/period))
 
 
@@ -73,10 +94,14 @@ def main():
     p.add_argument('--max-airmass',type=float,default=1.5)
     p.add_argument('--exposure',type=float,default=100.)
     p.add_argument('--readout',type=float,default=5.)
+    p.add_argument('--baseline',type=float,default=1.,help='Hours of baseline on each side')
+    p.add_argument('--max-night-hours',type=float,default=10.,help='Optimistic dark-time duration cap (not an ephemeris check)')
     p.add_argument('--fetch-missing',action='store_true',help='Create missing NASA configs; never refresh existing ones')
     p.add_argument('--output',type=Path,default=Path('viola_target_ranking.csv'))
     p.add_argument('lists',type=Path,nargs='*')
     a = p.parse_args()
+    if not np.isfinite([a.baseline,a.max_night_hours]).all() or a.baseline<=0 or a.max_night_hours<=0:
+        p.error('Positive baseline and night duration required')
     if not np.isfinite([a.temperature,a.mu,a.max_airmass,a.exposure,a.readout]).all() or min(a.temperature,a.mu,a.exposure)<=0 or a.readout<0 or a.max_airmass<1:
         p.error('Invalid physical or cadence parameters')
     lists = a.lists or [a.root/'target_lists'/f for f in ('ARIEL_targets.csv','PLATO_targets.csv','No_PLATO_ARIEL_targets.csv')]
@@ -88,6 +113,7 @@ def main():
             for row in reader:
                 if row and row[0].strip():
                     names.setdefault(row[0].strip(),set()).add(path.stem)
+    names = {name:sources for name,sources in names.items() if name.casefold().replace(' ','').replace('-','') != 'wasp189b'}
     good,bad = [],[]
     for name,sources in names.items():
         path = a.root/'data'/name.replace(' ','_')/'config'
@@ -96,7 +122,7 @@ def main():
                 from exoatmosim.workflow import make_config
                 path = make_config(name,instrument='VIOLA_VIS',data_dir=a.root/'data')
             cfg = Config.from_file(path)
-            row = rank(cfg,a.temperature,a.mu,a.max_airmass,a.exposure,a.readout)
+            row = rank(cfg,a.temperature,a.mu,a.max_airmass,a.exposure,a.readout,a.baseline,a.max_night_hours)
             good.append(dict(planet=name,sources=';'.join(sorted(sources)),**row))
         except Exception as exc:
             bad.append(dict(planet=name,reason=str(exc)))
@@ -115,7 +141,7 @@ def main():
     write(a.output.with_name(a.output.stem+'_skipped.csv'),bad,['planet','reason'])
     print(f'Ranked {len(good)} of {len(names)} unique targets; skipped {len(bad)}')
     for row in good[:20]:
-        print(f"{row['rank']:3d} {row['planet']:22s} g={row['g_ms2']:6.2f} ppm/H={row['ppm_per_H']:7.2f} Q={row['score_per_transit']:.4f}")
+        print(f"{row['rank']:3d} {row['planet']:22s} g={row['g_ms2']:6.2f} ppm/H={row['ppm_per_H']:7.2f} T14={row['T14_hours']:.2f}h window={row['required_hours']:.2f}/{row['geometric_window_hours']:.2f}h Q={row['score_per_transit']:.4f}")
     print(a.output)
 
 
