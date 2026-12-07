@@ -101,7 +101,7 @@ def main():
         subtitle.insert(1,f'R = {args.resolution:,.0f}')
     fit_label = f'Fit: {fit_lo:.3f}–{fit_hi:.3f} {args.wavelength_medium} nm, unbinned'
     with publication_style():
-        fig,axes = plt.subplots(2,2,figsize=(14,8),sharex=True,sharey=True)
+        fig,axes = plt.subplots(2,2,figsize=(14,8),sharex=True,sharey=True,layout='none')
         for ax,(count,w,d,s,m),stat in zip(axes.flat,panels,stats):
             b = bin_spectrum(w,np.where(valid,d,np.nan),s,m,args.bin_pixels)
             db = 0. if args.absolute else np.median(d[valid])
@@ -132,18 +132,25 @@ def main():
             ax.xaxis.set_major_locator(MaxNLocator(6))
         if args.ylim:
             axes[0,0].set_ylim(*args.ylim)
-        fig.suptitle(f'{planet} — Transmission spectrum recovery',fontsize=17,y=.99)
-        fig.text(.5,.947,' | '.join(subtitle),ha='center',fontsize=11)
+        # Explicit layout: avoid tight_layout reserving a second title margin.
+        fig.suptitle(f'{planet} — Transmission recovery',fontsize=17,
+                     y=.975,va='top')
+        fig.text(.5,.925,' | '.join(subtitle).replace('VIOLA_VIS','VIOLA VIS'),
+                 ha='center',va='top',fontsize=11)
         fig.legend(handles=[raw,obs,native,line],loc='upper center',
-                   bbox_to_anchor=(.5,.92),ncol=2,frameon=False,fontsize=10)
-        fig.supxlabel(f'Planet rest wavelength ({args.wavelength_medium} nm)',fontsize=14,y=.077)
-        fig.supylabel('Transit depth (ppm)' if args.absolute else 'Differential depth (ppm)',fontsize=14)
+                   bbox_to_anchor=(.5,.886),ncol=2,frameon=False,fontsize=10,
+                   borderaxespad=0.,labelspacing=.4,columnspacing=1.5)
+        fig.supxlabel(f'Planet rest wavelength ({args.wavelength_medium} nm)',
+                      fontsize=14,y=.065)
+        fig.supylabel('Transit depth (ppm)' if args.absolute else 'Differential depth (ppm)',
+                      fontsize=14,x=.025)
         fig.text(.5,.018,fit_label+' | Formal diagonal S/N; cumulative stacks share transits',
                  ha='center',fontsize=9,color='0.4')
-        fig.tight_layout(rect=(.035,.10,1,.82))
+        fig.subplots_adjust(left=.095,right=.98,bottom=.14,top=.79,
+                            wspace=.10,hspace=.12)
         output = args.output or args.folder/('transit_comparison_absolute.png' if args.absolute else 'transit_comparison_differential.png')
         output.parent.mkdir(parents=True,exist_ok=True)
-        fig.savefig(output,dpi=300,bbox_inches='tight')
+        fig.savefig(output,dpi=300,bbox_inches=None)
         plt.close(fig)
         print(output)
         csv_path = output.with_name(output.stem+'_fit.csv')
