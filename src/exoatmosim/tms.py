@@ -309,7 +309,15 @@ def transmission_spectrum(config, *, seeds=(0,), wl_range, overwrite=False,
             display = airtovac(target)
         if not display[0]<=zoom[0]<zoom[1]<=display[-1]:
             raise ValueError('Zoom outside recovered wavelength range in selected medium')
-    out = first.parent.parent.parent/'transmission'/instrument/f'{low:g}-{high:g}nm'/('seeds_'+'_'.join(map(str,seeds)))
+    ordered_seeds = sorted(seeds)
+    if len(ordered_seeds) == 1:
+        seed_name = f'seeds_{ordered_seeds[0]}'
+    elif ordered_seeds[-1] - ordered_seeds[0] + 1 == len(ordered_seeds):
+        seed_name = f'seeds_{ordered_seeds[0]}-{ordered_seeds[-1]}'
+    else:
+        # Preserve the exact selection for non-consecutive seeds to avoid collisions.
+        seed_name = 'seeds_' + '_'.join(map(str, ordered_seeds))
+    out = first.parent.parent.parent/'transmission'/instrument/f'{low:g}-{high:g}nm'/seed_name
     if out.exists() and not overwrite:
         raise FileExistsError(f'{out} exists; use --overwrite')
     total_n,total_p = np.zeros(len(target)),np.zeros(len(target))
