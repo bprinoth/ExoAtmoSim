@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from astropy.coordinates import Angle
 from astropy import units as u
-from astropy.constants import G, k_B, m_u
+from astropy.constants import G, k_B, u as m_u
 from exoatmosim.config import Config
 from exoatmosim.observing.viola_native import (
     select_viola_photometry, electron_budget, FNU0_VEGA, H, C, K_B)
