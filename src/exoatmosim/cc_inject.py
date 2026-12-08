@@ -138,11 +138,41 @@ def main(argv=None):
     p.add_argument('--night',nargs='+',required=True)
     p.add_argument('--seed',type=int,default=0)
     p.add_argument('--species',default='H2O')
-    p.add_argument('--vsys',type=float,required=True,help='Absolute barycentric systemic RV in km/s')
+    p.add_argument('--vsys',type=float,help='Absolute barycentric systemic RV in km/s')
     p.add_argument('--amplitude',type=float,default=100.)
     p.add_argument('--label',required=True)
+    p.add_argument('--recover',action='store_true',help='Recover an existing isolated injection')
+    p.add_argument('--sysrem',nargs='+',type=int,default=[0,1,2,3])
+    p.add_argument('--step',type=float,default=.5)
+    p.add_argument('--order-mask',type=Path)
+    p.add_argument('--threads',type=int,default=4)
     a=p.parse_args(argv)
-    print(inject(a.config,a.night,a.seed,a.species,a.vsys,a.amplitude,a.label))
+    if not a.recover:
+        if a.vsys is None: p.error('--vsys is required to inject')
+        print(inject(a.config,a.night,a.seed,a.species,a.vsys,a.amplitude,a.label))
+    else:
+        from .cc_joint import run_joint
+        from .cc_real import digest
+        from .workflow import _locations
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*",a.label): p.error('Invalid label')
+        config,model,_=_locations(a.config,a.seed)
+        root=config.parent/'injections'/a.label
+        meta=json.loads((root/'injection.json').read_text())
+        if (meta['nights']!=sorted(a.night) or meta['seed']!=a.seed or meta['species']!=a.species
+            or meta['config_sha256']!=digest(config)
+            or meta['template_sha256']!=digest(model/'templates'/f'{a.species}.fits')):
+            raise ValueError('Injection provenance mismatch')
+        for key,entry in meta['orders'].items():
+            night,name=key.split('/')
+            if digest(root/'observations'/night/'poseidon_raw'/name)!=entry['injected_sha256']:
+                raise ValueError('Injected data changed: '+key)
+        for n in a.sysrem:
+            if n<0: p.error('SYSREM must be nonnegative')
+            result=run_joint(config,nights=a.night,seed=a.seed,sysrem=n,species=[a.species],
+                grid='fine',kp_halfwidth=30.,offset_halfwidth=20.,step=a.step,
+                offset_center=meta['residual_vsys'],order_mask=a.order_mask,
+                engine='numba',threads=a.threads,observation_root=root/'observations')
+            print(f'[recovery] SYSREM {n}: {result}',flush=True)
     return 0
 
 if __name__=='__main__':
