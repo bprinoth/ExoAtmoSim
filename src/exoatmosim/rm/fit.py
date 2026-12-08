@@ -2,6 +2,12 @@
 
 No synthetic RVs, detrending or rejection by RV amplitude. Config values
 without uncertainties are fixed, not assigned invented Gaussian errors.
+
+The RMHirano and light-curve calls use rmfit by Gudmundur Stefansson and
+contributors (https://github.com/gummiks/rmfit); cite Stefansson et al.
+(2022, ApJ 931, L15) and Hirano et al. (2011, ApJ 742, 69). The optional
+atmospheric response is Borsa-inspired; its exact paper reference is pending
+verification. These are method/API credits, not claims of copied code.
 """
 import argparse
 import csv
