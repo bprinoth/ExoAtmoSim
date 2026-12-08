@@ -1,0 +1,150 @@
+"""Joint real-night matched filter, conditional on the fitted SYSREM basis."""
+from pathlib import Path
+import json
+import numpy as np
+from .cc_real import run_real, digest, template_vacuum
+
+C = 299792.458
+
+
+def project_setup(sigma, B):
+    """Recover temporal basis from POSEIDON's projection; whiten per pixel."""
+    u, s, _ = np.linalg.svd(B, full_matrices=False)
+    U = u[:, s > max(s[0]*1e-10, 1e-12)]
+    if U.shape[1] >= len(s):
+        raise ValueError('SYSREM basis exhausts temporal degrees of freedom')
+    # (pixel, exposure, basis); QR on each pixel's whitened design matrix.
+    Q, _ = np.linalg.qr(U[None,:,:] / sigma.T[:,:,None], mode='reduced')
+    return Q
+
+
+def remove_basis(x, Q):
+    # x: (..., pixel, exposure), Q: (pixel, exposure, basis)
+    return x - np.einsum('ptr,...pr->...pt', Q, np.einsum('ptr,...pt->...pr', Q,x))
+
+
+def order_ab(wave, depth, wl, residual, sigma, B, phi, berv, weight, ecc, omega, systemic, kp, offsets, chunk=8):
+    """Evaluate exact Doppler trail per grid point, conditional linear filtering."""
+    Q = project_setup(sigma,B)
+    data = remove_basis((residual/sigma).T,Q)
+    shape = (len(kp),len(offsets))
+    A = np.zeros(np.prod(shape)); I = A.copy()
+    k,v = np.meshgrid(kp,offsets,indexing='ij')
+    k,v = k.ravel(),v.ravel()
+    g = np.cos(phi+omega)+ecc*np.cos(omega)
+    # Subtract a fixed per-order continuum before applying transit weights.
+    baseline = np.median(np.interp(wl,wave,depth))
+    for start in range(0,len(k),chunk):
+        sl = slice(start,start+chunk)
+        rv = -k[sl,None]*g[None,:]+systemic+v[sl,None]-berv[None,:]
+        rest = wl[None,None,:]/(1+rv[:,:,None]/C)
+        if rest.min()<wave[0] or rest.max()>wave[-1]:
+            raise ValueError('Template does not cover trial Doppler wavelengths')
+        model = -(np.interp(rest,wave,depth)-baseline)*weight[None,:,None]
+        model = remove_basis((model/sigma[None,:,:]).transpose(0,2,1),Q)
+        A[sl] = np.einsum('bpt,pt->b',model,data)
+        I[sl] = np.einsum('bpt,bpt->b',model,model)
+    return A.reshape(shape),I.reshape(shape)
+
+
+def statistic(A,B):
+    return np.divide(A,np.sqrt(B),out=np.full_like(A,np.nan),where=B>0)
+
+
+def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_only=False, overwrite=False,
+              kp_halfwidth=60., offset_halfwidth=40., step=2.):
+    from .workflow import _locations
+    from .config import Config
+    from .cc import expected_planet_kp
+    from astropy.io import fits
+    import h5py
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    if prepare_only and cc_only: raise ValueError('Mutually exclusive preparation options')
+    if not species: raise ValueError('Specify at least one species')
+    if len(set(nights))!=len(nights) or len(nights)<2:
+        raise ValueError('Specify at least two distinct nights')
+    if not np.isfinite([kp_halfwidth,offset_halfwidth,step]).all() or min(kp_halfwidth,offset_halfwidth,step)<=0:
+        raise ValueError('Invalid joint grid')
+    config, model, _ = _locations(config,seed)
+    cfg = Config.from_file(config)
+    expected = expected_planet_kp(config)
+    systemic = cfg.get_float('vsys'); ecc=cfg.get_float('ecc'); omega=np.deg2rad(cfg.get_float('omega'))
+    kp=expected+step*np.arange(-int(kp_halfwidth/step),int(kp_halfwidth/step)+1)
+    offsets=step*np.arange(-int(offset_halfwidth/step),int(offset_halfwidth/step)+1)
+    kp=kp[kp>=0]
+    if len(kp)*len(offsets)>20000: raise ValueError('Joint grid exceeds 20000 trials; increase step or narrow search')
+    roots=[]
+    # Reuse the single-night preparation and its provenance validation. In cc-only mode
+    # verify inputs directly below rather than invoking the old unfiltered CC.
+    for night in nights:
+        from datetime import date
+        if date.fromisoformat(night).isoformat()!=night: raise ValueError('Invalid night')
+        prep=config.parent/'observations'/night/'cc'/f'sysrem_{sysrem}'/'prepared'
+        if not cc_only:
+            if not prep.exists() or overwrite:
+                run_real(config,night=night,seed=seed,sysrem=sysrem,species=species,prepare_only=True,overwrite=overwrite)
+        meta=json.loads((prep/'preparation.json').read_text())
+        obs=config.parent/'observations'/night
+        if any(meta.get(k)!=v for k,v in dict(night=night,seed=seed,sysrem=sysrem,config_sha256=digest(config),obs_times_sha256=digest(obs/'obs_times')).items()):
+            raise ValueError(f'Stale preparation: {prep}; prepare again with --overwrite')
+        raw={p.name:digest(p) for p in (obs/'poseidon_raw').glob('order_*.h5')}
+        if raw!=meta['orders']: raise ValueError(f'Raw data changed: {night}')
+        roots.append((night,prep,meta))
+    if prepare_only: return config.parent/'observations'
+    if digest(model/'config')!=digest(config): raise ValueError('Template configuration differs; regenerate templates')
+    out=config.parent/'observations'/'cc_joint'/('_'.join(nights))/f'sysrem_{sysrem}'/f'seed_{seed:04d}'
+    for molecule in species:
+        if not molecule or molecule in ('.','..') or '/' in molecule or '\\' in molecule: raise ValueError('Invalid molecule')
+        template=model/'templates'/f'{molecule}.fits'
+        wave,depth=template_vacuum(template)
+        target=out/molecule
+        if target.exists() and not overwrite: raise FileExistsError(target)
+        target.mkdir(parents=True,exist_ok=True)
+        results=[]; used={}
+        for night,prep,meta in roots:
+            orbit=np.atleast_1d(np.genfromtxt(prep/'orbit.csv',delimiter=',',names=True))
+            phi=orbit['true_anomaly_rad']; berv=orbit['berv_kms']
+            # Absolute geometric depth relative to a full transit, common scale across nights.
+            weight=(1-orbit['transit_flux'])/cfg.get_float('RpRstar')**2
+            A=np.zeros((len(kp),len(offsets))); B=A.copy(); used[night]=[]
+            for filename in sorted(meta['orders']):
+                name=Path(filename).stem
+                with h5py.File(prep/name/'data_processed.hdf5','r') as h:
+                    wl=h['wl_grid'][0]; residual=h['residuals'][0]; sigma=h['uncertainties'][0]; basis=h['Bs'][0]
+                    if not np.allclose(h['phi'][:],phi,rtol=0,atol=1e-10): raise ValueError('Prepared phase mismatch')
+                    if not np.allclose(h['V_bary'][:],berv,rtol=0,atol=1e-9) or not np.allclose(h['transit_weight'][:],orbit['transit_flux'],rtol=0,atol=1e-12): raise ValueError('Prepared BERV or transit curve mismatch')
+                if residual.shape!=sigma.shape or residual.shape!=(len(phi),len(wl)) or basis.shape!=(len(phi),len(phi)) or not all(np.isfinite(x).all() for x in (wl,residual,sigma,basis)) or np.any(sigma<=0): raise ValueError(f'Invalid prepared arrays {night}/{name}')
+                g=np.cos(phi+omega)+ecc*np.cos(omega)
+                corners=np.array([-k*g+systemic+v-berv for k in (kp[0],kp[-1]) for v in (offsets[0],offsets[-1])])
+                if wl.min()/(1+corners.max()/C)<wave[0] or wl.max()/(1+corners.min()/C)>wave[-1]:
+                    print(f'[joint] skipping {night}/{name}: insufficient template coverage'); continue
+                print(f'[joint] {molecule} {night} {name}',flush=True)
+                a,b=order_ab(wave,depth,wl,residual,sigma,basis,phi,berv,weight,ecc,omega,systemic,kp,offsets)
+                A+=a; B+=b; used[night].append(name)
+                order_out=target/'orders'/night
+                order_out.mkdir(parents=True,exist_ok=True)
+                fits.writeto(order_out/f'{name}_A.fits',a,overwrite=overwrite)
+                fits.writeto(order_out/f'{name}_B.fits',b,overwrite=overwrite)
+            if not used[night] or not np.any(B>0): raise ValueError(f'No informative orders for {night}')
+            results.append((night,A,B))
+        def save(label,A,B):
+            z=statistic(A,B)
+            for name,array in [('A',A),('B',B),('matched_z',z),('amplitude',np.divide(A,B,out=np.full_like(A,np.nan),where=B>0))]:
+                fits.writeto(target/f'{label}_{name}.fits',array,overwrite=overwrite)
+            return z
+        totalA=sum(x[1] for x in results); totalB=sum(x[2] for x in results)
+        maps=[(n,save(n,a,b)) for n,a,b in results]
+        maps.append(('Combined',save('joint',totalA,totalB)))
+        for n,a,b in results: save('without_'+n,totalA-a,np.maximum(totalB-b,0))
+        for name,array in [('kp_axis',kp),('vsys_axis',offsets)]: fits.writeto(target/f'{name}.fits',array,overwrite=overwrite)
+        fig,axes=plt.subplots(1,len(maps),figsize=(4*len(maps),4),squeeze=False,layout='constrained')
+        bound=max(np.nanmax(np.abs(z)) for _,z in maps) or 1
+        for ax,(n,z) in zip(axes[0],maps):
+            im=ax.pcolormesh(offsets,kp,z,shading='auto',cmap='RdBu_r',vmin=-bound,vmax=bound)
+            ax.axvline(0,color='k',ls=':'); ax.axhline(expected,color='k',ls=':'); ax.set(title=n,xlabel='Residual Vsys (km/s)',ylabel='Kp (km/s)')
+        fig.colorbar(im,ax=axes.ravel().tolist(),label='Nominal matched-filter Z (not calibrated significance)')
+        fig.savefig(target/'joint.png',dpi=180); plt.close(fig)
+        (target/'joint.json').write_text(json.dumps(dict(nights=nights,seed=seed,sysrem=sysrem,template_sha256=digest(template),config_sha256=digest(config),used_orders=used,method='fixed SYSREM temporal basis, per-pixel whitened projection of data and model; geometric absolute transit weights; common amplitude',limitations='diagonal noise, fitted basis treated as fixed, midpoint RV, no instrumental convolution added here; injection calibration required',kp_expected=expected,systemic_kms=systemic),indent=2))
+    return out

@@ -32,7 +32,7 @@ Expected input: `data/WASP-189_b/simulations/VIOLA_H/seed_0000/`
 Outputs: `<run>/cc/sysrem_5/prepared/order_0/` and
 `<run>/cc/sysrem_5/O2/`, `O3/`, `H2O/`, containing CCF FITS arrays and figures.
 
-**Dependencies:** editable POSEIDON, tayph, h5py, Matplotlib, Astropy.
+**Dependencies:** editable POSEIDON, h5py, Matplotlib, Astropy.
 These remain optional for other ExoAtmoSim commands.
 
 **Orbital caution:** The saved `phi` in prepared HDF5 is *true anomaly in
@@ -148,3 +148,14 @@ Regenerate pre-existing SYSREM preparations for a phase-wrapping target with
 `exoatmosim cc CONFIG --seed SEED --species GAS --sysrem N --overwrite`
 (without `--cc-only`), because prepared HDF5 files can contain the old wrapped
 angle arrays. Compare the recovered RV position against an injected known signal.
+
+## Experimental real-night CC
+
+Use `exoatmosim cc CONFIG --night YYYY-MM-DD --seed 0 --sysrem 5 --species H2O`.
+Requires exported vacuum/topocentric HDF5 orders, measured diagonal sigma,
+verified stellar-omega ephemeris with `Tc_scale BJD_TDB`, and both in/out-of-transit
+exposures. Prepare with `--prepare-only`, then `--cc-only`. Results are in
+`observations/NIGHT/cc/sysrem_N/`; inspect `prepared/orbit.csv` before CC.
+The map uses transit-overlap-weighted stacking and residual systemic velocity.
+The template is not SYSREM-filtered; errors omit interpolation/normalisation
+covariance. Validate with injections before interpreting detections.
