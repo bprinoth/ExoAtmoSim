@@ -36,6 +36,8 @@ def main(argv=None):
     cc.add_argument('config', type=Path)
     cc.add_argument('--seed', type=int, default=42)
     cc.add_argument('--night', nargs='+', help='One or more real observing nights YYYY-MM-DD')
+    cc.add_argument('--joint-engine', choices=['reference','numba'])
+    cc.add_argument('--joint-threads', type=int)
     cc.add_argument('--grid', choices=['survey','fine','zoom'], default=None)
     cc.add_argument('--joint-kp-center', type=float)
     cc.add_argument('--joint-vsys-center', type=float)
@@ -100,7 +102,7 @@ def main(argv=None):
         from .cc import cross_correlate_run
         joint = args.night is not None and len(args.night)>1
         joint_options = (args.grid, args.joint_kp_center, args.joint_vsys_center,
-                         args.order_mask, args.joint_kp_halfwidth,
+                         args.order_mask, args.joint_engine, args.joint_threads, args.joint_kp_halfwidth,
                          args.joint_vsys_halfwidth, args.joint_step)
         if not joint and (any(x is not None for x in joint_options) or args.refresh_prepared):
             parser.error('Joint grid/mask options require at least two nights')
@@ -118,7 +120,8 @@ def main(argv=None):
                         offset_halfwidth=args.joint_vsys_halfwidth, step=args.joint_step,
                         grid=args.grid or 'survey', kp_center=args.joint_kp_center,
                         offset_center=args.joint_vsys_center if args.joint_vsys_center is not None else 0.,
-                        order_mask=args.order_mask, refresh_prepared=args.refresh_prepared)
+                        order_mask=args.order_mask, refresh_prepared=args.refresh_prepared,
+                        engine=args.joint_engine or 'reference', threads=args.joint_threads)
             elif args.night is not None:
                 from .cc_real import run_real
                 result = run_real(args.config, night=args.night[0], seed=args.seed,
