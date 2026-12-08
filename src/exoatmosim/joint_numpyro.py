@@ -1,4 +1,9 @@
-"""Experimental posterior inference on portable native-pixel OOT datasets."""
+"""Experimental posterior inference on portable native-pixel OOT datasets.
+
+Inference uses NumPyro (Phan, Pradhan & Jankowiak 2019;
+https://num.pyro.ai/en/stable/getting_started.html) and its NUTS sampler
+(Hoffman & Gelman 2014, JMLR 15, 1593). JAX supplies differentiation.
+"""
 import argparse
 import json
 from pathlib import Path
