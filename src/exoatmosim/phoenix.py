@@ -1,5 +1,8 @@
 """PHOENIX HiRes stellar FITS retrieval using Astropy's downloadable cache.
 
+The temperature grid and retrieval interface are adapted from aesop.phoenix
+(Brett M. Morris and contributors, https://github.com/bmorris3/aesop).
+Copyright (c) 2017 Brett M. Morris; MIT license, see licenses/aesop-MIT.txt.
 The wavelength file and model fluxes originate from the PHOENIX archive.
 Returned wavelength units are Angstrom, matching the native FITS files.
 """
