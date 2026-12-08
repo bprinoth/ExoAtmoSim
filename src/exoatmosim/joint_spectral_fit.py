@@ -114,7 +114,7 @@ def main(argv=None):
         w=w[ix]; x=np.log(w)
         if np.any(np.diff(x)<=0): raise ValueError("Native wavelength not monotonic")
         edges=np.r_[x[0]-(x[1]-x[0])/2,(x[1:]+x[:-1])/2,x[-1]+(x[-1]-x[-2])/2]
-        wave,names,tau,meta=read_for_profile(lib,w.min()-.2,w.max()+.2,manifest["profile"],manifest.get("master_library",{}).get("pressure_tolerance_hpa",0.))
+        wave,names,tau,meta=read_for_profile(lib,w.min()-.35,w.max()+.35,manifest["profile"],manifest.get("master_library",{}).get("pressure_tolerance_hpa",0.))
         cols=dict(zip(native["species"].astype(str),native["parameters"][:len(native["species"])]))
         if not set(cols)<=set(names): raise ValueError("Native species missing from library")
         columns=np.array([cols.get(n,0.) for n in names])
