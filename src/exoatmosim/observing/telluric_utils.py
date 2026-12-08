@@ -8,6 +8,9 @@ import numpy as np
 def vacuum_to_air_nm(wavelength_vac_nm):
     """Convert vacuum wavelengths to standard-air nm (Morton/Edlen relation).
 
+    Standard-air refractive-index coefficients as given by Morton (2000),
+    ApJS 130, 403, following Edlen. See the VALD wavelength-conversion notes:
+    https://www.astro.uu.se/valdwiki/Air-to-vacuum%20conversion .
     The expression uses vacuum wavenumber in inverse micrometres. It is
     intended for optical/near-infrared wavelengths, including CRIRES+ K band.
     """
