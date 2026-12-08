@@ -1,4 +1,9 @@
-"""Convert RFM/MIPAS ATM profiles to the optical-depth generator's JSON format."""
+"""Convert RFM/MIPAS ATM profiles to the optical-depth generator's JSON format.
+
+Input profiles use the RFM/MIPAS atmospheric data format
+(https://eodg.atm.ox.ac.uk/RFM/). Cite the exact supplied profile and
+its original source; the conversion here does not confer redistribution rights.
+"""
 import argparse
 import hashlib
 import json
