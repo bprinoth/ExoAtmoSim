@@ -32,8 +32,11 @@ Expected input: `data/WASP-189_b/simulations/VIOLA_H/seed_0000/`
 Outputs: `<run>/cc/sysrem_5/prepared/order_0/` and
 `<run>/cc/sysrem_5/O2/`, `O3/`, `H2O/`, containing CCF FITS arrays and figures.
 
-**Dependencies:** editable POSEIDON, tayph, h5py, Matplotlib, Astropy.
-These remain optional for other ExoAtmoSim commands.
+**Dependencies:** editable POSEIDON, h5py, Matplotlib, Astropy.
+ExoAtmoSim no longer imports Tayph directly in this workflow; older external
+POSEIDON forks may still require it. These remain optional for other commands.
+Regenerate legacy prepared products before comparing results with the local
+standard-air wavelength conversion. See [ATTRIBUTION.md](ATTRIBUTION.md).
 
 **Orbital caution:** The saved `phi` in prepared HDF5 is *true anomaly in
 radians*, obtained by solving Kepler's equation from the staged `Tc` and

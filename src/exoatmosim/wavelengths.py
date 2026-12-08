@@ -1,7 +1,12 @@
 """Air/vacuum conversions, wavelength input and output in nanometres.
 
-Dispersion relations follow the established astronomical formulas used by
-the prior model exporter. Input must be finite and strictly positive.
+Dispersion relations: the air-to-vacuum coefficients are Piskunov's
+analytic inversion documented by VALD
+(https://www.astro.uu.se/valdwiki/Air-to-vacuum%20conversion); the
+vacuum-to-air relation is given by Husser et al. (2013), eqs. 8–10
+(https://doi.org/10.1051/0004-6361/201219058), following Ciddor (1996).
+These are formula references, not a verified historical source-code lineage.
+Input must be finite and strictly positive.
 """
 import numpy as np
 
