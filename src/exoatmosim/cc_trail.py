@@ -1,4 +1,9 @@
-"""Observed-frame and planet-frame CCFs for real and injected spectra."""
+"""Observed-frame and planet-frame CCFs for real and injected spectra.
+
+For the optional legacy projection path see cc_joint.py for SYSREM
+(Tamuz et al. 2005) and model-filtering references. The no-SYSREM path
+uses a local weighted matched filter, not an external detrending package.
+"""
 import argparse
 import json
 import re
