@@ -1,4 +1,10 @@
-"""Experimental native-pixel joint spectral fit. No SYSREM; OOT only."""
+"""Experimental native-pixel joint spectral fit. No SYSREM; OOT only.
+
+Stellar and terrestrial spectral inputs come from the separate PySME/VALD
+and RADIS/HITRAN workflows; see stellar_synthesis.py and
+ telluric_correction/precompute.py for source citations. The reference
+planetary template uses POSEIDON; optimization uses SciPy least_squares.
+"""
 import argparse
 import json
 from pathlib import Path
