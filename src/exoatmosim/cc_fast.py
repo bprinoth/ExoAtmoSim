@@ -2,6 +2,10 @@
 
 Q is orthonormal in whitened pixel space. The numerator uses already
 projected data; information is the norm minus the projected coefficients.
+
+Numerical acceleration uses Numba (https://numba.pydata.org/).
+The low-rank contraction is the optimized local counterpart of cc_joint.py;
+see that module for legacy SYSREM/model-filtering method credits.
 """
 import numpy as np
 from numba import njit, prange
