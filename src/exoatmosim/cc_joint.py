@@ -54,7 +54,7 @@ def statistic(A,B):
 def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_only=False, overwrite=False,
               kp_halfwidth=None, offset_halfwidth=None, step=None, grid='survey',
               kp_center=None, offset_center=0., order_mask=None, refresh_prepared=False,
-              engine='reference', threads=None):
+              engine='reference', threads=None, observation_root=None):
     from .workflow import _locations
     from .config import Config
     from .cc import expected_planet_kp
@@ -86,18 +86,19 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
                                                offset_halfwidth, step, kp_center, offset_center)
     nights = sorted(nights)
     print(f'[joint] {grid_id}: {len(kp)} x {len(offsets)} trials', flush=True)
+    observation_root = Path(observation_root) if observation_root is not None else config.parent/'observations'
     roots=[]
     # Reuse the single-night preparation and its provenance validation. In cc-only mode
     # verify inputs directly below rather than invoking the old unfiltered CC.
     for night in nights:
         from datetime import date
         if date.fromisoformat(night).isoformat()!=night: raise ValueError('Invalid night')
-        prep=config.parent/'observations'/night/'cc'/f'sysrem_{sysrem}'/'prepared'
+        prep=observation_root/night/'cc'/f'sysrem_{sysrem}'/'prepared'
         if not cc_only:
             if not prep.exists() or refresh_prepared:
-                run_real(config,night=night,seed=seed,sysrem=sysrem,species=species,prepare_only=True,overwrite=refresh_prepared)
+                run_real(config,night=night,seed=seed,sysrem=sysrem,species=species,prepare_only=True,overwrite=refresh_prepared,observation_root=observation_root)
         meta=json.loads((prep/'preparation.json').read_text())
-        obs=config.parent/'observations'/night
+        obs=observation_root/night
         if any(meta.get(k)!=v for k,v in dict(night=night,seed=seed,sysrem=sysrem,config_sha256=digest(config),obs_times_sha256=digest(obs/'obs_times')).items()):
             raise ValueError(f'Stale preparation: {prep}; prepare again with --overwrite')
         raw={p.name:digest(p) for p in (obs/'poseidon_raw').glob('order_*.h5')}
@@ -105,9 +106,9 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
         roots.append((night,prep,meta))
     available = [f'{night}/{Path(filename).stem}' for night, prep, meta in roots for filename in meta['orders']]
     excluded, mask_id, mask_spec = load_mask(order_mask, available)
-    if prepare_only: return config.parent/'observations'
+    if prepare_only: return observation_root
     if digest(model/'config')!=digest(config): raise ValueError('Template configuration differs; regenerate templates')
-    out=config.parent/'observations'/'cc_joint'/('_'.join(nights))/f'sysrem_{sysrem}'/f'seed_{seed:04d}'
+    out=observation_root/'cc_joint'/('_'.join(nights))/f'sysrem_{sysrem}'/f'seed_{seed:04d}'
     out = out / grid_id / mask_id
     for molecule in species:
         if not molecule or molecule in ('.','..') or '/' in molecule or '\\' in molecule: raise ValueError('Invalid molecule')
