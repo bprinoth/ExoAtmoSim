@@ -41,12 +41,14 @@ def main(argv=None):
     p.add_argument("--night",required=True)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--segment",default="auto")
+    p.add_argument("--raw-dir",type=Path,help="Original extracted FITS directory; required for fitting")
     p.add_argument("--stellar-spectrum",type=Path,help="Two columns: vacuum nm, intrinsic continuum-normalized stellar flux; no instrument LSF")
     p.add_argument("--exposures",nargs="+",type=int)
     p.add_argument("--seed",type=int,default=0)
     p.add_argument("--library",type=Path,help="Override missing native optical-depth library path")
     p.add_argument("--min-transmission",type=float,default=.4)
     a=p.parse_args(argv)
+    if not np.isfinite(a.min_transmission) or not 0<=a.min_transmission<1: p.error("Invalid minimum transmission")
     from datetime import date
     from .config import Config
     from .cc_real import orbit,template_vacuum,digest
@@ -55,6 +57,7 @@ def main(argv=None):
     from .telluric_correction.master import read_for_profile
     from .telluric_correction.optical_depth import read_library
     if date.fromisoformat(a.night).isoformat()!=a.night: p.error("Invalid night")
+    if a.stellar_spectrum is not None and a.raw_dir is None: p.error("Fitting requires --raw-dir with original uncorrected extracted FITS")
     config,model,_=_locations(a.config,a.seed); cfg=Config.from_file(config)
     root=config.parent/"observations"/a.night
     manifest=json.loads((root/"manifest.json").read_text())
@@ -90,9 +93,27 @@ def main(argv=None):
     if not ranks: raise ValueError("No template-covered segments")
     segment=ranks[0]["segment"] if a.segment=="auto" else a.segment
     if segment not in [r["segment"] for r in ranks]: raise ValueError("Unknown segment")
+    raw_orders={}
+    if a.raw_dir is not None:
+        from .telluric_correction.io import read_orders
+        from .telluric_correction.full_exposure import key
+        from .telluric_correction.night import metadata
+        for i in ids:
+            filename=exposures[i]["filename"]
+            if Path(filename).name!=filename: raise ValueError("Invalid manifest filename")
+            rawpath=a.raw_dir/filename
+            m=metadata(rawpath)
+            for field,tolerance in (("mjd_utc",1e-8),("bjd_tdb",1e-8),("berv_kms",1e-5),("exposure_s",1e-4)):
+                if not np.isclose(m[field],exposures[i][field],rtol=0,atol=tolerance): raise ValueError("Raw FITS metadata mismatch: "+str(rawpath))
+            matches=[o for o in read_orders(rawpath) if key(o)==segment]
+            if len(matches)!=1: raise ValueError("Missing or duplicate raw segment")
+            raw_orders[i]=(rawpath,matches[0])
     a.output.mkdir(parents=True,exist_ok=False)
-    (a.output/"selection.json").write_text(json.dumps(dict(segment=segment,ranking=ranks,exposures=ids,stellar_rv_kms=star[ids].tolist()),indent=2))
+    (a.output/"selection.json").write_text(json.dumps(dict(segment=segment,ranking=ranks,exposures=ids,stellar_rv_kms=star[ids].tolist(),raw_inputs=[dict(exposure=i,path=str(p),sha256=digest(p),lo_nm=float(np.min(o.wavelength_nm[np.isfinite(o.wavelength_nm)&(o.wavelength_nm>0)])),hi_nm=float(np.max(o.wavelength_nm[np.isfinite(o.wavelength_nm)&(o.wavelength_nm>0)]))) for i,(p,o) in raw_orders.items()]),indent=2))
     print(json.dumps(dict(segment=segment,exposures=ids,ranking=ranks[:5]),indent=2),flush=True)
+    for i,(p,o) in raw_orders.items():
+        w=o.wavelength_nm[np.isfinite(o.wavelength_nm)&(o.wavelength_nm>0)]
+        print(f"Raw exposure {i}: {p.name}; native vacuum range {w.min():.6f}–{w.max():.6f} nm",flush=True)
     if a.stellar_spectrum is None:
         print("Selection only: provide --stellar-spectrum for fitting.",flush=True); return 0
     sw,sf=np.loadtxt(a.stellar_spectrum,unpack=True)
@@ -107,7 +128,12 @@ def main(argv=None):
         lib=a.library or Path(record["library"])
         with np.load(folder/(segment+".npz"),allow_pickle=False) as d:
             native={k:d[k].copy() for k in ("wavelength_nm","flux","sigma","transmission","model","parameters","species")}
-        w=native["wavelength_nm"]
+        rawpath,raw_order=raw_orders[i]
+        # The previous correction is used only for initial parameters and
+        # comparison, never as the data or quality mask for the new fit.
+        w=raw_order.wavelength_nm
+        if w.shape!=native["wavelength_nm"].shape or not np.allclose(w,native["wavelength_nm"],rtol=0,atol=1e-9,equal_nan=True):
+            raise ValueError("Native fit and original FITS wavelength mismatch")
         valid=np.isfinite(w)&(w>0)
         ix=np.flatnonzero(valid)
         if w[ix[0]]>w[ix[-1]]: ix=ix[::-1]
@@ -123,18 +149,21 @@ def main(argv=None):
         rest=wave/(1+star[i]/C)
         if rest.min()<sw[0] or rest.max()>sw[-1]: raise ValueError("Stellar template does not cover padded optical-depth grid")
         S=np.interp(rest,sw,sf)
-        y=native["flux"][ix]; sig=native["sigma"][ix]; tr=native["transmission"][ix]
-        good=np.isfinite(y)&np.isfinite(sig)&(sig>0)&(y>0)&np.isfinite(tr)&(tr>=a.min_transmission)
+        y=raw_order.flux[ix].copy(); sig=raw_order.sigma[ix].copy()
+        n=len(cols); R0=native["parameters"][n+3]*1e5; shift0=native["parameters"][n+2]
+        # Freeze saturation selection from physical library at initial parameters,
+        # not from a previously saved telluric quality mask.
+        tr=pixel_model(np.log(wave),np.exp(-exposures[i]["airmass"]*(columns@tau)),edges,R0,shift0)
+        good=raw_order.valid[ix]&np.isfinite(tr)&(tr>=a.min_transmission)
         # Deterministic interleaved wavelength blocks withheld from optimization.
         hold=good&((np.arange(len(w))//16)%5==0); train=good&~hold
         if train.sum()<100 or hold.sum()<20: raise ValueError("Insufficient native fit/validation pixels")
         y=np.where(good,y,1.); sig=np.where(good,sig,1.)
-        n=len(cols); R0=native["parameters"][n+3]*1e5; shift0=native["parameters"][n+2]
         flat,A=fit_pixels(wave,tau,np.ones_like(S),edges,y,sig,train,exposures[i]["airmass"],columns,free,R0,shift0)
         joint,B=fit_pixels(wave,tau,S,edges,y,sig,train,exposures[i]["airmass"],columns,free,R0,shift0)
         old=native["model"][ix]
         def rms(m,mask): return float(np.sqrt(np.mean(((m[mask]-y[mask])/sig[mask])**2)))
-        result=dict(exposure=i,segment=segment,flat=A,joint=B,flat_train=rms(flat,train),joint_train=rms(joint,train),flat_hold=rms(flat,hold),joint_hold=rms(joint,hold),old_hold=rms(old,hold),train_pixels=int(train.sum()),hold_pixels=int(hold.sum()),library=str(lib),species=list(names))
+        result=dict(exposure=i,raw_input=str(rawpath),raw_sha256=digest(rawpath),segment=segment,flat=A,joint=B,flat_train=rms(flat,train),joint_train=rms(joint,train),flat_hold=rms(flat,hold),joint_hold=rms(joint,hold),old_hold=rms(old,hold),train_pixels=int(train.sum()),hold_pixels=int(hold.sum()),library=str(lib),species=list(names))
         results.append(result)
         np.savez_compressed(a.output/f"exposure_{i:04d}.npz",wavelength_nm=w,flux=y,sigma=sig,train=train,hold=hold,flat=flat,joint=joint,old=old,transmission=tr)
         fig,axs=plt.subplots(2,1,figsize=(14,6),sharex=True,layout="constrained")
