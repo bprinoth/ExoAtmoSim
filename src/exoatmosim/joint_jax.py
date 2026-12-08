@@ -1,4 +1,9 @@
-"""Optional JAX numerical kernel; no inference or production pipeline changes."""
+"""Optional JAX numerical kernel; no inference or production pipeline changes.
+
+Numerical backend: JAX (https://github.com/jax-ml/jax). The kernel
+re-expresses the local joint_spectral_fit.py forward model; its Gaussian
+convolution, interpolation and pixel integration use standard numerical methods.
+"""
 import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
