@@ -48,7 +48,12 @@ def audit_order(obs,path,manifest,cfg):
     airmass=np.array([r["airmass"] for r in exposures])
     _,light,_,_,_=orbit(cfg,d["bjd_tdb"],duration)
     inside=light<1
-    grid=d["wl_grid"][0]*1000
+    # Use the original nanometre FITS grid, not a floating-point round trip
+    # through the HDF5 micron grid. The exporter tests exact sample equality.
+    from astropy.io import fits
+    grid=np.asarray(fits.getdata(obs/("wave_"+path.stem.split("_")[-1]+".fits")),float)
+    if grid.shape!=d["wl_grid"][0].shape or not np.allclose(grid/1000,d["wl_grid"][0],rtol=0,atol=1e-12):
+        raise ValueError("FITS and HDF5 wavelength grids differ: "+str(path))
     T=[]; raw=[]; corrected=[]; native_hashes=[]
     for i in range(len(exposures)):
         p=obs/"native"/f"exposure_{i:04d}"/(segment+".npz")
@@ -62,7 +67,11 @@ def audit_order(obs,path,manifest,cfg):
             if not np.isfinite(t).all() or np.any(t<=0): raise ValueError("Invalid native transmission")
             f,s=on_grid(w,n["corrected_flux"],n["corrected_sigma"],keep,grid)
             if not np.allclose(f,d["flux"][0,i],rtol=1e-6,atol=1e-10) or not np.allclose(s,d["sigma"][0,i],rtol=1e-6,atol=1e-10):
-                raise ValueError("Native correction does not reproduce HDF5 export: "+str(p))
+                bad_f=~np.isclose(f,d["flux"][0,i],rtol=1e-6,atol=1e-10)
+                bad_s=~np.isclose(s,d["sigma"][0,i],rtol=1e-6,atol=1e-10)
+                idx=np.flatnonzero(bad_f|bad_s)
+                j=int(idx[0])
+                raise ValueError(f"Native correction does not reproduce HDF5 export: {p}; order={path.stem}, bad flux={bad_f.sum()}, bad sigma={bad_s.sum()}, first pixel={j}, wavelength_nm={grid[j]:.16g}, reconstructed flux/sigma={f[j]}/{s[j]}, exported flux/sigma={d['flux'][0,i,j]}/{d['sigma'][0,i,j]}")
             r,_=on_grid(w,n["flux"],n["sigma"],keep,grid)
             T.append(t); raw.append(r); corrected.append(f)
     T=np.array(T); raw=np.array(raw); corrected=np.array(corrected)
