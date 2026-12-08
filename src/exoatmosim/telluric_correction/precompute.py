@@ -1,4 +1,10 @@
-"""Offline line-by-line calculation from explicit vertical atmospheric slabs."""
+"""Offline line-by-line calculation from explicit vertical atmospheric slabs.
+
+Line-by-line spectra are computed through the RADIS API
+(https://radis.readthedocs.io/), using HITRAN molecular data
+(https://hitran.org/). Cite RADIS and the actual HITRAN edition and
+individual line-list references used. Database terms remain applicable.
+"""
 import argparse
 import json
 import hashlib
