@@ -1,6 +1,11 @@
 """Generate an intrinsic vacuum-wavelength stellar flux template using PySME.
 
 Run in a separate PySME environment if needed. No CRIRES instrumental LSF.
+
+Stellar synthesis calls PySME (Wehrhahn, Piskunov & Ryabchikova 2023,
+A&A 671, A171; Valenti & Piskunov 1996), with VALD line data
+(Ryabchikova et al. 2015 and individual line sources) and MARCS atmospheres
+(Gustafsson et al. 2008). API: https://pysme-astro.readthedocs.io/.
 """
 import argparse
 import hashlib

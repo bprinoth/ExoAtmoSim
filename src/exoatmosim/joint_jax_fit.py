@@ -1,4 +1,8 @@
-"""Continuous OOT joint fit using JAX derivatives and bounded SciPy least squares."""
+"""Continuous OOT joint fit using JAX derivatives and bounded SciPy least squares.
+
+Optimization uses SciPy least_squares (https://docs.scipy.org/doc/scipy/)
+with Jacobians from JAX (https://github.com/jax-ml/jax).
+"""
 import argparse
 import json
 from pathlib import Path

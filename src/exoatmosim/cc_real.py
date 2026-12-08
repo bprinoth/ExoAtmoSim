@@ -1,4 +1,10 @@
-"""Experimental real-night CC, using POSEIDON SYSREM and weighted RV stacking."""
+"""Experimental real-night CC, using POSEIDON SYSREM and weighted RV stacking.
+
+Legacy preparation uses the POSEIDON high-resolution API
+(https://github.com/MartianColonist/POSEIDON) and the existing eccentric fork
+(https://github.com/bprinoth/POSEIDON/tree/feature/eccentric-cc). The RV
+stacking convention is inherited from that fork. SYSREM: Tamuz et al. (2005).
+"""
 from pathlib import Path
 import hashlib
 import json

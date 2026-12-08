@@ -1,4 +1,10 @@
-"""Joint real-night matched filter, conditional on the fitted SYSREM basis."""
+"""Joint real-night matched filter, conditional on the fitted SYSREM basis.
+
+Method credit: SYSREM (Tamuz et al. 2005) and model filtering in Gibson
+et al. (2022). The projection is supplied by the POSEIDON high-resolution
+API (https://github.com/MartianColonist/POSEIDON); this module constructs
+the local weighted matched filter conditional on that projection.
+"""
 from pathlib import Path
 import json
 import numpy as np
