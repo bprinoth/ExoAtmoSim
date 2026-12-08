@@ -93,7 +93,7 @@ def template_vacuum(path):
     return vac/1000, depth-np.median(depth)
 
 
-def run_real(config, *, night, seed=42, sysrem=5, species=(), prepare_only=False, cc_only=False, overwrite=False):
+def run_real(config, *, night, seed=42, sysrem=5, species=(), prepare_only=False, cc_only=False, overwrite=False, observation_root=None):
     from datetime import date
     from .config import Config
     from .workflow import _locations
@@ -112,7 +112,7 @@ def run_real(config, *, night, seed=42, sysrem=5, species=(), prepare_only=False
     import inspect
     if not {'dp','V_bary'} <= (set(inspect.signature(cross_correlate).parameters)|set(inspect.signature(prepare_high_res_data).parameters)):
         raise RuntimeError('Expected the eccentric POSEIDON fork with V_bary preparation support')
-    obs = config.parent/'observations'/night
+    obs = (Path(observation_root) if observation_root is not None else config.parent/'observations')/night
     paths = sorted(obs.glob('poseidon_raw/order_*.h5'),key=lambda p:int(p.stem.split('_')[-1]))
     if not paths:
         raise FileNotFoundError(f'No POSEIDON raw orders in {obs}')
