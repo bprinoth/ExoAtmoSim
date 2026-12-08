@@ -4,6 +4,12 @@ ExoAtmoSim is a modular Python framework for synthesizing high-resolution exopla
 
 > **Scientific development version.** The current public baseline uses a user-specified constant S/N and should not be treated as a physically calibrated detector, throughput, or noise prediction.
 
+## Credits, citations and third-party material
+
+ExoAtmoSim builds on scientific software, published methods and externally supplied data. See [ATTRIBUTION.md](ATTRIBUTION.md) for source credits, license notices, scientific references and unresolved provenance checks. Third-party material is not relicensed by ExoAtmoSim's MIT license.
+
+In particular, the experimental VIOLA implementation uses instrument assumptions, supplied wavelength sampling and noise equations from the [VIOLA Exposure Time Calculator (viola-etc)](https://github.com/sirinrats/viola-etc). We thank its authors and contributors. The maintainer will clarify redistribution permissions directly with the upstream authors; this acknowledgement does not imply permission or endorsement.
+
 ## Install and discover
 
 ```bash

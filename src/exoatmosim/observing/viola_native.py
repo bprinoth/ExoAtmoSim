@@ -1,5 +1,11 @@
 """Experimental independent VIOLA J/H/K backend: PHOENIX + HDF5 tellurics + ETC-inspired noise.
 
+Instrument assumptions, wavelength sampling and photon/detector-noise equations
+draw on the VIOLA Exposure Time Calculator by its upstream contributors:
+https://github.com/sirinrats/viola-etc (models.py, core/runner.py,
+and observing/sky_io.py). See ATTRIBUTION.md for provenance and the pending
+redistribution-permission review. No upstream endorsement is implied.
+
 Output samples are supplied VIOLA wavelength positions; each reports a
 *resolution-element* electron estimate (lambda/R), even if oversampled.
 Adjacent samples are therefore not statistically independent; noise draws

@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use ExoAtmoSim, please cite this software and the relevant upstream software, methods and data sources listed in ATTRIBUTION.md."
+title: "ExoAtmoSim"
+type: software
+authors:
+  - family-names: Prinoth
+    given-names: Bibiana
+repository-code: "https://github.com/bprinoth/ExoAtmoSim"
+url: "https://github.com/bprinoth/ExoAtmoSim"
+license: MIT
