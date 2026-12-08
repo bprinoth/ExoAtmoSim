@@ -2,6 +2,10 @@
 
 Initial review: 2026-12-08. This is a living record, not a certification of originality or legal clearance. ExoAtmoSim's MIT license applies to its own contributions; third-party material retains its applicable terms. Scientific citation does not substitute for permission to redistribute code or data.
 
+## A personal note from the maintainer
+
+I'm human, and with so many wonderful contributions, tools, papers and resources behind this project, I'm sure I've missed some attributions. Please don't take any omission personally — it is never intentional. If you notice that a credit or citation is missing, feel free to [open an issue](https://github.com/bprinoth/ExoAtmoSim/issues) or [send me a message](https://bprinoth.github.io/). I'll be happy to add it. Giving credit where it is due matters to me, and I appreciate your help in getting it right!
+
 ## Source reuse and packaged resources
 
 | Component | Source and nature of relationship | Status |
