@@ -62,10 +62,15 @@ def run(a):
         audit=json.loads((a.telluric_audit/"audit.json").read_text())
         if audit["config_sha256"]!=digest(config) or not set(a.night)<=set(audit["nights"]):
             raise ValueError("Telluric audit provenance mismatch")
+    if a.stellar_reference is not None:
+        stellar_meta=json.loads((a.stellar_reference/"stellar.json").read_text())
+        if stellar_meta["config_sha256"]!=digest(config) or not set(a.night)<=set(stellar_meta["nights"]):
+            raise ValueError("Stellar reference provenance mismatch")
     a.output.mkdir(parents=True,exist_ok=False)
-    (a.output/"settings.json").write_text(json.dumps(dict(config_sha256=digest(config),template_sha256=digest(template),kp=kp,systemic=systemic,planet_offset=offset,injection=a.injection,mask=mask,pixel_intervals=intervals,telluric_audit=str(a.telluric_audit) if a.telluric_audit else None,min_transmission=a.min_transmission,oot_mask_threshold=a.oot_mask_threshold,continuum_method="weighted exposure constant in none mode; legacy temporal projection otherwise",sysrem=a.sysrem,nights=a.night,step=a.step,rv_limit=a.rv_limit,rest_limit=a.rest_limit,limitations="OOT reference treated as fixed; diagonal noise; descriptive phase CCF is not SYSREM model filtered; exact scan conditional on fitted basis; no RM/CLV correction or calibrated significance"),indent=2))
+    (a.output/"settings.json").write_text(json.dumps(dict(config_sha256=digest(config),template_sha256=digest(template),kp=kp,systemic=systemic,planet_offset=offset,injection=a.injection,mask=mask,pixel_intervals=intervals,stellar_reference=str(a.stellar_reference) if a.stellar_reference else None,stellar_support_only=a.stellar_support_only,telluric_audit=str(a.telluric_audit) if a.telluric_audit else None,min_transmission=a.min_transmission,oot_mask_threshold=a.oot_mask_threshold,continuum_method="weighted exposure constant in none mode; legacy temporal projection otherwise",sysrem=a.sysrem,nights=a.night,step=a.step,rv_limit=a.rv_limit,rest_limit=a.rest_limit,limitations="OOT reference treated as fixed; diagonal noise; descriptive phase CCF is not SYSREM model filtered; exact scan conditional on fitted basis; no RM/CLV correction or calibrated significance"),indent=2))
     combined={}
     quality_masks={}
+    stellar_cache={}
     def plot_map(ax,x,t,Z,track,star,inside,title):
         bound=np.nanpercentile(np.abs(Z),99) if np.isfinite(Z).any() else 1.
         bound=bound or 1.
@@ -156,6 +161,40 @@ def run(a):
                                 keep &= transmission>=a.min_transmission
                         quality_masks[key]=(keep,wl.copy(),scatter,ratio,center)
                     keep,qwl,scatter,ratio,center=quality_masks[key]
+                    if a.stellar_reference is not None:
+                        if key not in stellar_cache:
+                            sp=a.stellar_reference/night/(path.stem+".npz")
+                            if not sp.exists():
+                                stellar_cache[key]=None
+                            else:
+                                with np.load(sp,allow_pickle=False) as q:
+                                    rawpath=original/night/"poseidon_raw"/path.name
+                                    if str(q["raw_sha256"])!=digest(rawpath) or not np.array_equal(q["wavelength_um"],wl) or not np.array_equal(q["bjd_tdb"],d["bjd_tdb"]) or not np.array_equal(q["oot"],~inside):
+                                        raise ValueError("Stellar reference order mismatch")
+                                    for sn,so,sh in zip(q["source_nights"],q["source_orders"],q["source_sha256"]):
+                                        if digest(original/str(sn)/"poseidon_raw"/(str(so)+".h5"))!=str(sh):
+                                            raise ValueError("Stellar reference source changed")
+                                    sr=q["reference"].copy()
+                                    sk=keep&q["keep"].astype(bool)
+                                if sk.sum()<20:
+                                    stellar_cache[key]=None
+                                else:
+                                    if sr.shape!=d["flux"][0].shape or not np.isfinite(sr[:,sk]).all() or np.any(sr[:,sk]<=0):
+                                        raise ValueError("Invalid stellar reference")
+                                    raw=load_order(rawpath)
+                                    scale=np.median(raw["flux"][0][:,sk]/sr[:,sk],axis=1)
+                                    if not np.isfinite(scale).all() or np.any(scale<=0):
+                                        raise ValueError("Invalid original continuum scale")
+                                    stellar_cache[key]=(sk,sr[:,sk]*scale[:,None])
+                        item=stellar_cache[key]
+                        if item is None:
+                            print("Skipping insufficient stellar support:",night,path.stem,flush=True)
+                            continue
+                        keep,reference=item
+                        if not a.stellar_support_only:
+                            # Identical reference and continuum scale for original and injection.
+                            res[:,keep]=d["flux"][0][:,keep]/reference-1
+                            sig[:,keep]=d["sigma"][0][:,keep]/reference
                     quality.append((path.stem,qwl,scatter,ratio,center,keep))
                     if keep.sum()<20: continue
                     wl=wl[keep]; res=res[:,keep]; sig=sig[:,keep]

@@ -80,6 +80,8 @@ def main(argv=None):
     p.add_argument("--oot-mask-threshold",type=float,help="Optional robust OOT variability threshold relative to measured sigma; derive mask only from original data")
     p.add_argument("--telluric-audit",type=Path,help="Directory from cc_telluric_audit")
     p.add_argument("--min-transmission",type=float,help="Minimum transmission across all exposures")
+    p.add_argument("--stellar-reference",type=Path,help="Directory from cc_stellar")
+    p.add_argument("--stellar-support-only",action="store_true",help="Keep identical stellar support but use topocentric OOT normalization")
     p.add_argument("--rv-limit",type=float,default=100.)
     p.add_argument("--rest-limit",type=float,default=30.)
     p.add_argument("--step",type=float,default=.5)
@@ -104,6 +106,10 @@ def main(argv=None):
         p.error("Supply --telluric-audit and --min-transmission together")
     if a.min_transmission is not None and (not np.isfinite(a.min_transmission) or not 0<a.min_transmission<=1):
         p.error("Invalid minimum transmission")
+    if a.stellar_support_only and a.stellar_reference is None:
+        p.error("--stellar-support-only requires --stellar-reference")
+    if a.stellar_reference is not None and a.sysrem!=["none"]:
+        p.error("Stellar reference currently requires --sysrem none")
     from .cc_trail_run import run
     return run(a)
 
