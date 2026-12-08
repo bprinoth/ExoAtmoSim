@@ -53,7 +53,8 @@ def statistic(A,B):
 
 def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_only=False, overwrite=False,
               kp_halfwidth=None, offset_halfwidth=None, step=None, grid='survey',
-              kp_center=None, offset_center=0., order_mask=None, refresh_prepared=False):
+              kp_center=None, offset_center=0., order_mask=None, refresh_prepared=False,
+              engine='reference', threads=None):
     from .workflow import _locations
     from .config import Config
     from .cc import expected_planet_kp
@@ -70,6 +71,16 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
     cfg = Config.from_file(config)
     expected = expected_planet_kp(config)
     systemic = cfg.get_float('vsys'); ecc=cfg.get_float('ecc'); omega=np.deg2rad(cfg.get_float('omega'))
+    if engine not in ('reference','numba'): raise ValueError('Unknown CC engine')
+    if engine == 'numba':
+        from .cc_fast import order_ab_fast
+        from numba import set_num_threads, get_num_threads
+        if threads is not None: set_num_threads(threads)
+        calculate = order_ab_fast
+        print(f'[joint] Numba threads: {get_num_threads()}', flush=True)
+    else:
+        if threads is not None: raise ValueError('threads requires numba engine')
+        calculate = order_ab
     from .cc_grid import make_grid, load_mask
     kp, offsets, grid_id, grid_spec = make_grid(expected, grid, kp_halfwidth,
                                                offset_halfwidth, step, kp_center, offset_center)
@@ -131,7 +142,7 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
                 if wl.min()/(1+corners.max()/C)<wave[0] or wl.max()/(1+corners.min()/C)>wave[-1]:
                     print(f'[joint] skipping {night}/{name}: insufficient template coverage'); continue
                 print(f'[joint] {molecule} {night} {name}',flush=True)
-                a,b=order_ab(wave,depth,wl,residual,sigma,basis,phi,berv,weight,ecc,omega,systemic,kp,offsets)
+                a,b=calculate(wave,depth,wl,residual,sigma,basis,phi,berv,weight,ecc,omega,systemic,kp,offsets)
                 A+=a; B+=b; used[night].append(name)
                 order_out=target/'orders'/night
                 order_out.mkdir(parents=True,exist_ok=True)
@@ -156,7 +167,7 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
             ax.axvline(0,color='k',ls=':'); ax.axhline(expected,color='k',ls=':'); ax.set(title=n,xlabel='Residual Vsys (km/s)',ylabel='Kp (km/s)')
         fig.colorbar(im,ax=axes.ravel().tolist(),label='Nominal matched-filter Z (not calibrated significance)')
         fig.savefig(target/'joint.png',dpi=180); plt.close(fig)
-        (target/'joint.json').write_text(json.dumps(dict(nights=nights,seed=seed,sysrem=sysrem,template_sha256=digest(template),config_sha256=digest(config),used_orders=used,method='fixed SYSREM temporal basis, per-pixel whitened projection of data and model; geometric absolute transit weights; common amplitude',limitations='diagonal noise, fitted basis treated as fixed, midpoint RV, no instrumental convolution added here; injection calibration required',kp_expected=expected,systemic_kms=systemic,grid_id=grid_id,grid=grid_spec,mask_id=mask_id,order_mask=mask_spec,excluded_orders=sorted(excluded),preparation_sha256={n:digest(p/'preparation.json') for n,p,_ in roots}),indent=2))
+        (target/'joint.json').write_text(json.dumps(dict(nights=nights,seed=seed,sysrem=sysrem,template_sha256=digest(template),config_sha256=digest(config),used_orders=used,method='fixed SYSREM temporal basis, per-pixel whitened projection of data and model; geometric absolute transit weights; common amplitude',limitations='diagonal noise, fitted basis treated as fixed, midpoint RV, no instrumental convolution added here; injection calibration required',kp_expected=expected,systemic_kms=systemic,engine=engine,threads=threads,grid_id=grid_id,grid=grid_spec,mask_id=mask_id,order_mask=mask_spec,excluded_orders=sorted(excluded),preparation_sha256={n:digest(p/'preparation.json') for n,p,_ in roots}),indent=2))
         if final_target.exists():
             if not overwrite: raise FileExistsError(final_target)
             # Keep the prior complete run rather than deleting it.
