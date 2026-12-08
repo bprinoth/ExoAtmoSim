@@ -1,5 +1,14 @@
 # ExoAtmoSim
 
+> [!WARNING]
+> **UNDER HEAVY DEVELOPMENT — PLEASE GET IN TOUCH BEFORE USING**
+>
+> ExoAtmoSim is an active scientific development project, not a validated or production-ready research tool. Much of the implementation is still experimental, involving substantial trial and error. Methods, interfaces, assumptions and results may change as development progresses.
+>
+> I strongly discourage using this software for scientific analyses, publications or quantitative predictions without contacting me first. I'm very happy to discuss your intended use, explain the current limitations and explore potential collaborations.
+>
+> Citations and third-party attributions may still be incomplete, and I am actively working on them. If you notice a missing credit, please don't take it personally — feel free to [send me a message](https://bprinoth.github.io/) or [open an issue](https://github.com/bprinoth/ExoAtmoSim/issues), and I'll happily add it. See [ATTRIBUTION.md](ATTRIBUTION.md) for the current provenance record.
+
 ExoAtmoSim is a modular Python framework for synthesizing high-resolution exoplanet transmission observations. Its current demonstrator runs **NASA Exoplanet Archive → FastChem → POSEIDON → PHOENIX → stellar/planetary velocities → instrument-sampled, constant-S/N time-series spectra**.
 
 > **Scientific development version.** The current public baseline uses a user-specified constant S/N and should not be treated as a physically calibrated detector, throughput, or noise prediction.
