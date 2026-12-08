@@ -59,8 +59,9 @@ def run(a):
         if {f"{n}/{p.stem}" for n in a.night for p in (root/n/"poseidon_raw").glob("order_*.h5")}!=available:
             raise ValueError("Dataset order sets differ")
     a.output.mkdir(parents=True,exist_ok=False)
-    (a.output/"settings.json").write_text(json.dumps(dict(config_sha256=digest(config),template_sha256=digest(template),kp=kp,systemic=systemic,planet_offset=offset,injection=a.injection,mask=mask,pixel_intervals=intervals,sysrem=a.sysrem,nights=a.night,step=a.step,rv_limit=a.rv_limit,rest_limit=a.rest_limit,limitations="OOT reference treated as fixed; diagonal noise; descriptive phase CCF is not SYSREM model filtered; exact scan conditional on fitted basis; no RM/CLV correction or calibrated significance"),indent=2))
+    (a.output/"settings.json").write_text(json.dumps(dict(config_sha256=digest(config),template_sha256=digest(template),kp=kp,systemic=systemic,planet_offset=offset,injection=a.injection,mask=mask,pixel_intervals=intervals,oot_mask_threshold=a.oot_mask_threshold,continuum_method="weighted exposure constant in none mode; legacy temporal projection otherwise",sysrem=a.sysrem,nights=a.night,step=a.step,rv_limit=a.rv_limit,rest_limit=a.rest_limit,limitations="OOT reference treated as fixed; diagonal noise; descriptive phase CCF is not SYSREM model filtered; exact scan conditional on fitted basis; no RM/CLV correction or calibrated significance"),indent=2))
     combined={}
+    quality_masks={}
     def plot_map(ax,x,t,Z,track,star,inside,title):
         bound=np.nanpercentile(np.abs(Z),99) if np.isfinite(Z).any() else 1.
         bound=bound or 1.
@@ -107,6 +108,7 @@ def run(a):
                 A=np.zeros((len(t),len(rv))); B=A.copy()
                 EA=np.zeros_like(dv); EB=EA.copy()
                 used=[]
+                order_profiles=[]; quality=[]
                 for path in paths:
                     if f"{night}/{path.stem}" in excluded: continue
                     d=load_order(path)
@@ -121,7 +123,28 @@ def run(a):
                             res=h["residuals"][0]; sig=h["uncertainties"][0]; basis=h["Bs"][0]
                             if not np.array_equal(wl,h["wl_grid"][0]) or not np.allclose(phi,h["phi"][:],rtol=0,atol=1e-10) or not np.allclose(ref["V_bary"],h["V_bary"][:],rtol=0,atol=1e-9) or not np.allclose(light,h["transit_weight"][:],rtol=0,atol=1e-12):
                                 raise ValueError("Prepared metadata differs")
-                    keep=pixel_keep(wl,intervals)
+                    # Derive quality diagnostics from uninjected OOT spectra only,
+                    # identically for injected and original analyses.
+                    key=(night,path.name)
+                    if key not in quality_masks:
+                        raw=load_order(original/night/"poseidon_raw"/path.name)
+                        if not np.array_equal(raw["wl_grid"][0],wl) or not np.array_equal(raw["bjd_tdb"],ref["bjd_tdb"]):
+                            raise ValueError("Original and trial wavelength/time grids differ")
+                        rr,ss=normalize_oot(raw["flux"][0],raw["sigma"][0],inside)
+                        oo=rr[~inside]; os=ss[~inside]
+                        # Remove one scalar continuum from each OOT exposure before
+                        # measuring wavelength-local variability.
+                        iv=1/os**2
+                        oo=oo-(np.sum(oo*iv,axis=1)/np.sum(iv,axis=1))[:,None]
+                        center=np.median(oo,axis=0)
+                        scatter=1.4826*np.median(np.abs(oo-center),axis=0)
+                        ratio=scatter/np.median(os,axis=0)
+                        keep=pixel_keep(wl,intervals)
+                        if a.oot_mask_threshold is not None:
+                            keep &= ratio<=a.oot_mask_threshold
+                        quality_masks[key]=(keep,wl.copy(),scatter,ratio,center)
+                    keep,qwl,scatter,ratio,center=quality_masks[key]
+                    quality.append((path.stem,qwl,scatter,ratio,center,keep))
                     if keep.sum()<20: continue
                     wl=wl[keep]; res=res[:,keep]; sig=sig[:,keep]
                     if wl.min()/(1+rv.max()/299792.458)<wave[0] or wl.max()/(1+rv.min()/299792.458)>wave[-1]:
@@ -130,6 +153,7 @@ def run(a):
                     A+=x; B+=y
                     x,y=exact_scan(wave,depth,wl,res,sig,basis,track,weight,dv)
                     EA+=x; EB+=y
+                    order_profiles.append((path.stem,x,y))
                     used.append(path.stem)
                     print(mode,label,night,path.stem,flush=True)
                 if not used or not np.any(EB>0): raise ValueError("No informative orders")
@@ -141,6 +165,31 @@ def run(a):
                 folder.mkdir(parents=True)
                 np.savez_compressed(folder/"trail.npz",rv=rv,dv=dv,bjd_tdb=ref["bjd_tdb"],hours=t,weight=weight,planet=track,star=star,A=A,B=B,planet_A=PA,planet_B=PB,stack_A=SA,stack_B=SB,oot_A=OA,oot_B=OB,exact_A=EA,exact_B=EB)
                 (folder/"orders.json").write_text(json.dumps(used))
+                names=np.array([q[0] for q in order_profiles])
+                aa=np.stack([q[1] for q in order_profiles])
+                bb=np.stack([q[2] for q in order_profiles])
+                np.savez_compressed(folder/"order_profiles.npz",orders=names,dv=dv,A=aa,B=bb)
+                fig,ax=plt.subplots(figsize=(9,max(4,len(names)*.28)),layout="constrained")
+                zz=zstat(aa,bb)
+                bound=np.nanpercentile(np.abs(zz),99) or 1.
+                im=ax.pcolormesh(dv,np.arange(len(names)),zz,shading="auto",cmap="RdBu_r",vmin=-bound,vmax=bound)
+                ax.set(yticks=np.arange(len(names)),yticklabels=names,xlabel="Planet-frame RV (km/s)",title="Per-order exact fixed-orbit profiles")
+                ax.axvline(0,color="k",ls=":")
+                fig.colorbar(im,ax=ax,label="Nominal Z")
+                fig.savefig(folder/"order_profiles.png",dpi=180); plt.close(fig)
+                qdir=folder/"wavelength_quality"
+                qdir.mkdir()
+                for name,qwl,scatter,ratio,center,keep in quality:
+                    np.savez_compressed(qdir/(name+".npz"),wavelength_um=qwl,oot_scatter=scatter,scatter_over_sigma=ratio,oot_center=center,keep=keep)
+                fig,axs=plt.subplots(len(quality),1,figsize=(11,max(3,len(quality)*1.25)),squeeze=False,layout="constrained")
+                for ax,(name,qwl,scatter,ratio,center,keep) in zip(axs[:,0],quality):
+                    ax.plot(qwl,ratio,lw=.6)
+                    ax.scatter(qwl[~keep],ratio[~keep],s=3,c="red")
+                    if a.oot_mask_threshold is not None: ax.axhline(a.oot_mask_threshold,color="gray",ls=":")
+                    ax.set(ylabel=name)
+                axs[-1,0].set_xlabel("Vacuum wavelength (um)")
+                fig.suptitle("Original OOT robust residual scatter / measured sigma; red = masked")
+                fig.savefig(folder/"wavelength_quality.png",dpi=140); plt.close(fig)
                 fig,axs=plt.subplots(1,3,figsize=(15,5),layout="constrained")
                 plot_map(axs[0],rv,t,zstat(A,B),track,star,inside,"Topocentric")
                 axs[0].axvline(0,color="gray",ls="--",label="Telluric")
