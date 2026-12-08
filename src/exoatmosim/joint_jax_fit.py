@@ -72,6 +72,8 @@ def main(argv=None):
     report=dict(success=bool(fit.success),message=fit.message,shared_rv_offset=float(fit.x[0]),training_cost=float(fit.cost),parity=parity,results=results,limitations="Fixed stellar broadening, Gaussian LSF, robust training objective, no calibrated posterior or planet")
     (a.output/"fit.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report,indent=2),flush=True)
+    from .joint_jax_plots import plot_directory
+    plot_directory(a.output)
     return 0 if fit.success else 1
 
 if __name__=="__main__":
