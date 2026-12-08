@@ -1,7 +1,11 @@
 """High-resolution POSEIDON/SYSREM cross-correlation for existing observations.
 
-No observation or template files are modified. POSEIDON and tayph are optional
-runtime dependencies: importing exoatmosim does not import them.
+No observation or template files are modified. POSEIDON is an optional
+runtime dependency. The legacy CCF uses POSEIDON's high-resolution API
+(https://github.com/MartianColonist/POSEIDON); SYSREM: Tamuz et al. (2005).
+Earlier versions used Tayph's wavelength conversion API; the local conversion
+now uses our existing standard-air dispersion helper. The external legacy
+POSEIDON fork may still depend on Tayph until separately cleaned up.
 """
 from __future__ import annotations
 
@@ -164,11 +168,8 @@ def order_arrays(run, index, n_exposures):
         wave = wave[0]
     if wave.ndim != 1 or flux.shape != (n_exposures, len(wave)):
         raise ValueError(f'Order {index}: incompatible wavelength/flux shapes')
-    try:
-        from tayph.operations import airtovac
-    except ImportError as exc:
-        raise ImportError('CC requires tayph for air-to-vacuum conversion') from exc
-    vac = np.asarray(airtovac(wave), float)
+    from .observing.telluric_utils import air_to_vacuum_nm
+    vac = np.asarray(air_to_vacuum_nm(wave), float)
     valid = np.isfinite(vac) & np.all(np.isfinite(flux) & (flux > 0), axis=0)
     if np.count_nonzero(valid) < 20:
         raise ValueError(f'Order {index}: fewer than 20 usable wavelengths ({np.count_nonzero(valid)}/{len(wave)})')
@@ -200,8 +201,8 @@ def _template(path):
     # the underlying POSEIDON model is computed on a vacuum-micron grid.
     # The observed-order wavelengths are already air->vacuum converted by
     # order_arrays(); make the templates use the very same conversion.
-    from tayph.operations import airtovac
-    vacuum_um = np.asarray(airtovac(wave * 1000.), float) / 1000.
+    from .observing.telluric_utils import air_to_vacuum_nm
+    vacuum_um = np.asarray(air_to_vacuum_nm(wave * 1000.), float) / 1000.
     if not np.isfinite(vacuum_um).all() or np.any(np.diff(vacuum_um) <= 0):
         raise ValueError(f'Invalid vacuum-converted species template: {path}')
     return vacuum_um, depth - np.median(depth)
