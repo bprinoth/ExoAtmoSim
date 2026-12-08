@@ -14,12 +14,15 @@ def pixel_model(x,high,edges,R,shift):
     if mapped.min()<x[0] or mapped.max()>x[-1]: raise ValueError("Insufficient optical-depth padding")
     return np.diff(np.interp(mapped,x,integral))/np.diff(mapped)
 
-def fit_pixels(wave,tau,stellar,edges,y,sigma,train,airmass,columns,free,R0,shift0,degree=3):
+def fit_pixels(wave,tau,stellar,edges,y,sigma,train,airmass,columns,free,R0,shift0,degree=3,resolution_bounds=(50000.,150000.)):
     from scipy.optimize import least_squares
     x=np.log(wave)
     if not np.allclose(np.diff(x),np.diff(x).mean(),rtol=1e-5,atol=1e-12): raise ValueError("Nonuniform log grid")
     if edges.min()-5/C-6/(50000*2.35482)<x[0] or edges.max()+5/C+6/(50000*2.35482)>x[-1]: raise ValueError("Insufficient library padding")
+    rlo,rhi=np.asarray(resolution_bounds,float)/1e5
+    if not .5<=rlo<rhi<=1.5: raise ValueError("Invalid resolution bounds")
     scale=np.median(y[train])
+    if not np.isfinite(scale) or scale<=0: raise ValueError("Invalid flux scale")
     z=2*((edges[1:]+edges[:-1])/2-edges.min())/(edges.max()-edges.min())-1
     design=np.polynomial.chebyshev.chebvander(z,degree)
     n=len(free)
@@ -28,12 +31,12 @@ def fit_pixels(wave,tau,stellar,edges,y,sigma,train,airmass,columns,free,R0,shif
         T=np.exp(-airmass*(col@tau))
         m=pixel_model(x,stellar*T,edges,p[n]*1e5,p[n+1])
         return m*np.exp(design@p[n+2:])*scale
-    p0=np.r_[np.clip(columns[free],.001,29.99),np.clip(R0/1e5,.51,1.49),np.clip(shift0,-4.99,4.99),np.zeros(degree+1)]
-    lower=np.r_[np.zeros(n),.5,-5.,-5.,np.full(degree,-2.)]
-    upper=np.r_[np.full(n,30.),1.5,5.,5.,np.full(degree,2.)]
+    p0=np.r_[np.clip(columns[free],.001,29.99),np.clip(R0/1e5,rlo+1e-6,rhi-1e-6),np.clip(shift0,-4.99,4.99),np.zeros(degree+1)]
+    lower=np.r_[np.zeros(n),rlo,-5.,-5.,np.full(degree,-2.)]
+    upper=np.r_[np.full(n,30.),rhi,5.,5.,np.full(degree,2.)]
     fit=least_squares(lambda p:((model(p)-y)/sigma)[train],p0,bounds=(lower,upper),x_scale="jac",loss="soft_l1",f_scale=3.,max_nfev=100)
     col=columns.copy(); col[free]=fit.x[:n]
-    return model(fit.x),dict(success=bool(fit.success),nfev=fit.nfev,columns=col.tolist(),resolution=float(fit.x[n]*1e5),shift_kms=float(fit.x[n+1]),continuum=fit.x[n+2:].tolist())
+    return model(fit.x),dict(success=bool(fit.success),nfev=fit.nfev,training_cost=float(fit.cost),columns=col.tolist(),resolution=float(fit.x[n]*1e5),shift_kms=float(fit.x[n+1]),continuum=fit.x[n+2:].tolist())
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
@@ -46,9 +49,13 @@ def main(argv=None):
     p.add_argument("--exposures",nargs="+",type=int)
     p.add_argument("--seed",type=int,default=0)
     p.add_argument("--library",type=Path,help="Override missing native optical-depth library path")
+    p.add_argument("--stellar-rv-offset",type=float,default=0.,help="Shared additive stellar RV offset in km/s")
+    p.add_argument("--resolution-bounds",nargs=2,type=float,default=[50000.,150000.])
     p.add_argument("--min-transmission",type=float,default=.4)
     a=p.parse_args(argv)
     if not np.isfinite(a.min_transmission) or not 0<=a.min_transmission<1: p.error("Invalid minimum transmission")
+    if not np.isfinite(a.stellar_rv_offset) or abs(a.stellar_rv_offset)>20: p.error("Invalid stellar RV offset")
+    if not 50000<=a.resolution_bounds[0]<a.resolution_bounds[1]<=150000: p.error("Invalid resolution bounds")
     from datetime import date
     from .config import Config
     from .cc_real import orbit,template_vacuum,digest
@@ -146,7 +153,7 @@ def main(argv=None):
         columns=np.array([cols.get(n,0.) for n in names])
         free=np.array([j for j,n in enumerate(names) if n in cols and n.startswith("H2O") and np.max(tau[j])>.001],int)
         if not len(free): raise ValueError("No measurable H2O groups")
-        rest=wave/(1+star[i]/C)
+        rest=wave/(1+(star[i]+a.stellar_rv_offset)/C)
         if rest.min()<sw[0] or rest.max()>sw[-1]: raise ValueError("Stellar template does not cover padded optical-depth grid")
         S=np.interp(rest,sw,sf)
         y=raw_order.flux[ix].copy(); sig=raw_order.sigma[ix].copy()
@@ -159,8 +166,8 @@ def main(argv=None):
         hold=good&((np.arange(len(w))//16)%5==0); train=good&~hold
         if train.sum()<100 or hold.sum()<20: raise ValueError("Insufficient native fit/validation pixels")
         y=np.where(good,y,1.); sig=np.where(good,sig,1.)
-        flat,A=fit_pixels(wave,tau,np.ones_like(S),edges,y,sig,train,exposures[i]["airmass"],columns,free,R0,shift0)
-        joint,B=fit_pixels(wave,tau,S,edges,y,sig,train,exposures[i]["airmass"],columns,free,R0,shift0)
+        flat,A=fit_pixels(wave,tau,np.ones_like(S),edges,y,sig,train,exposures[i]["airmass"],columns,free,R0,shift0,resolution_bounds=a.resolution_bounds)
+        joint,B=fit_pixels(wave,tau,S,edges,y,sig,train,exposures[i]["airmass"],columns,free,R0,shift0,resolution_bounds=a.resolution_bounds)
         old=native["model"][ix]
         def rms(m,mask): return float(np.sqrt(np.mean(((m[mask]-y[mask])/sig[mask])**2)))
         result=dict(exposure=i,raw_input=str(rawpath),raw_sha256=digest(rawpath),segment=segment,flat=A,joint=B,flat_train=rms(flat,train),joint_train=rms(joint,train),flat_hold=rms(flat,hold),joint_hold=rms(joint,hold),old_hold=rms(old,hold),train_pixels=int(train.sum()),hold_pixels=int(hold.sum()),library=str(lib),species=list(names))
@@ -174,7 +181,7 @@ def main(argv=None):
         axs[0].legend(); axs[1].legend(); axs[1].set(xlabel="Vacuum wavelength (nm)",ylabel="Residual / sigma")
         fig.savefig(a.output/f"exposure_{i:04d}.png",dpi=150); plt.close(fig)
         print(result,flush=True)
-    (a.output/"fits.json").write_text(json.dumps(dict(config_sha256=digest(config),stellar_sha256=digest(a.stellar_spectrum),results=results,limitations="Fixed synthetic star and predicted RV; Gaussian LSF; continuum outside convolution; OOT only; holdout pixels share original-fit initial values and physical mask; no calibrated significance"),indent=2))
+    (a.output/"fits.json").write_text(json.dumps(dict(config_sha256=digest(config),stellar_sha256=digest(a.stellar_spectrum),stellar_rv_offset=a.stellar_rv_offset,resolution_bounds=a.resolution_bounds,results=results,limitations="Fixed synthetic star and predicted RV plus specified shared offset; Gaussian LSF; continuum outside convolution; OOT only; holdout pixels share original-fit initial values and physical mask; no calibrated significance"),indent=2))
     return 0
 
 if __name__=="__main__":
