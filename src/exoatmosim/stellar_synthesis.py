@@ -10,7 +10,7 @@ import numpy as np
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--linelist",type=Path,required=True,help="VALD Extract Stellar, vacuum Angstrom")
+    p.add_argument("--linelist",type=Path,required=True,help="VALD Extract Stellar, air or vacuum")
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--lo-nm",type=float,required=True)
     p.add_argument("--hi-nm",type=float,required=True)
@@ -36,7 +36,19 @@ def main(argv=None):
     sme.abund=Abund.solar()
     sme.monh=a.monh
     sme.vmic=a.vmic; sme.vmac=a.vmac; sme.vsini=a.vsini
-    sme.linelist=ValdFile(str(a.linelist))
+    vald=ValdFile(str(a.linelist))
+    input_medium=vald.medium
+    if input_medium not in ("air","vac"):
+        raise ValueError("Unknown VALD wavelength medium")
+    before=np.asarray(vald["wlcent"],float).copy()
+    vald.medium="vac"
+    after=np.asarray(vald["wlcent"],float)
+    if vald.medium!="vac" or not len(after) or not np.isfinite(after).all():
+        raise ValueError("Invalid vacuum line list")
+    if input_medium=="air" and not np.all(after>before):
+        raise ValueError("Expected positive air-to-vacuum shift for this infrared line list")
+    print(f"VALD medium: {input_medium} -> {vald.medium}; median wavelength shift: {np.median(after-before):.6f} Angstrom",flush=True)
+    sme.linelist=vald
     sme.atmo.source="marcs2012.sav"
     sme.atmo.method="grid"
     sme.ipres=0.
@@ -54,7 +66,7 @@ def main(argv=None):
     a.output.parent.mkdir(parents=True,exist_ok=True)
     np.savetxt(a.output,np.column_stack([w/10.,flux]),header="vacuum_wavelength_nm normalized_stellar_flux",fmt="%.12g")
     settings=dict(vars(a)); settings["linelist"]=str(a.linelist); settings["output"]=str(a.output)
-    settings.update(pysme_version=version("pysme-astro"),linelist_sha256=hashlib.sha256(a.linelist.read_bytes()).hexdigest(),atmosphere=sme.atmo.source,instrumental_resolution=0,wavelength_medium="vacuum (input VALD list must be vacuum)",flux_kind="continuum normalized disk-integrated LTE synthesis")
+    settings.update(pysme_version=version("pysme-astro"),linelist_sha256=hashlib.sha256(a.linelist.read_bytes()).hexdigest(),atmosphere=sme.atmo.source,instrumental_resolution=0,wavelength_medium="vacuum",vald_input_medium=input_medium,vald_synthesis_medium=vald.medium,median_line_conversion_angstrom=float(np.median(after-before)),flux_kind="continuum normalized disk-integrated LTE synthesis")
     side.write_text(json.dumps(settings,indent=2))
     print(f"Saved {len(w)} samples; flux range {flux.min():.6f}–{flux.max():.6f}: {a.output}")
 
