@@ -3,6 +3,10 @@
 The clean empirical master defines line locations and relative depths only.
 The common profile is reconstructed independently in each exposure, without
 an RM trajectory or measured in-transit RV. OOT profiles are cross-fitted.
+
+Method credit: least-squares deconvolution (LSD), Donati et al. (1997),
+MNRAS 291, 658; see also Kochukhov et al. (2010), A&A 524, A5.
+This native-pixel regularized design is a local implementation of the method.
 """
 import argparse
 import csv
