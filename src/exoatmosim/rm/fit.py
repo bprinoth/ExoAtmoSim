@@ -6,8 +6,9 @@ without uncertainties are fixed, not assigned invented Gaussian errors.
 The RMHirano and light-curve calls use rmfit by Gudmundur Stefansson and
 contributors (https://github.com/gummiks/rmfit); cite Stefansson et al.
 (2022, ApJ 931, L15) and Hirano et al. (2011, ApJ 742, 69). The optional
-atmospheric response is Borsa-inspired; its exact paper reference is pending
-verification. These are method/API credits, not claims of copied code.
+atmospheric response is inspired by the atmospheric RM effect described by
+Borsa et al. (2019), https://doi.org/10.1051/0004-6361/201935718;
+it is not a reproduction of their full model. These are method/API credits, not claims of copied code.
 """
 import argparse
 import csv
