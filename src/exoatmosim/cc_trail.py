@@ -37,12 +37,21 @@ def zstat(A,B):
     return np.divide(A,np.sqrt(B),out=np.full_like(A,np.nan),where=B>0)
 
 def exact_scan(wave,depth,wl,res,sig,basis,track,weight,offsets):
-    """Exact fixed-orbit scan; same projection/continuum as joint CC."""
+    """Exact fixed-orbit scan with per-exposure weighted constant nuisance in none mode.
+
+    For SYSREM modes retain the legacy temporal projection; the two nuisance
+    spaces generally do not commute and are not jointly fitted here.
+    """
     from .cc_joint import project_setup,remove_basis
     Q=None if basis is None else project_setup(sig,basis)
     data=(res/sig).T
+    inv=1/sig.T
+    def center(x):
+        return x-inv*(np.sum(x*inv,axis=0)/np.sum(inv*inv,axis=0))[None,:]
     if Q is not None:
         data=remove_basis(data,Q)
+    else:
+        data=center(data)
     base=np.median(np.interp(wl,wave,depth))
     A=[]; B=[]
     for offset in offsets:
@@ -52,6 +61,8 @@ def exact_scan(wave,depth,wl,res,sig,basis,track,weight,offsets):
         model=(-(np.interp(rest,wave,depth)-base)*weight[:,None]/sig).T
         if Q is not None:
             model=remove_basis(model,Q)
+        else:
+            model=center(model)
         A.append(np.sum(model*data)); B.append(np.sum(model*model))
     return np.array(A),np.array(B)
 
@@ -66,6 +77,7 @@ def main(argv=None):
     p.add_argument("--vsys-offset",type=float,help="Planet-only offset from configured systemic RV")
     p.add_argument("--order-mask",type=Path)
     p.add_argument("--pixel-mask",type=Path,help="JSON list of static [lo,hi] vacuum micron intervals")
+    p.add_argument("--oot-mask-threshold",type=float,help="Optional robust OOT variability threshold relative to measured sigma; derive mask only from original data")
     p.add_argument("--rv-limit",type=float,default=100.)
     p.add_argument("--rest-limit",type=float,default=30.)
     p.add_argument("--step",type=float,default=.5)
@@ -84,6 +96,8 @@ def main(argv=None):
         p.error("Invalid species")
     if a.compare_original and not a.injection:
         p.error("--compare-original requires --injection")
+    if a.oot_mask_threshold is not None and (not np.isfinite(a.oot_mask_threshold) or a.oot_mask_threshold<=0):
+        p.error('Invalid OOT mask threshold')
     from .cc_trail_run import run
     return run(a)
 
