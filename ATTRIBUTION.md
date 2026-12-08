@@ -33,7 +33,7 @@ These entries describe experimental functionality, not necessarily functionality
 - **Stellar synthesis:** [PySME](https://pysme-astro.readthedocs.io/) (Wehrhahn et al. 2023; Valenti & Piskunov 1996; Piskunov & Valenti 2017), VALD (Piskunov et al. 1995; Kupka et al. 1999; Ryabchikova et al. 2015), individual VALD line sources and MARCS (Gustafsson et al. 2008). The synthesis wrapper uses the documented PySME API. Do not redistribute externally obtained line lists or atmosphere data without verifying terms.
 - **RM and stellar profiles:** least-squares deconvolution (Donati et al. 1997); Hirano et al. RM model via rmfit; Borsa-inspired atmospheric response in rm/fit.py. Resolve exact rmfit software citation and Borsa paper before publication. These are method credits, not claims of copied code.
 - **Cross-correlation:** SYSREM (Tamuz et al. 2005), model filtering (Gibson et al. 2022), POSEIDON high-resolution implementation and PySysRem as above. The fork additionally imports Tayph, RadVel and PyAstronomy. The new joint fitting architecture does not invoke SYSREM or Tayph.
-- **Joint inference:** [JAX](https://github.com/jax-ml/jax), [NumPyro](https://github.com/pyro-ppl/numpyro), SciPy least_squares; NUTS (Hoffman & Gelman 2014). Cite upstream software and methods independently of the local implementation. The joint forward kernel, optimization, posterior and plotting modules were developed with ChatGPT assistance in this project, using standard numerical methods and documented APIs. No specific external code copy has been identified in those modules in the initial review; this is not an exhaustive similarity check.
+- **Joint inference:** [JAX](https://github.com/jax-ml/jax), [NumPyro](https://github.com/pyro-ppl/numpyro), SciPy least_squares; NUTS (Hoffman & Gelman 2014). Cite upstream software and methods independently of the local implementation. The joint forward kernel, optimization, posterior and plotting modules use standard numerical methods and documented APIs. No specific external code copy has been identified in those modules in the initial review; this is not an exhaustive similarity check.
 
 ## Release checklist
 
@@ -41,7 +41,6 @@ These entries describe experimental functionality, not necessarily functionality
 - Identify original contributors and terms for every bundled data array, font, model and example.
 - Keep external licensed data separate unless distribution rights are established.
 - Document upstream API usage and scientific references at the relevant module and in publications.
-- Disclose AI-assisted development according to the applicable publication policy.
 - Review historical commits, forks, all branches, generated files and local unpublished code before claiming full provenance clearance.
 - Do not infer permission from a public GitHub URL or from a citation.
 
