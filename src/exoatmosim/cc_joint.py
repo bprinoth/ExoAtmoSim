@@ -52,7 +52,8 @@ def statistic(A,B):
 
 
 def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_only=False, overwrite=False,
-              kp_halfwidth=60., offset_halfwidth=40., step=2.):
+              kp_halfwidth=None, offset_halfwidth=None, step=None, grid='survey',
+              kp_center=None, offset_center=0., order_mask=None, refresh_prepared=False):
     from .workflow import _locations
     from .config import Config
     from .cc import expected_planet_kp
@@ -65,16 +66,15 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
     if not species: raise ValueError('Specify at least one species')
     if len(set(nights))!=len(nights) or len(nights)<2:
         raise ValueError('Specify at least two distinct nights')
-    if not np.isfinite([kp_halfwidth,offset_halfwidth,step]).all() or min(kp_halfwidth,offset_halfwidth,step)<=0:
-        raise ValueError('Invalid joint grid')
     config, model, _ = _locations(config,seed)
     cfg = Config.from_file(config)
     expected = expected_planet_kp(config)
     systemic = cfg.get_float('vsys'); ecc=cfg.get_float('ecc'); omega=np.deg2rad(cfg.get_float('omega'))
-    kp=expected+step*np.arange(-int(kp_halfwidth/step),int(kp_halfwidth/step)+1)
-    offsets=step*np.arange(-int(offset_halfwidth/step),int(offset_halfwidth/step)+1)
-    kp=kp[kp>=0]
-    if len(kp)*len(offsets)>20000: raise ValueError('Joint grid exceeds 20000 trials; increase step or narrow search')
+    from .cc_grid import make_grid, load_mask
+    kp, offsets, grid_id, grid_spec = make_grid(expected, grid, kp_halfwidth,
+                                               offset_halfwidth, step, kp_center, offset_center)
+    nights = sorted(nights)
+    print(f'[joint] {grid_id}: {len(kp)} x {len(offsets)} trials', flush=True)
     roots=[]
     # Reuse the single-night preparation and its provenance validation. In cc-only mode
     # verify inputs directly below rather than invoking the old unfiltered CC.
@@ -83,8 +83,8 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
         if date.fromisoformat(night).isoformat()!=night: raise ValueError('Invalid night')
         prep=config.parent/'observations'/night/'cc'/f'sysrem_{sysrem}'/'prepared'
         if not cc_only:
-            if not prep.exists() or overwrite:
-                run_real(config,night=night,seed=seed,sysrem=sysrem,species=species,prepare_only=True,overwrite=overwrite)
+            if not prep.exists() or refresh_prepared:
+                run_real(config,night=night,seed=seed,sysrem=sysrem,species=species,prepare_only=True,overwrite=refresh_prepared)
         meta=json.loads((prep/'preparation.json').read_text())
         obs=config.parent/'observations'/night
         if any(meta.get(k)!=v for k,v in dict(night=night,seed=seed,sysrem=sysrem,config_sha256=digest(config),obs_times_sha256=digest(obs/'obs_times')).items()):
@@ -92,16 +92,24 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
         raw={p.name:digest(p) for p in (obs/'poseidon_raw').glob('order_*.h5')}
         if raw!=meta['orders']: raise ValueError(f'Raw data changed: {night}')
         roots.append((night,prep,meta))
+    available = [f'{night}/{Path(filename).stem}' for night, prep, meta in roots for filename in meta['orders']]
+    excluded, mask_id, mask_spec = load_mask(order_mask, available)
     if prepare_only: return config.parent/'observations'
     if digest(model/'config')!=digest(config): raise ValueError('Template configuration differs; regenerate templates')
     out=config.parent/'observations'/'cc_joint'/('_'.join(nights))/f'sysrem_{sysrem}'/f'seed_{seed:04d}'
+    out = out / grid_id / mask_id
     for molecule in species:
         if not molecule or molecule in ('.','..') or '/' in molecule or '\\' in molecule: raise ValueError('Invalid molecule')
         template=model/'templates'/f'{molecule}.fits'
         wave,depth=template_vacuum(template)
         target=out/molecule
         if target.exists() and not overwrite: raise FileExistsError(target)
-        target.mkdir(parents=True,exist_ok=True)
+        # Stage a complete result so reruns cannot leave stale order contributions.
+        import tempfile
+        import shutil
+        out.mkdir(parents=True, exist_ok=True)
+        final_target = target
+        target = Path(tempfile.mkdtemp(prefix=f'.{molecule}-', dir=out))
         results=[]; used={}
         for night,prep,meta in roots:
             orbit=np.atleast_1d(np.genfromtxt(prep/'orbit.csv',delimiter=',',names=True))
@@ -111,6 +119,8 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
             A=np.zeros((len(kp),len(offsets))); B=A.copy(); used[night]=[]
             for filename in sorted(meta['orders']):
                 name=Path(filename).stem
+                if f'{night}/{name}' in excluded:
+                    continue
                 with h5py.File(prep/name/'data_processed.hdf5','r') as h:
                     wl=h['wl_grid'][0]; residual=h['residuals'][0]; sigma=h['uncertainties'][0]; basis=h['Bs'][0]
                     if not np.allclose(h['phi'][:],phi,rtol=0,atol=1e-10): raise ValueError('Prepared phase mismatch')
@@ -146,5 +156,11 @@ def run_joint(config, *, nights, seed, sysrem, species, prepare_only=False, cc_o
             ax.axvline(0,color='k',ls=':'); ax.axhline(expected,color='k',ls=':'); ax.set(title=n,xlabel='Residual Vsys (km/s)',ylabel='Kp (km/s)')
         fig.colorbar(im,ax=axes.ravel().tolist(),label='Nominal matched-filter Z (not calibrated significance)')
         fig.savefig(target/'joint.png',dpi=180); plt.close(fig)
-        (target/'joint.json').write_text(json.dumps(dict(nights=nights,seed=seed,sysrem=sysrem,template_sha256=digest(template),config_sha256=digest(config),used_orders=used,method='fixed SYSREM temporal basis, per-pixel whitened projection of data and model; geometric absolute transit weights; common amplitude',limitations='diagonal noise, fitted basis treated as fixed, midpoint RV, no instrumental convolution added here; injection calibration required',kp_expected=expected,systemic_kms=systemic),indent=2))
+        (target/'joint.json').write_text(json.dumps(dict(nights=nights,seed=seed,sysrem=sysrem,template_sha256=digest(template),config_sha256=digest(config),used_orders=used,method='fixed SYSREM temporal basis, per-pixel whitened projection of data and model; geometric absolute transit weights; common amplitude',limitations='diagonal noise, fitted basis treated as fixed, midpoint RV, no instrumental convolution added here; injection calibration required',kp_expected=expected,systemic_kms=systemic,grid_id=grid_id,grid=grid_spec,mask_id=mask_id,order_mask=mask_spec,excluded_orders=sorted(excluded),preparation_sha256={n:digest(p/'preparation.json') for n,p,_ in roots}),indent=2))
+        if final_target.exists():
+            if not overwrite: raise FileExistsError(final_target)
+            # Keep the prior complete run rather than deleting it.
+            from uuid import uuid4
+            final_target.rename(out / ('.backup-'+molecule+'-'+uuid4().hex))
+        target.rename(final_target)
     return out
