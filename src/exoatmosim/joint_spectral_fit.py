@@ -51,6 +51,7 @@ def main(argv=None):
     p.add_argument("--library",type=Path,help="Override missing native optical-depth library path")
     p.add_argument("--stellar-rv-offset",type=float,default=0.,help="Shared additive stellar RV offset in km/s")
     p.add_argument("--resolution-bounds",nargs=2,type=float,default=[50000.,150000.])
+    p.add_argument("--export-jax",action="store_true",help="Export portable numerical inputs and SciPy reference fits")
     p.add_argument("--min-transmission",type=float,default=.4)
     a=p.parse_args(argv)
     if not np.isfinite(a.min_transmission) or not 0<=a.min_transmission<1: p.error("Invalid minimum transmission")
@@ -172,6 +173,11 @@ def main(argv=None):
         def rms(m,mask): return float(np.sqrt(np.mean(((m[mask]-y[mask])/sig[mask])**2)))
         result=dict(exposure=i,raw_input=str(rawpath),raw_sha256=digest(rawpath),segment=segment,flat=A,joint=B,flat_train=rms(flat,train),joint_train=rms(joint,train),flat_hold=rms(flat,hold),joint_hold=rms(joint,hold),old_hold=rms(old,hold),train_pixels=int(train.sum()),hold_pixels=int(hold.sum()),library=str(lib),species=list(names))
         results.append(result)
+        if a.export_jax:
+            scale=np.median(y[train])
+            z=2*((edges[1:]+edges[:-1])/2-edges.min())/(edges.max()-edges.min())-1
+            design=np.polynomial.chebyshev.chebvander(z,3)
+            np.savez_compressed(a.output/f"jax_{i:04d}.npz",x=np.log(wave),tau=tau,stellar_wave=sw,stellar_flux=sf,edges=edges,y=y,sigma=sig,train=train,hold=hold,airmass=exposures[i]["airmass"],columns=np.asarray(B["columns"]),free=free,stellar_rv=star[i],rv_offset=a.stellar_rv_offset,resolution=B["resolution"],shift=B["shift_kms"],design=design,continuum=np.asarray(B["continuum"]),scale=scale,reference=joint,resolution_bounds=a.resolution_bounds,exposure=i)
         np.savez_compressed(a.output/f"exposure_{i:04d}.npz",wavelength_nm=w,flux=y,sigma=sig,train=train,hold=hold,flat=flat,joint=joint,old=old,transmission=tr)
         fig,axs=plt.subplots(2,1,figsize=(14,6),sharex=True,layout="constrained")
         axs[0].plot(w[good],y[good],lw=.6,label="Data")
