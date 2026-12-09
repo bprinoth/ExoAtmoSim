@@ -56,6 +56,10 @@ def load_epoch(folder, model, wave, star, support_wave, support, truth=None):
                  star_native=np.interp(rest,wave,star),
                  planet_delta=float(d["transit_weight"])*(np.interp(p_rest,p_wave,p_flux)-1),
                  sigma_exact=bool(meta["sigma_exact"]),path=str(path))
+        # Only native-pixel arrays are needed for recovery. Do not retain the
+        # large high-resolution optical-depth arrays across all orders.
+        for key in ("x","tau","edges","centers"):
+            d.pop(key,None)
         rows.append(d)
     if not rows: raise ValueError("No transit exports")
     return rows,p_wave,p_flux
