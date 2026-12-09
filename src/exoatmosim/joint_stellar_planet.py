@@ -122,7 +122,7 @@ def objective(rows,star,alpha,L,anchor):
     return val
 
 
-def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
+def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,checkpoint=None):
     """Optimize at fixed alpha; require absolute objective convergence.
 
     The stopping tolerance is in chi-square units, not a fraction of the
@@ -134,7 +134,12 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
     print(f"  alpha={alpha:g}: initial objective {cost:.9f}",flush=True)
     # Levenberg-Marquardt damping is applied to increments only, not
     # to the physical objective. Adapt it using actual/predicted decrease.
-    damping=1e-3
+    damping=1e-3 if state is None else float(state["damping"])
+    if state is not None:
+        hist=list(state["history"])
+        if abs(hist[-1]-cost)>tol:
+            raise ValueError(f"Checkpoint objective mismatch: {hist[-1]} vs {cost}")
+        hist[-1]=cost
     for k in range(iterations):
         oldq=[d["q"].copy() for d in rows]
         accepted=False
@@ -166,13 +171,25 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
             raise RuntimeError("Damped joint step failed; profile not reliable")
         hist.append(v)
         star,cost=trial,v
-        # A tiny heavily damped step alone does not establish convergence.
-        if decrease<tol and predicted<tol and damping<=1e-6:
-            return star,cost,hist,True
+        # Preserve the original convergence criterion.
+        converged=decrease<tol and predicted<tol and damping<=1e-6
         if ratio>.75:
             damping=max(1e-10,damping/5.)
         elif ratio<.25:
             damping*=2.
+        co=np.stack([d["q"][d["n"]:] for d in rows])
+        diag=dict(iteration=len(hist)-1,objective=cost,decrease=decrease,
+                  predicted=predicted,ratio=ratio,damping=damping,
+                  max_increment=float(np.max(np.abs(step))),
+                  stellar_min=float(star.min()),stellar_median=float(np.median(star)),
+                  stellar_max=float(star.max()),continuum_mean=co.mean(axis=0).tolist(),
+                  continuum_std=co.std(axis=0).tolist(),
+                  continuum_max_abs=np.max(np.abs(co),axis=0).tolist())
+        print("  diagnostics",json.dumps(diag),flush=True)
+        if checkpoint is not None:
+            checkpoint(star,rows,hist,damping,converged,diag)
+        if converged:
+            return star,cost,hist,True
     return star,cost,hist,False
 
 
@@ -209,11 +226,24 @@ def main(argv=None):
     p.add_argument("--iterations",type=int,default=25)
     p.add_argument("--tol",type=float,default=.005)
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--resume",action="store_true",help="Resume matching checkpoints in output")
+    p.add_argument("--initial-from",type=Path,help="Previous profile directory; use matching order/alpha spectrum as initialization only")
+    p.add_argument("--warm-start",action="store_true",help="Solve central amplitude first, then neighboring amplitudes from nearest converged point")
     a=p.parse_args(argv)
     alphas=sorted(set(a.alpha_grid))
     if len(alphas)<3 or not np.isfinite(alphas).all() or a.tol<=0 or a.iterations<1: p.error("Invalid profile settings")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
-    a.output.mkdir(parents=True,exist_ok=False)
+    import hashlib
+    run_settings=dict(root=str(a.root.resolve()),sim=str(a.sim.resolve()),planet=a.planet,
+                      seeds=a.seeds,orders=a.orders,stellar_fit_name=a.stellar_fit_name,
+                      control=a.control,noise_seed=a.noise_seed,alpha_grid=alphas,tol=a.tol,
+                      warm_start=a.warm_start,initial_from=str(a.initial_from.resolve()) if a.initial_from else None)
+    if a.resume:
+        if json.loads((a.output/"run_settings.json").read_text())!=run_settings:
+            p.error("Resume settings differ from saved run")
+    else:
+        a.output.mkdir(parents=True,exist_ok=False)
+        (a.output/"run_settings.json").write_text(json.dumps(run_settings,indent=2))
     report=dict(control=a.control,noise_seed=a.noise_seed,alpha_grid=alphas,orders={},limitations="Penalized profile, fixed orbital velocities and masks, diagonal noise, per-order/exposure nuisance. No full Bayesian marginalization. OOT validation pixels excluded. Legacy prebroadened only.")
     for order in a.orders:
         print(f"Loading order {order}",flush=True)
@@ -241,17 +271,72 @@ def main(argv=None):
                     synthetic_control(d,float(manifest["constant_snr"]),a.control,a.noise_seed,seed,order)
                 rows.append(native_row(d,wave,d["mask"])); n_transit+=1
         print(f"Order {order}: {n_oot} OOT + {n_transit} transit exposures, {len(wave)} stellar nodes",flush=True)
-        results=[]
-        # Independent starts at every alpha avoid warm-start profile hysteresis.
+        results={}; finished={}
         q0=[d["q"].copy() for d in rows]
-        for j,alpha in enumerate(alphas):
+        # Fingerprint actual fitted native arrays and stellar regularization;
+        # do not silently resume against modified exports or masks.
+        h=hashlib.sha256()
+        for v in (wave,initial,info,np.array([smooth,anchor])):
+            h.update(np.ascontiguousarray(v).tobytes())
+        for d in rows:
+            h.update(d["path"].encode())
+            for v in (d["S"].data,d["S"].indices,d["S"].indptr,d["X"],d["factor"],d["y"],d["sigma"],d["delta"],d["lo"],d["hi"]):
+                h.update(np.ascontiguousarray(v).tobytes())
+        fingerprint=h.hexdigest()
+        center=0. if a.control.startswith("null") else 1.
+        sequence=sorted(range(len(alphas)),key=lambda j:abs(alphas[j]-center)) if a.warm_start else list(range(len(alphas)))
+        for j in sequence:
+            alpha=alphas[j]
+            stem=f"order_{order}_alpha_{j:03d}"
+            cp=a.output/f"{stem}_checkpoint.npz"
+            state=None; start=initial.copy(); diagnostics=[]
             for d,q in zip(rows,q0): d["q"]=q.copy()
-            star,cost,hist,ok=solve(rows,initial,alpha,smooth,anchor,a.iterations,a.tol)
-            results.append(dict(alpha=alpha,objective=cost,history=hist,converged=ok))
-            np.savez_compressed(a.output/f"order_{order}_alpha_{j:03d}.npz",wavelength_nm=wave,flux=star,alpha=alpha)
+            if cp.exists():
+                if not a.resume: raise FileExistsError(cp)
+                with np.load(cp,allow_pickle=False) as f:
+                    if str(f["fingerprint"])!=fingerprint or float(f["alpha"])!=alpha:
+                        raise ValueError("Checkpoint data mismatch")
+                    start=f["flux"].copy()
+                    packed=f["q"]
+                    offsets=f["offsets"]
+                    for i,d in enumerate(rows):
+                        d["q"]=packed[offsets[i]:offsets[i+1]].copy()
+                    state=dict(history=f["history"].tolist(),damping=float(f["damping"]))
+                    diagnostics=json.loads(str(f["diagnostics"]))
+                    ok=bool(f["converged"])
+                print("Resuming",stem,"after",len(state["history"])-1,"iterations",flush=True)
+            elif a.warm_start and finished:
+                nearest=min(finished,key=lambda k:abs(alphas[k]-alpha))
+                start,qs=finished[nearest]
+                start=start.copy()
+                for d,q in zip(rows,qs): d["q"]=q.copy()
+                print("Warm start from alpha",alphas[nearest],flush=True)
+            elif a.initial_from:
+                for old in sorted(a.initial_from.glob(f"order_{order}_alpha_*.npz")):
+                    with np.load(old,allow_pickle=False) as f:
+                        if float(f["alpha"])==alpha:
+                            if not np.array_equal(f["wavelength_nm"],wave): raise ValueError("Initial spectrum grid mismatch")
+                            start=f["flux"].copy()
+                            print("Initializing from",old,flush=True)
+                            break
+            def save_checkpoint(star,rows,hist,damping,ok,diag):
+                diagnostics.append(diag)
+                tmp=cp.with_suffix(".tmp.npz")
+                np.savez_compressed(tmp,flux=star,alpha=alpha,fingerprint=fingerprint,
+                    q=np.concatenate([d["q"] for d in rows]),
+                    offsets=np.r_[0,np.cumsum([len(d["q"]) for d in rows])],
+                    history=hist,damping=damping,converged=ok,diagnostics=json.dumps(diagnostics))
+                tmp.replace(cp)
+            if state is not None and ok:
+                star,cost,hist=start,state["history"][-1],state["history"]
+            else:
+                star,cost,hist,ok=solve(rows,start,alpha,smooth,anchor,a.iterations,a.tol,state=state,checkpoint=save_checkpoint)
+            if ok: finished[j]=(star.copy(),[d["q"].copy() for d in rows])
+            results[j]=dict(alpha=alpha,objective=cost,history=hist,converged=ok,diagnostics=diagnostics)
+            np.savez_compressed(a.output/f"{stem}.npz",wavelength_nm=wave,flux=star,alpha=alpha)
             print("order",order,"alpha",alpha,"objective",cost,"converged",ok,flush=True)
-        report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,profile=results)
-        (a.output/"joint_profile.json").write_text(json.dumps(report,indent=2))
+            report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,profile=[results[k] for k in sorted(results)])
+            (a.output/"joint_profile.json").write_text(json.dumps(report,indent=2))
     total=np.sum([[r["objective"] for r in v["profile"]] for v in report["orders"].values()],axis=0)
     rel=total-total.min()
     report["combined"]=dict(alpha_grid=alphas,objective=total.tolist(),delta_objective=rel.tolist(),grid_best=float(alphas[int(np.argmin(total))]),all_converged=all(r["converged"] for v in report["orders"].values() for r in v["profile"]))
