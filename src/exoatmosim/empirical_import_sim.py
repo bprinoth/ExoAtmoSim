@@ -18,6 +18,7 @@ from .empirical_export import masks
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("run",type=Path,help="Existing simulation seed directory")
+    p.add_argument("--in-transit",action="store_true",help="Export only positive transit weights for planet recovery; rejected by OOT trainer")
     p.add_argument("--order",type=int,required=True)
     p.add_argument("--output",type=Path,required=True)
     library=p.add_mutually_exclusive_group()
@@ -82,7 +83,12 @@ def main(argv=None):
     if np.any(~np.isfinite(am)) or np.any(am<1): raise ValueError("Invalid airmass")
     oot=np.flatnonzero(rv["transit_weight"]==0)
     if len(oot)<2: raise ValueError("Need at least two fully OOT exposures")
-    ids=oot
+    ids=np.flatnonzero(rv["transit_weight"]>0) if a.in_transit else oot
+    if a.in_transit and (a.validation_count!=0 or sampling!="prebroadened"):
+        p.error("In-transit export requires --validation-count 0 and legacy prebroadened sampling")
+    if a.in_transit and ("rvplanet_observer_kms" not in rv.dtype.names or not np.isfinite(rv["rvplanet_observer_kms"]).all()):
+        raise ValueError("Missing actual planet RVs")
+    if not len(ids): raise ValueError("No selected exposures")
     if a.max_exposures and len(ids)>a.max_exposures:
         ids=ids[np.linspace(0,len(ids)-1,a.max_exposures,dtype=int)]
     if not 0<=a.validation_count<len(ids): p.error("Invalid validation count")
@@ -169,11 +175,13 @@ def main(argv=None):
         validation=j>=len(ids)-a.validation_count
         folder=a.output/("validation" if validation else "train") if a.validation_count else a.output
         folder.mkdir(exist_ok=True)
-        meta=dict(oot_verified=True,night=label,segment=f"order_{a.order}",
+        meta=dict(oot_verified=not a.in_transit,night=label,segment=f"order_{a.order}",
                   setting=str(manifest["instrument"]),source_id=f"{ident}:{i}",
                   sampling=sampling,wavelength_medium="air",centers=centers,
                   species=np.asarray(names if master_tau is not None else ["effective"],dtype=str))
         if a.target: meta["object"]=a.target
+        if a.in_transit:
+            meta.update(planet_rv=rv["rvplanet_observer_kms"][i],transit_weight=rv["transit_weight"][i],mid_jd_utc=rv["mid_jd_utc"][i])
         np.savez_compressed(folder/f"jax_{i:04d}.npz",x=x,tau=tau,edges=edges,y=flux,
             sigma=err,train=train,hold=hold,airmass=am[i],columns=columns,free=free,
             stellar_rv=rv["rvstar_observer_kms"][i],resolution=R,shift=0.,design=design,
@@ -181,7 +189,7 @@ def main(argv=None):
         rows.append(dict(exposure=int(i),validation=bool(validation),rv=float(rv["rvstar_observer_kms"][i]),
                          train=int(train.sum()),hold=int(hold.sum())))
     (a.output/"selection.json").write_text(json.dumps(dict(run=str(run.resolve()),order=a.order,
-        sampling=sampling,wavelength_medium="air",sigma_exact=exact_sigma,grid_file=str(a.grid_file),
+        sampling=sampling,wavelength_medium="air",sigma_exact=exact_sigma,in_transit=a.in_transit,grid_file=str(a.grid_file),
         master_library=str(a.master_library),telluric_backend="master_reference" if master_tau is not None else "transmission_grid",
         master_reference_pwv_mm=reference_pwv,master_reference_pressure_hpa=master_meta["profile"]["pressure_hpa"] if master_tau is not None else None,
         config_sha256=cfg_hash,source_hash=ident,exposures=rows,
