@@ -86,13 +86,20 @@ def load_datasets(folders, validation=False, allow_unverified_oot=False):
                 d = {k:f[k] for k in ("x","tau","edges","y","sigma","train","hold",
                     "airmass","columns","free","stellar_rv","resolution","shift",
                     "design","continuum","scale","exposure")}
-                for key in ("oot_verified","night","segment","source_id","object","setting","sampling","centers"):
+                for key in ("oot_verified","night","segment","source_id","object","setting","sampling","centers","wavelength_medium"):
                     if key in f: d[key]=f[key]
             if "oot_verified" in d and not bool(d["oot_verified"]):
                 raise ValueError(f"{path}: not an OOT exposure")
             if "oot_verified" not in d and not allow_unverified_oot:
                 raise ValueError(f"{path}: no OOT provenance; re-export or explicitly use --allow-unverified-oot")
             d["sampling"]=str(d.get("sampling","integrated"))
+            d["wavelength_medium"]=str(d.get("wavelength_medium","vacuum"))
+            if d["wavelength_medium"] not in ("air","vacuum"):
+                raise ValueError(f"{path}: invalid wavelength medium")
+            if d["sampling"] not in ("integrated","center","prebroadened"):
+                raise ValueError(f"{path}: invalid sampling convention")
+            if d["sampling"]!="integrated" and ("centers" not in d or not np.isfinite(d["centers"]).all()):
+                raise ValueError(f"{path}: missing or nonfinite explicit centers")
             n = len(d["y"])
             for k in ("x","tau","edges","airmass","columns","stellar_rv","resolution",
                       "shift","design","continuum","scale"):
@@ -251,13 +258,15 @@ def save_results(out,data,grid,star,information,history,baseline,args):
     import matplotlib.pyplot as plt
     out.mkdir(parents=True,exist_ok=False)
     wave=np.exp(grid)
-    np.savetxt(out/"stellar_template.dat",np.c_[wave,star],header="vacuum_nm relative_stellar_flux")
+    medium=data[0].get("wavelength_medium","vacuum")
+    np.savetxt(out/"stellar_template.dat",np.c_[wave,star],header=f"{medium}_nm relative_stellar_flux")
     np.savez_compressed(out/"stellar.npz",wavelength_nm=wave,flux=star,
-                        diagonal_information=information)
+                        diagonal_information=information,wavelength_medium=medium,
+                        sampling=data[0].get("sampling","integrated"))
     fig,ax=plt.subplots(2,1,figsize=(13,5),sharex=True,layout="constrained")
     ax[0].plot(wave,star,lw=.8); ax[0].set_ylabel("Relative stellar flux")
     ax[1].plot(wave,information,lw=.8); ax[1].axhline(args.min_information_fraction*information.max(),ls="--",color="0.5")
-    ax[1].set(xlabel="Stellar-rest vacuum nm",ylabel="Diagonal information")
+    ax[1].set(xlabel=f"Stellar-rest {medium} nm",ylabel="Diagonal information")
     fig.savefig(out/"stellar.png",dpi=150); plt.close(fig)
     fig,ax=plt.subplots(figsize=(7,4),layout="constrained")
     ax.semilogy(np.arange(1,len(history)+1),history,marker=".")
@@ -289,7 +298,7 @@ def save_results(out,data,grid,star,information,history,baseline,args):
         ax[0].plot(w[good],p[good],lw=.7,label="Model")
         ax[0].legend(); ax[1].plot(w[good],r[good],lw=.6)
         ax[1].scatter(w[hold],r[hold],s=4,label="Covered holdout")
-        ax[1].legend(); ax[1].set(xlabel="Observed vacuum nm",ylabel="Residual / sigma")
+        ax[1].legend(); ax[1].set(xlabel=f"Observed {medium} nm",ylabel="Residual / sigma")
         fig.savefig(out/f"exposure_{i:04d}.png",dpi=130); plt.close(fig)
     def pooled(validation):
         a=[r for r in rows if r["validation"]==validation and r["hold_rms"] is not None]
@@ -328,7 +337,7 @@ def main(argv=None):
     if len({d["sha256"] for d in data})!=len(data): p.error("Duplicate exposure file content")
     ids=[str(d["source_id"]) for d in data if "source_id" in d]
     if len(set(ids))!=len(ids): p.error("Duplicate physical exposure/segment across training or validation")
-    for key in ("segment","object","setting","sampling"):
+    for key in ("segment","object","setting","sampling","wavelength_medium"):
         if len({str(d[key]) for d in data if key in d})>1: p.error(f"Mixed {key}; fit one target/segment/forward convention at a time")
     grid=prepare(data,a.dv,a.resolution)
     star,information,history,baseline=fit(data,grid,a.iterations,a.smooth,a.anchor,a.fixed_columns)
