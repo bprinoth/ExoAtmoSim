@@ -51,7 +51,9 @@ def load_epoch(folder, model, wave, star, support_wave, support, truth=None):
             mask &= (rest>=truth[0][0]) & (rest<=truth[0][-1])
         if mask.sum()<30: raise ValueError(f"Too few supported pixels: {path}")
         # Legacy injection samples each component directly at detector centers.
-        tau=np.stack([np.interp(observed,np.exp(d["x"]),t) for t in d["tau"]])
+        tau=d["tau_native"] if "tau_native" in d else np.stack([np.interp(observed,np.exp(d["x"]),t) for t in d["tau"]])
+        if tau.shape!=(len(d["columns"]),len(observed)) or not np.isfinite(tau).all() or np.any(tau<0):
+            raise ValueError(f"Invalid native optical depths: {path}")
         d.update(mask=mask,observed=observed,rest=rest,tau_native=tau,
                  star_native=np.interp(rest,wave,star),
                  planet_delta=float(d["transit_weight"])*(np.interp(p_rest,p_wave,p_flux)-1),
