@@ -13,8 +13,8 @@ from scipy.ndimage import gaussian_filter1d
 from .empirical_stellar import C
 
 
-def generate(out, seed=42, snr=200., exposures_per_night=4, mismatch=False):
-    if exposures_per_night<2 or not np.isfinite(snr) or snr<=0:
+def generate(out, seed=42, snr=200., exposures_per_night=4, mismatch=False, validation_per_night=1):
+    if exposures_per_night<2 or not 0<=validation_per_night<exposures_per_night or not np.isfinite(snr) or snr<=0:
         raise ValueError("Invalid synthetic settings")
     out.mkdir(parents=True,exist_ok=False)
     rng=np.random.default_rng(seed)
@@ -39,9 +39,11 @@ def generate(out, seed=42, snr=200., exposures_per_night=4, mismatch=False):
     optical=tau(vfit)
     truth=[]
     for night,rv0 in enumerate((26.,32.,-12.)):
-        folder=out/f"night_{night+1}"
-        folder.mkdir()
+        label=f"night_{night+1}"
         for i in range(exposures_per_night):
+            validation=i>=exposures_per_night-validation_per_night
+            folder=(out/"validation"/label) if validation else out/label
+            folder.mkdir(parents=True,exist_ok=True)
             rv=rv0+.4*(i-(exposures_per_night-1)/2)
             airmass=1.1+.18*i
             cols=np.array([.55+.27*i+.1*night,1.1-.12*i+.05*night])
@@ -78,13 +80,17 @@ def generate(out, seed=42, snr=200., exposures_per_night=4, mismatch=False):
             np.savez_compressed(folder/f"jax_{i:04d}.npz",x=x,tau=optical,edges=edges,
                 y=y,sigma=sigma,train=train,hold=hold,airmass=airmass,columns=np.ones(2),
                 free=np.arange(2),stellar_rv=rv,resolution=R,shift=shift,
-                design=design,continuum=np.zeros(3),scale=1.,exposure=i)
+                design=design,continuum=np.zeros(3),scale=1.,exposure=i,
+                oot_verified=True,night=label,segment="synthetic",object="synthetic_star",
+                setting="synthetic",wavelength_medium="vacuum",
+                source_id=f"synthetic:{seed}:{snr}:{mismatch}:{night}:{i}")
             truth.append(dict(night=night+1,exposure=i,stellar_rv=rv,columns=cols.tolist(),
                               continuum=continuum.tolist(),resolution=R,shift=shift))
     vt=np.linspace(-220,220,8801)
     np.savez_compressed(out/"truth.npz",wavelength_nm=np.exp(ref+vt/C),flux=star(vt))
     (out/"truth.json").write_text(json.dumps(dict(seed=seed,snr=snr,mismatch=mismatch,
-        exposures=truth,notes="All OOT, illustrative velocities, independent fine-grid generation; truth excluded from solver inputs."),indent=2))
+        validation_per_night=validation_per_night,exposures=truth,
+        notes="All OOT, illustrative velocities, independent fine-grid generation; truth excluded from solver inputs."),indent=2))
 
 
 def score(data, result):
@@ -96,17 +102,32 @@ def score(data, result):
     # Overall relative flux/continuum gauge is not fixed by spectra alone.
     norm=np.median(s[good])/np.median(true[good])
     residual=s/norm-true
+    # Smooth continuum gauge is also degenerate with per-exposure continua.
+    # Align a low-order function to truth for scoring ONLY, never for training.
+    z=(np.log(w)-np.log(w).mean())/(np.ptp(np.log(w))/2)
+    coeff=np.polynomial.chebyshev.chebfit(z[good],np.log(s[good]/true[good]),2)
+    aligned=s/np.exp(np.polynomial.chebyshev.chebval(z,coeff))
+    dv=C*np.diff(np.log(w)).mean()
+    width=C/(2.35482*100000.*dv)
+    blurred=gaussian_filter1d(aligned,width,mode="nearest")
+    blurred_truth=gaussian_filter1d(true,width,mode="nearest")
     report=dict(supported_nodes=int(good.sum()),total_nodes=len(w),
         relative_flux_scale=float(norm),truth_rms=float(np.sqrt(np.mean(residual[good]**2))),
-        flat_truth_rms=float(np.sqrt(np.mean((1-true[good])**2))))
+        flat_truth_rms=float(np.sqrt(np.mean((1-true[good])**2))),
+        continuum_alignment_coefficients=coeff.tolist(),
+        continuum_aligned_truth_rms=float(np.sqrt(np.mean((aligned[good]-true[good])**2))),
+        continuum_aligned_R100000_rms=float(np.sqrt(np.mean((blurred[good]-blurred_truth[good])**2))),
+        note="Truth-dependent scalar and degree-2 continuum alignments for diagnostic scoring only; not calibrated intrinsic resolution or stellar uncertainty.")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(2,1,figsize=(13,5),sharex=True,layout="constrained")
     ax[0].plot(w[good],true[good],label="Hidden truth",lw=1)
-    ax[0].plot(w[good],s[good]/norm,label="Recovered (scale aligned)",lw=.8)
+    ax[0].plot(w[good],aligned[good],label="Recovered (continuum aligned for scoring)",lw=.8)
     ax[0].legend(); ax[0].set_ylabel("Relative flux")
-    ax[1].plot(w[good],residual[good],lw=.8)
+    ax[1].plot(w[good],(aligned-true)[good],lw=.8,label="Continuum aligned")
+    ax[1].plot(w[good],(blurred-blurred_truth)[good],lw=.8,label="At R=100,000")
+    ax[1].legend()
     ax[1].set(xlabel="Stellar-rest vacuum nm",ylabel="Recovered - truth")
     fig.savefig(result/"truth_comparison.png",dpi=150); plt.close(fig)
     (result/"truth_score.json").write_text(json.dumps(report,indent=2))
@@ -119,9 +140,10 @@ def main(argv=None):
     g=sub.add_parser("generate"); g.add_argument("--output",required=True,type=Path)
     g.add_argument("--seed",type=int,default=42); g.add_argument("--snr",type=float,default=200.)
     g.add_argument("--exposures-per-night",type=int,default=4); g.add_argument("--mismatch",action="store_true")
+    g.add_argument("--validation-per-night",type=int,default=1)
     s=sub.add_parser("score"); s.add_argument("data",type=Path); s.add_argument("result",type=Path)
     a=p.parse_args(argv)
-    if a.command=="generate": generate(a.output,a.seed,a.snr,a.exposures_per_night,a.mismatch)
+    if a.command=="generate": generate(a.output,a.seed,a.snr,a.exposures_per_night,a.mismatch,a.validation_per_night)
     else: score(a.data,a.result)
     return 0
 
