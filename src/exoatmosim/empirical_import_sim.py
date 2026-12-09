@@ -127,10 +127,10 @@ def main(argv=None):
             from .telluric_correction.optical_depth import read_library
             from .observing.telluric_utils import air_to_vacuum_nm
             vacuum=air_to_vacuum_nm(np.exp(x))
-            wave,names,depth,meta=read_library(a.master_library,vacuum[0],vacuum[-1])
-            if meta.get("master_schema")!=1 or meta.get("medium")!="vacuum" or meta.get("frame")!="topocentric":
+            wave,names,depth,master_meta=read_library(a.master_library,vacuum[0],vacuum[-1])
+            if master_meta.get("master_schema")!=1 or master_meta.get("medium")!="vacuum" or master_meta.get("frame")!="topocentric":
                 raise ValueError("Expected vacuum topocentric master schema 1")
-            reference_pwv=float(meta["reference_pwv_mm"])
+            reference_pwv=float(master_meta["reference_pwv_mm"])
             if not np.isfinite(reference_pwv) or reference_pwv<=0 or not np.isfinite(depth).all() or np.any(depth<0):
                 raise ValueError("Invalid master optical depths or PWV")
             master_tau=np.stack([np.interp(vacuum,wave,row) for row in depth])
@@ -183,7 +183,7 @@ def main(argv=None):
     (a.output/"selection.json").write_text(json.dumps(dict(run=str(run.resolve()),order=a.order,
         sampling=sampling,wavelength_medium="air",sigma_exact=exact_sigma,grid_file=str(a.grid_file),
         master_library=str(a.master_library),telluric_backend="master_reference" if master_tau is not None else "transmission_grid",
-        master_reference_pwv_mm=reference_pwv,master_reference_pressure_hpa=meta["profile"]["pressure_hpa"] if master_tau is not None else None,
+        master_reference_pwv_mm=reference_pwv,master_reference_pressure_hpa=master_meta["profile"]["pressure_hpa"] if master_tau is not None else None,
         config_sha256=cfg_hash,source_hash=ident,exposures=rows,
         limitations="Master mode uses reference dry atmosphere and PWV-scaled water; not a verified match to generating library or pressure profile. No stellar truth used. Legacy prebroadened mode learns the already instrument-broadened stellar profile, not an intrinsic profile. Approximate sigma cannot calibrate recovery."),indent=2))
     print(json.dumps(rows,indent=2))
