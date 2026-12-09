@@ -119,9 +119,13 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
     from scipy.sparse.linalg import lsmr
     star=initial.copy(); L=regularizer(len(star),smooth,anchor)
     cost=objective(rows,star,alpha,L,anchor); hist=[cost]
+    print(f"  alpha={alpha:g}: initial objective {cost:.9f}",flush=True)
     for k in range(iterations):
+        print(f"  iteration {k+1}/{iterations}: linearizing {len(rows)} exposure blocks",flush=True)
         op,r,norm=linearize(rows,star,alpha,L,anchor,False)
-        sol=lsmr(op,-r,atol=1e-8,btol=1e-8,maxiter=max(2000,3*len(star)))
+        print(f"  solving LSMR: {op.shape[0]} rows, {op.shape[1]} columns",flush=True)
+        sol=lsmr(op,-r,atol=1e-8,btol=1e-8,maxiter=max(2000,3*len(star)),show=True)
+        print(f"  LSMR status={sol[1]}, iterations={sol[2]}, normal residual={sol[4]:.6g}",flush=True)
         if sol[1] not in (0,1,2,4,5): raise RuntimeError(f"Joint LSMR status {sol[1]}")
         step=sol[0]/norm
         oldq=[d["q"].copy() for d in rows]
@@ -135,6 +139,7 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
         if not accepted:
             for d,q in zip(rows,oldq): d["q"]=q
             raise RuntimeError("Joint stellar line search failed; profile not reliable")
+        print(f"  accepted step={frac:g}, objective={v:.9f}, decrease={cost-v:.6g}",flush=True)
         hist.append(v)
         change=cost-v; star,cost=trial,v
         if abs(change)<tol: return star,cost,hist,True
@@ -181,6 +186,7 @@ def main(argv=None):
     a.output.mkdir(parents=True,exist_ok=False)
     report=dict(control=a.control,noise_seed=a.noise_seed,alpha_grid=alphas,orders={},limitations="Penalized profile, fixed orbital velocities and masks, diagonal noise, per-order/exposure nuisance. No full Bayesian marginalization. OOT validation pixels excluded. Legacy prebroadened only.")
     for order in a.orders:
+        print(f"Loading order {order}",flush=True)
         folder=a.root/f"order_{order}"; fitdir=folder/a.stellar_fit_name
         settings=json.loads((fitdir/"fit.json").read_text())["settings"]
         with np.load(fitdir/"stellar.npz",allow_pickle=False) as f:
@@ -191,10 +197,12 @@ def main(argv=None):
         rows=[]; n_oot=0; n_transit=0
         for seed in a.seeds:
             run=a.sim/f"seed_{seed:04d}"; tag=f"seed_{seed:04d}"
+            print(f"  loading OOT {tag}",flush=True)
             oot=load_oot(folder/f"oot_{tag}",wave); rows.extend(oot); n_oot+=len(oot)
             transit=folder/f"transit_{tag}"
             meta=json.loads((transit/"selection.json").read_text())
             if Path(meta["run"]).resolve()!=run.resolve() or int(meta["order"])!=order or not meta["sigma_exact"]: raise ValueError("Transit provenance mismatch")
+            print(f"  loading transit {tag}",flush=True)
             ds,_,_=load_epoch(transit,run/f"{a.planet}.fits",wave,initial,wave,support)
             for d in ds:
                 if a.control!="observed":
@@ -202,6 +210,7 @@ def main(argv=None):
                     if manifest.get("noise_model")!="constant" or manifest.get("observer_frame_stellar_input") is not False: raise ValueError("Unsupported synthetic control")
                     synthetic_control(d,float(manifest["constant_snr"]),a.control,a.noise_seed,seed,order)
                 rows.append(native_row(d,wave,d["mask"])); n_transit+=1
+        print(f"Order {order}: {n_oot} OOT + {n_transit} transit exposures, {len(wave)} stellar nodes",flush=True)
         results=[]
         # Independent starts at every alpha avoid warm-start profile hysteresis.
         q0=[d["q"].copy() for d in rows]
