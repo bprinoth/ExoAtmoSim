@@ -99,7 +99,9 @@ def main(argv=None):
     if exact_sigma:
         sigma=np.asarray(fits.getdata(sigpath),float)
         if sigma.shape!=y.shape: raise ValueError("Sigma shape mismatch")
-        if np.any(~np.isfinite(sigma)) or np.any(sigma<=0): raise ValueError("Invalid saved sigma")
+        invalid_sigma=~np.isfinite(sigma)|(sigma<=0)
+        if invalid_sigma.any():
+            print(f"WARNING: {int(invalid_sigma.sum())}/{sigma.size} pixels in saved order have nonpositive or nonfinite sigma; excluded from all fitting masks, original values preserved.",flush=True)
     elif a.sigma_file is not None:
         raise FileNotFoundError(sigpath)
     elif a.allow_approximate_sigma and manifest.get("noise_model")=="constant":
@@ -193,7 +195,8 @@ def main(argv=None):
             stellar_rv=rv["rvstar_observer_kms"][i],resolution=R,shift=0.,design=design,
             continuum=np.zeros(4),scale=scale,exposure=i,**meta)
         rows.append(dict(exposure=int(i),validation=bool(validation),rv=float(rv["rvstar_observer_kms"][i]),
-                         train=int(train.sum()),hold=int(hold.sum())))
+                         train=int(train.sum()),hold=int(hold.sum()),
+                         invalid_sigma_pixels=int((~np.isfinite(err)|(err<=0)).sum())))
     (a.output/"selection.json").write_text(json.dumps(dict(run=str(run.resolve()),order=a.order,
         sampling=sampling,wavelength_medium="air",sigma_exact=exact_sigma,in_transit=a.in_transit,grid_file=str(a.grid_file),
         master_library=str(a.master_library),telluric_backend="master_reference" if master_tau is not None else "transmission_grid",
