@@ -51,54 +51,63 @@ def nuisance(row,star,alpha):
 
 
 def linearize(rows,star,alpha,L,anchor,fit_alpha):
-    """Schur complement of local nuisance blocks, retaining sparse star rows.
-
-    Project each exposure's whitened residual and Jacobians off its local
-    nuisance tangent space. Active bounds are handled conservatively by
-    treating locally bound parameters as fixed. Full trial steps refit them.
+    """Stack sparse blocks once; right-precondition by the banded unprojected
+    normal matrix. The nuisance projection and least-squares objective are
+    unchanged. Never form the dense projected normal matrix.
     """
+    from scipy.linalg import cholesky_banded
     from scipy.sparse.linalg import LinearOperator
-    n=len(star); blocks=[]; residuals=[]; sizes=[]
+    if fit_alpha:
+        raise ValueError("This solver profiles at fixed amplitude")
+    n=len(star); blocks=[]; qs=[]; residuals=[]
     for row in rows:
         r=nuisance(row,star,alpha)
         X=row["X"]; p=r+row["y"]/row["sigma"]
         coeff=row["factor"]*np.exp(X@row["q"])/row["sigma"]
         A=row["S"].multiply((coeff*(1+alpha*row["delta"]))[:,None]).tocsr()
-        g=coeff*(row["S"]@star)*row["delta"]
         active=(row["q"]-row["lo"]>1e-6)&(row["hi"]-row["q"]>1e-6)
         J=p[:,None]*X[:,active]
         if J.shape[1]:
             U,sv,_=np.linalg.svd(J,full_matrices=False)
             Q=U[:,sv>sv.max()*1e-10]
-        else: Q=np.empty((len(r),0))
-        def proj(v,Q=Q): return v-Q@(Q.T@v)
-        blocks.append((A,proj,g))
-        residuals.append(proj(r)); sizes.append(len(r))
+        else:
+            Q=np.empty((len(r),0))
+        blocks.append(A); qs.append(sparse.csr_matrix(Q))
+        residuals.append(r-Q@(Q.T@r))
+    A=sparse.vstack(blocks,format="csr")
+    AT=A.T.tocsr()
+    Q=sparse.block_diag(qs,format="csr")
+    QT=Q.T.tocsr()
+    LT=L.T.tocsr()
+    H=(AT@A+LT@L).tocsr()
+    # Linear interpolation has two adjacent nodes; D2 regularization
+    # extends the normal matrix to at most two off-diagonals.
+    coo=H.tocoo()
+    if np.any(np.abs(coo.row-coo.col)>2):
+        raise ValueError("Unexpected stellar normal matrix bandwidth")
+    upper=np.zeros((3,n))
+    for k in range(3):
+        upper[2-k,k:]=H.diagonal(k)
+    R=cholesky_banded(upper,lower=False,check_finite=True)
+    RT=np.zeros_like(R)
+    for k in range(3):
+        RT[k,:n-k]=R[2-k,k:]
+    def unscale(v):
+        return solve_banded((0,2),R,v,check_finite=False)
+    def adjoint_scale(v):
+        return solve_banded((2,0),RT,v,check_finite=False)
+    def project(v):
+        return v-Q@(QT@v)
+    m=A.shape[0]
+    def mv(v):
+        x=unscale(v)
+        return np.r_[project(A@x),L@x]
+    def rm(v):
+        return adjoint_scale(AT@project(v[:m])+LT@v[m:])
     target=np.r_[np.zeros(n-2),np.full(n,anchor)]
     residuals.append(L@star-target)
-    sizes.append(L.shape[0]); cuts=np.r_[0,np.cumsum(sizes)]
-    def mv(v):
-        z=[project(A@v[:n]+(g*v[n] if fit_alpha else 0.)) for A,project,g in blocks]
-        return np.concatenate(z+[L@v[:n]])
-    def rm(v):
-        out=np.zeros(n+int(fit_alpha))
-        for i,(A,project,g) in enumerate(blocks):
-            w=project(v[cuts[i]:cuts[i+1]])
-            out[:n]+=A.T@w
-            if fit_alpha: out[n]+=g@w
-        out[:n]+=L.T@v[cuts[-2]:]
-        return out
-    # Positive diagonal preconditioner; unprojected norm is a safe upper bound.
-    diag=np.asarray(L.power(2).sum(axis=0)).ravel()
-    da=0.
-    for A,_,g in blocks:
-        diag+=np.asarray(A.power(2).sum(axis=0)).ravel()
-        da+=g@g
-    norm=np.sqrt(np.r_[diag,da] if fit_alpha else diag)
-    if np.any(norm<=0): raise ValueError("Unidentified direction")
-    op=LinearOperator((int(cuts[-1]),len(norm)),matvec=lambda v:mv(v/norm),
-                      rmatvec=lambda v:rm(v)/norm,dtype=float)
-    return op,np.concatenate(residuals),norm
+    op=LinearOperator((m+L.shape[0],n),matvec=mv,rmatvec=rm,dtype=float)
+    return op,np.concatenate(residuals),unscale
 
 
 def objective(rows,star,alpha,L,anchor):
@@ -122,12 +131,12 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
     print(f"  alpha={alpha:g}: initial objective {cost:.9f}",flush=True)
     for k in range(iterations):
         print(f"  iteration {k+1}/{iterations}: linearizing {len(rows)} exposure blocks",flush=True)
-        op,r,norm=linearize(rows,star,alpha,L,anchor,False)
+        op,r,unscale=linearize(rows,star,alpha,L,anchor,False)
         print(f"  solving LSMR: {op.shape[0]} rows, {op.shape[1]} columns",flush=True)
         sol=lsmr(op,-r,atol=1e-8,btol=1e-8,maxiter=max(2000,3*len(star)),show=True)
         print(f"  LSMR status={sol[1]}, iterations={sol[2]}, normal residual={sol[4]:.6g}",flush=True)
         if sol[1] not in (0,1,2,4,5): raise RuntimeError(f"Joint LSMR status {sol[1]}")
-        step=sol[0]/norm
+        step=unscale(sol[0])
         oldq=[d["q"].copy() for d in rows]
         accepted=False
         for frac in (1.,.5,.25,.125,.0625,.03125,.015625):
