@@ -117,7 +117,7 @@ def load_datasets(folders, validation=False, allow_unverified_oot=False):
                 or float(d["airmass"])<1 or float(d["resolution"])<=0
                 or abs(float(d["stellar_rv"]))>1000 or abs(float(d["shift"]))>20):
                 raise ValueError(f"{path}: invalid model geometry/parameters")
-            if any(d[k].shape!=(n,) for k in ("sigma","train","hold")):
+            if any(d[k].shape!=(n,) for k in ("y","sigma","train","hold")):
                 raise ValueError(f"{path}: invalid pixel shapes")
             for k in ("train","hold"):
                 if d[k].dtype.kind!="b":
@@ -288,6 +288,7 @@ def save_results(out,data,grid,star,information,history,baseline,args):
             stellar_rv=float(d["stellar_rv"]),resolution=float(d["resolution"]),
             shift=float(d["shift"]),columns=d["columns"].tolist(),continuum=d["continuum"].tolist(),
             train_rms=rms(d["train"]&covered),hold_rms=rms(hold),
+            train_rms_all=rms(d["train"]),hold_rms_all=rms(d["hold"]),
             hold_pixels=int(d["hold"].sum()),covered_hold_pixels=int(hold.sum())))
         np.savez_compressed(out/f"exposure_{i:04d}.npz",wavelength_nm=w,flux=d["y"],
             sigma=d["sigma"],prediction=p,train=d["train"],hold=d["hold"],covered=covered,
@@ -303,13 +304,18 @@ def save_results(out,data,grid,star,information,history,baseline,args):
     def pooled(validation):
         a=[r for r in rows if r["validation"]==validation and r["hold_rms"] is not None]
         count=sum(r["covered_hold_pixels"] for r in a)
+        full=[r for r in rows if r["validation"]==validation]
+        total=sum(r["hold_pixels"] for r in full)
         return dict(rms=float(np.sqrt(sum(r["hold_rms"]**2*r["covered_hold_pixels"] for r in a)/count)) if count else None,
-                    covered_pixels=count,total_hold_pixels=sum(r["hold_pixels"] for r in rows if r["validation"]==validation))
+                    rms_all=float(np.sqrt(sum(r["hold_rms_all"]**2*r["hold_pixels"] for r in full)/total)) if total else None,
+                    covered_pixels=count,total_hold_pixels=total)
     report=dict(settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
         initial_objective=baseline,objective=history,iterations=len(history),
         objective_converged=len(history)>1 and abs(history[-2]-history[-1])<=1e-5*max(history[-1],1.),
         training_holdout=pooled(False),validation_holdout=pooled(True),
-        supported_stellar_nodes=int((information>threshold).sum()),total_stellar_nodes=len(grid),results=rows,
+        supported_stellar_nodes=int((information>threshold).sum()),total_stellar_nodes=len(grid),
+        wavelength_medium=medium,sampling=data[0].get("sampling","integrated"),
+        training_stellar_rv_range=[min(r["stellar_rv"] for r in rows if not r["validation"]),max(r["stellar_rv"] for r in rows if not r["validation"])],results=rows,
         limitations="OOT input required; fixed RV, R and wavelength shifts; diagonal noise; regularized relative flux grid, not a posterior; smooth continuum is not uniquely separable from per-exposure continua; diagonal information is sensitivity, not uncertainty; input initial masks/columns can leak information; validation nuisance parameters fitted only on its train pixels; legacy prebroadened inputs cannot recover intrinsic unbroadened profiles.")
     (out/"fit.json").write_text(json.dumps(report,indent=2,default=str))
     print(json.dumps(rows,indent=2),flush=True)
@@ -339,6 +345,7 @@ def main(argv=None):
     if len(set(ids))!=len(ids): p.error("Duplicate physical exposure/segment across training or validation")
     for key in ("segment","object","setting","sampling","wavelength_medium"):
         if len({str(d[key]) for d in data if key in d})>1: p.error(f"Mixed {key}; fit one target/segment/forward convention at a time")
+    if a.resolution is not None and data[0]["sampling"]=="prebroadened": p.error("R is already in the simulated stellar profile in prebroadened mode")
     grid=prepare(data,a.dv,a.resolution)
     star,information,history,baseline=fit(data,grid,a.iterations,a.smooth,a.anchor,a.fixed_columns)
     save_results(a.output,data,grid,star,information,history,baseline,a)
