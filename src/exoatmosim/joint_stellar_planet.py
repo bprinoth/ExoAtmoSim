@@ -50,7 +50,7 @@ def nuisance(row,star,alpha):
     return f.fun
 
 
-def linearize(rows,star,alpha,L,anchor,fit_alpha):
+def linearize(rows,star,alpha,L,anchor,fit_alpha,damping=0.):
     """Stack sparse blocks once; right-precondition by the banded unprojected
     normal matrix. The nuisance projection and least-squares objective are
     unchanged. Never form the dense projected normal matrix.
@@ -80,6 +80,8 @@ def linearize(rows,star,alpha,L,anchor,fit_alpha):
     QT=Q.T.tocsr()
     LT=L.T.tocsr()
     H=(AT@A+LT@L).tocsr()
+    D=sparse.diags(np.sqrt(damping*np.maximum(H.diagonal(),1e-12)),format='csr') if damping>0 else sparse.csr_matrix((0,n))
+    H=H+D.T@D
     # Linear interpolation has two adjacent nodes; D2 regularization
     # extends the normal matrix to at most two off-diagonals.
     coo=H.tocoo()
@@ -101,12 +103,13 @@ def linearize(rows,star,alpha,L,anchor,fit_alpha):
     m=A.shape[0]
     def mv(v):
         x=unscale(v)
-        return np.r_[project(A@x),L@x]
+        return np.r_[project(A@x),L@x,D@x]
     def rm(v):
-        return adjoint_scale(AT@project(v[:m])+LT@v[m:])
+        return adjoint_scale(AT@project(v[:m])+LT@v[m:m+L.shape[0]]+D.T@v[m+L.shape[0]:])
     target=np.r_[np.zeros(n-2),np.full(n,anchor)]
     residuals.append(L@star-target)
-    op=LinearOperator((m+L.shape[0],n),matvec=mv,rmatvec=rm,dtype=float)
+    residuals.append(np.zeros(D.shape[0]))
+    op=LinearOperator((m+L.shape[0]+D.shape[0],n),matvec=mv,rmatvec=rm,dtype=float)
     return op,np.concatenate(residuals),unscale
 
 
@@ -129,29 +132,47 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005):
     star=initial.copy(); L=regularizer(len(star),smooth,anchor)
     cost=objective(rows,star,alpha,L,anchor); hist=[cost]
     print(f"  alpha={alpha:g}: initial objective {cost:.9f}",flush=True)
+    # Levenberg-Marquardt damping is applied to increments only, not
+    # to the physical objective. Adapt it using actual/predicted decrease.
+    damping=1e-3
     for k in range(iterations):
-        print(f"  iteration {k+1}/{iterations}: linearizing {len(rows)} exposure blocks",flush=True)
-        op,r,unscale=linearize(rows,star,alpha,L,anchor,False)
-        print(f"  solving LSMR: {op.shape[0]} rows, {op.shape[1]} columns",flush=True)
-        sol=lsmr(op,-r,atol=1e-8,btol=1e-8,maxiter=max(2000,3*len(star)),show=True)
-        print(f"  LSMR status={sol[1]}, iterations={sol[2]}, normal residual={sol[4]:.6g}",flush=True)
-        if sol[1] not in (0,1,2,4,5): raise RuntimeError(f"Joint LSMR status {sol[1]}")
-        step=unscale(sol[0])
         oldq=[d["q"].copy() for d in rows]
         accepted=False
-        for frac in (1.,.5,.25,.125,.0625,.03125,.015625):
-            trial=np.clip(star+frac*step,.001,2.)
+        for attempt in range(12):
             for d,q in zip(rows,oldq): d["q"]=q.copy()
+            print(f"  iteration {k+1}/{iterations}, damping={damping:.3g}, attempt={attempt+1}",flush=True)
+            op,r,unscale=linearize(rows,star,alpha,L,anchor,False,damping=damping)
+            sol=lsmr(op,-r,atol=1e-8,btol=1e-8,maxiter=max(2000,3*len(star)))
+            if sol[1] not in (0,1,2,4,5): raise RuntimeError(f"Joint LSMR status {sol[1]}")
+            step=unscale(sol[0])
+            print(f"  LSMR iterations={sol[2]}, max physical flux increment={np.max(np.abs(step)):.6g}",flush=True)
+            trial=np.clip(star+step,.001,2.)
+            # If clipping changes the step, the unbounded quadratic prediction
+            # is not trustworthy. Increase damping instead of accepting it.
+            if np.max(np.abs(trial-star-step))>1e-8:
+                damping*=10.
+                continue
+            predicted=float(r@r-np.linalg.norm(r+op@sol[0])**2)
             v=objective(rows,trial,alpha,L,anchor)
-            if v<=cost+1e-7:
-                accepted=True; break
+            decrease=cost-v
+            ratio=decrease/predicted if predicted>0 else -np.inf
+            print(f"  objective={v:.9f}, decrease={decrease:.6g}, predicted={predicted:.6g}, ratio={ratio:.4g}",flush=True)
+            if decrease>=0 and ratio>.1:
+                accepted=True
+                break
+            damping*=10.
         if not accepted:
             for d,q in zip(rows,oldq): d["q"]=q
-            raise RuntimeError("Joint stellar line search failed; profile not reliable")
-        print(f"  accepted step={frac:g}, objective={v:.9f}, decrease={cost-v:.6g}",flush=True)
+            raise RuntimeError("Damped joint step failed; profile not reliable")
         hist.append(v)
-        change=cost-v; star,cost=trial,v
-        if abs(change)<tol: return star,cost,hist,True
+        star,cost=trial,v
+        # A tiny heavily damped step alone does not establish convergence.
+        if decrease<tol and predicted<tol and damping<=1e-6:
+            return star,cost,hist,True
+        if ratio>.75:
+            damping=max(1e-10,damping/5.)
+        elif ratio<.25:
+            damping*=2.
     return star,cost,hist,False
 
 
