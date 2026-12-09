@@ -78,6 +78,7 @@ def main(argv=None):
     p.add_argument("--exposures",nargs="+",type=int)
     p.add_argument("--max-exposures",type=int,default=6,help="Evenly spaced OOT subset, 0=all")
     p.add_argument("--guard-minutes",type=float,default=10.)
+    p.add_argument("--validation-count",type=int,default=0,help="Last N selected exposures withheld from stellar training; output train/ and validation/")
     p.add_argument("--resolution",type=float,default=100000.)
     p.add_argument("--min-transmission",type=float,default=.4)
     p.add_argument("--output",required=True,type=Path)
@@ -126,6 +127,8 @@ def main(argv=None):
         ids=oot[np.linspace(0,len(oot)-1,a.max_exposures,dtype=int)].tolist()
     if not ids or len(set(ids))!=len(ids) or any(i not in oot for i in ids):
         raise ValueError("Select distinct fully OOT exposures: "+str(oot.tolist()))
+    ids=sorted(ids)
+    if not 0<=a.validation_count<len(ids): p.error("Invalid validation count")
     prepared=[]; settings=set(); objects=set()
     for i in ids:
         path=paths[i]; m=metadata(path)
@@ -155,12 +158,18 @@ def main(argv=None):
         if not np.isfinite(scale) or scale<=0: raise ValueError("Invalid raw flux scale")
         z=2*((edges[1:]+edges[:-1])/2-edges[0])/(edges[-1]-edges[0])-1
         design=np.polynomial.chebyshev.chebvander(z,3)
-        np.savez_compressed(a.output/f"jax_{i:04d}.npz",x=x,tau=tau,edges=edges,
+        validation=j>=len(prepared)-a.validation_count
+        folder=a.output/("validation" if validation else "train") if a.validation_count else a.output
+        folder.mkdir(exist_ok=True)
+        raw_sha=hashlib.sha256(path.read_bytes()).hexdigest()
+        np.savez_compressed(folder/f"jax_{i:04d}.npz",x=x,tau=tau,edges=edges,
             y=y,sigma=sigma,train=train,hold=hold,airmass=m["airmass"],columns=columns,
             free=free,stellar_rv=rv[i],resolution=a.resolution,shift=0.,design=design,
             continuum=np.zeros(4),scale=scale,exposure=i,night=a.night,segment=a.segment,
-            oot_verified=True,native_indices=ix,species=np.asarray(names,dtype=str))
-        rows.append(dict(exposure=i,filename=path.name,raw_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            oot_verified=True,native_indices=ix,species=np.asarray(names,dtype=str),
+            source_id=f"{raw_sha}:{a.segment}",object=m["object"],setting=m["setting"],
+            wavelength_medium="vacuum",sampling="integrated")
+        rows.append(dict(exposure=i,filename=path.name,raw_sha256=raw_sha,validation=validation,
             rv=float(rv[i]),airmass=m["airmass"],train=int(train.sum()),hold=int(hold.sum())))
         print(rows[-1],flush=True)
     (a.output/"selection.json").write_text(json.dumps(dict(night=a.night,segment=a.segment,
