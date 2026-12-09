@@ -182,7 +182,13 @@ def main(argv=None):
         if a.target: meta["object"]=a.target
         if a.in_transit:
             meta.update(planet_rv=rv["rvplanet_observer_kms"][i],transit_weight=rv["transit_weight"][i],mid_jd_utc=rv["mid_jd_utc"][i])
-        np.savez_compressed(folder/f"jax_{i:04d}.npz",x=x,tau=tau,edges=edges,y=flux,
+        # Transit recovery uses only native samples in the legacy convention.
+        # Avoid storing the identical fine atmospheric grid in hundreds of
+        # files per order. Keep the original format for OOT stellar training.
+        atmospheric_arrays=dict(x=x,tau=tau)
+        if a.in_transit:
+            atmospheric_arrays=dict(tau_native=np.stack([np.interp(np.exp(centers),np.exp(x),t) for t in tau]))
+        np.savez_compressed(folder/f"jax_{i:04d}.npz",**atmospheric_arrays,edges=edges,y=flux,
             sigma=err,train=train,hold=hold,airmass=am[i],columns=columns,free=free,
             stellar_rv=rv["rvstar_observer_kms"][i],resolution=R,shift=0.,design=design,
             continuum=np.zeros(4),scale=scale,exposure=i,**meta)
