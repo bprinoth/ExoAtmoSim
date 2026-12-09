@@ -106,13 +106,21 @@ def staged_orbital_config(cfg, schedule):
     return staged
 
 
-def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=False, resume_viola_from=None, model_path=None):
+def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=False, resume_viola_from=None, model_path=None, master_library=None):
     from astropy.io import fits
     from exoatmosim.rvtrace import RVTraceEstimator
 
     config_path = Path(config_path).resolve()
     cfg = Config.from_file(config_path)
     instrument = str(cfg.get('instrument', 'CRIRES_K')).upper()
+    if master_library is not None:
+        master_library = Path(master_library).expanduser().resolve()
+        if instrument != 'CRIRES_K':
+            raise ValueError('--master-library currently supports CRIRES_K only')
+        if not cfg.get_bool('tellurics', False):
+            raise ValueError('--master-library requires enabled tellurics')
+        if not master_library.is_file():
+            raise FileNotFoundError(master_library)
     # Validate even when a backend does not immediately use these parameters.
     # In particular, float('nan') is accepted by Config.get_float().
     vsini = cfg.get_float('vsini', 0.)
@@ -358,15 +366,24 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
     else:
         use_snr = float(snr) if snr is not None else cfg.get_float('SNR', 100.0)
     extra = {}
+    telluric_provenance = dict(backend='disabled')
     if cfg.get_bool('tellurics', False):
         from exoatmosim.observing.telluric_grid import grid_transmission, resolve_grid_file
         from exoatmosim.observing.telluric_utils import plot_tellurics
         # Evaluate optical-depth interpolation at the instrument's native air-nm
         # sample wavelengths; no coarse 2000-point telluric sampling.
         telluric_wavelengths = np.unique(np.concatenate(orders))
-        tw, transmission = grid_transmission(
-            schedule, telluric_wavelengths, pwv_mm=np.asarray(conditions['pwv_mm'],float),
-            grid_file=resolve_grid_file(cfg.get('observatory','paranal'), config_path=config_path))
+        if master_library is not None:
+            from exoatmosim.observing.master_transmission import master_transmission
+            tw, transmission, telluric_provenance = master_transmission(
+                master_library, telluric_wavelengths, conditions['airmass'], conditions['pwv_mm'])
+            print('[TELLURICS] Master reference atmosphere; dry columns fixed, PWV-scaled water')
+        else:
+            grid_path = resolve_grid_file(cfg.get('observatory','paranal'), config_path=config_path)
+            tw, transmission = grid_transmission(
+                schedule, telluric_wavelengths, pwv_mm=np.asarray(conditions['pwv_mm'],float),
+                grid_file=grid_path)
+            telluric_provenance = dict(backend='transmission_grid', path=str(grid_path))
         plot_tellurics(tw, transmission, schedule, diagnostic / 'telluric_transmission.png')
         extra = dict(telluric_wavelength_nm=tw, telluric_transmission=transmission)
     if etc_mode:
@@ -394,7 +411,20 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
                               stellar_observer_frame=False, **extra)
     plot_observing_conditions(conditions, diagnostic / 'observing_conditions.png',
                               tellurics_enabled=cfg.get_bool('tellurics', False))
+    if master_library is not None:
+        # Save exact injected uncertainties and independent scoring truth.
+        truth = out / 'truth'
+        planned = [out / f'noise_{i}.fits' for i in range(len(results))] + [truth / 'stellar_prebroadened.npz', truth / 'tellurics.npz']
+        if not overwrite and any(p.exists() for p in planned):
+            raise FileExistsError('Master simulation truth/noise outputs already exist')
     written = write_spectral_orders(results, out, overwrite=overwrite)
+    if master_library is not None:
+        truth.mkdir(exist_ok=True)
+        for i, (_, _, sigma) in enumerate(results):
+            fits.writeto(out / f'noise_{i}.fits', sigma, overwrite=overwrite)
+        np.savez_compressed(truth / 'stellar_prebroadened.npz', wavelength_nm=sw, flux=sf, wavelength_medium='air', resolution=resolution, vsini_kms=vsini)
+        np.savez_compressed(truth / 'tellurics.npz', wavelength_nm=tw, transmission=transmission, wavelength_medium='air')
+
     # Mandatory quick-look diagnostic: verify that an actual order was synthesized.
     import matplotlib
     matplotlib.use('Agg')
@@ -422,6 +452,9 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         'constant_snr': None if etc_mode else use_snr,
         'etc_source': 'andes_etc' if etc_mode else None,
         'observer_frame_stellar_input': False,
+        'telluric_provenance': telluric_provenance,
+        'sampling': 'prebroadened',
+        'exact_sigma_saved': master_library is not None,
     }, indent=2) + '\n')
     print(f'Stellar source: {stellar_source}')
     snr_label = 'ETC-calibrated' if etc_mode else f'{use_snr:g}'
@@ -440,7 +473,8 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--overwrite', action='store_true')
     parser.add_argument('--model-path', type=Path, help='Explicit planetary model FITS (otherwise seed directory)')
+    parser.add_argument('--master-library', type=Path, help='Vacuum optical-depth master (CRIRES_K only; requires tellurics)')
     args = parser.parse_args()
     run(args.config, args.stellar_npz, output=args.output, snr=args.snr,
         seed=args.seed, overwrite=args.overwrite,
-        model_path=args.model_path)
+        model_path=args.model_path, master_library=args.master_library)

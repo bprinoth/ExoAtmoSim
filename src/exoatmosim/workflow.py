@@ -213,7 +213,7 @@ def calculate_template(config: str | Path, *, species: str, seed: int = 42,
 
 
 def simulate_observation(config: str | Path, *, seed: int = 42, snr: float | None = None,
-                         overwrite: bool = False, stellar_npz: str | Path | None = None):
+                         overwrite: bool = False, stellar_npz: str | Path | None = None, master_library: str | Path | None = None):
     """Synthesize noisy orders from an EXISTING seed-scoped planetary FITS.
 
     Missing planetary models are an error: use `spectrum` or `simulate` first.
@@ -227,14 +227,14 @@ def simulate_observation(config: str | Path, *, seed: int = 42, snr: float | Non
     if not instrument.startswith('VIOLA_') and instrument != 'ANDES' and snr is None:
         snr = 100.0
     return observe_run(path, Path(stellar_npz) if stellar_npz else None, output=run_dir,
-                       snr=snr, seed=seed, overwrite=overwrite, model_path=model_path)
+                       snr=snr, seed=seed, overwrite=overwrite, model_path=model_path, master_library=master_library)
 
 
 def simulate(*, planet: str | None = None, config: str | Path | None = None,
              instrument: str = 'CRIRES_K', data_dir: str | Path = 'data',
              site_config: str | Path | None = None, snr: float | None = None, seed: int = 42,
              tellurics: bool | None = None, overwrite: bool = False,
-             fresh: bool = False):
+             fresh: bool = False, master_library: str | Path | None = None):
     """Run the existing end-to-end validated orchestration.
 
     Pass either planet= (NASA-backed config) or config= (existing template).
@@ -244,4 +244,4 @@ def simulate(*, planet: str | None = None, config: str | Path | None = None,
     path = (make_config(planet, instrument=instrument, data_dir=data_dir,
                         site_config=site_config, fresh=fresh) if planet is not None
             else Path(config).resolve())
-    return _simulate(path, snr=snr, seed=seed, overwrite=overwrite, tellurics=tellurics)
+    return _simulate(path, snr=snr, seed=seed, overwrite=overwrite, tellurics=tellurics, master_library=master_library)
