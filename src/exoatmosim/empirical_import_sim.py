@@ -20,7 +20,9 @@ def main(argv=None):
     p.add_argument("run",type=Path,help="Existing simulation seed directory")
     p.add_argument("--order",type=int,required=True)
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--grid-file",type=Path,help="Original air-nm HDF5 telluric transmission grid")
+    library=p.add_mutually_exclusive_group()
+    library.add_argument("--grid-file",type=Path,help="Original air-nm HDF5 telluric transmission grid")
+    library.add_argument("--master-library",type=Path,help="Vacuum molecular optical-depth master; model-mismatch experiment unless generation provenance matches")
     p.add_argument("--rv-csv",type=Path,help="Defaults to diagnostics/rv_kms.csv; must contain the actual simulation RVs and weights")
     p.add_argument("--sigma-file",type=Path,help="Exact per-pixel sigma FITS; defaults to noise_N.fits")
     p.add_argument("--allow-approximate-sigma",action="store_true",help="For legacy constant-SNR outputs without saved sigma, use an approximate per-exposure constant sigma")
@@ -115,11 +117,28 @@ def main(argv=None):
     n=int(np.ceil((hi-lo)/dx))+1
     if n>300000: p.error("Crop to a smaller common interval with --range-nm")
     x=np.linspace(lo,hi,n)
+    master_tau=None; names=None; reference_pwv=None
     if cfg.get_bool("tellurics",False):
-        if a.grid_file is None: p.error("Specify the original HDF5 --grid-file")
+        if a.grid_file is None and a.master_library is None: p.error("Specify --grid-file or --master-library")
         if "pwv_mm" not in conditions.colnames: raise ValueError("Missing simulated PWV")
         water=np.asarray(conditions["pwv_mm"],float)[ids]
-        _,T=grid_transmission(SimpleNamespace(airmass=am[ids]),np.exp(x),pwv_mm=water,grid_file=a.grid_file)
+        if not np.isfinite(water).all() or np.any(water<=0): raise ValueError("Invalid simulated PWV")
+        if a.master_library is not None:
+            from .telluric_correction.optical_depth import read_library
+            from .observing.telluric_utils import air_to_vacuum_nm
+            vacuum=air_to_vacuum_nm(np.exp(x))
+            wave,names,depth,meta=read_library(a.master_library,vacuum[0],vacuum[-1])
+            if meta.get("master_schema")!=1 or meta.get("medium")!="vacuum" or meta.get("frame")!="topocentric":
+                raise ValueError("Expected vacuum topocentric master schema 1")
+            reference_pwv=float(meta["reference_pwv_mm"])
+            if not np.isfinite(reference_pwv) or reference_pwv<=0 or not np.isfinite(depth).all() or np.any(depth<0):
+                raise ValueError("Invalid master optical depths or PWV")
+            master_tau=np.stack([np.interp(vacuum,wave,row) for row in depth])
+            water_mask=np.array([name=="H2O" or name.startswith("H2O_group") for name in names])
+            if not water_mask.any(): raise ValueError("Master has no water components")
+            print("Master library: fixed reference dry atmosphere; water initialized from simulated PWV. Generation provenance not established; treat as model mismatch.",flush=True)
+        else:
+            _,T=grid_transmission(SimpleNamespace(airmass=am[ids]),np.exp(x),pwv_mm=water,grid_file=a.grid_file)
     else:
         T=np.ones((len(ids),len(x)))
     a.output.mkdir(parents=True,exist_ok=False)
@@ -127,11 +146,16 @@ def main(argv=None):
     rows=[]
     label=a.night_label or run.name
     for j,(i,sel,centers,edges) in enumerate(selections):
-        tau=(-np.log(np.clip(T[j].astype(float),1e-10,1.))/am[i])[None,:]
-        columns=np.ones(1)
-        free=np.array([0],int) if a.fit_telluric_scale and np.max(tau)>1e-5 else np.array([],int)
+        if master_tau is not None:
+            tau=master_tau
+            columns=np.ones(len(names)); columns[water_mask]=water[j]/reference_pwv
+            free=np.flatnonzero(water_mask & (tau.max(axis=1)>1e-5)) if a.fit_telluric_scale else np.array([],int)
+        else:
+            tau=(-np.log(np.clip(T[j].astype(float),1e-10,1.))/am[i])[None,:]
+            columns=np.ones(1)
+            free=np.array([0],int) if a.fit_telluric_scale and np.max(tau)>1e-5 else np.array([],int)
         P=pixel_operator(x,edges,R,0.,sampling,centers)
-        tr=P@np.exp(-am[i]*tau[0])
+        tr=P@np.exp(-am[i]*(columns@tau))
         flux=y[i,sel].copy(); good=np.isfinite(flux)
         if exact_sigma: err=sigma[i,sel].copy()
         else: err=np.full(len(flux),1.)
@@ -147,7 +171,8 @@ def main(argv=None):
         folder.mkdir(exist_ok=True)
         meta=dict(oot_verified=True,night=label,segment=f"order_{a.order}",
                   setting=str(manifest["instrument"]),source_id=f"{ident}:{i}",
-                  sampling=sampling,wavelength_medium="air",centers=centers)
+                  sampling=sampling,wavelength_medium="air",centers=centers,
+                  species=np.asarray(names if master_tau is not None else ["effective"],dtype=str))
         if a.target: meta["object"]=a.target
         np.savez_compressed(folder/f"jax_{i:04d}.npz",x=x,tau=tau,edges=edges,y=flux,
             sigma=err,train=train,hold=hold,airmass=am[i],columns=columns,free=free,
@@ -157,8 +182,10 @@ def main(argv=None):
                          train=int(train.sum()),hold=int(hold.sum())))
     (a.output/"selection.json").write_text(json.dumps(dict(run=str(run.resolve()),order=a.order,
         sampling=sampling,wavelength_medium="air",sigma_exact=exact_sigma,grid_file=str(a.grid_file),
+        master_library=str(a.master_library),telluric_backend="master_reference" if master_tau is not None else "transmission_grid",
+        master_reference_pwv_mm=reference_pwv,master_reference_pressure_hpa=meta["profile"]["pressure_hpa"] if master_tau is not None else None,
         config_sha256=cfg_hash,source_hash=ident,exposures=rows,
-        limitations="Known simulated telluric grid/conditions; no stellar truth used. Legacy prebroadened mode learns the already instrument-broadened stellar profile, not an intrinsic profile. Approximate sigma cannot calibrate recovery."),indent=2))
+        limitations="Master mode uses reference dry atmosphere and PWV-scaled water; not a verified match to generating library or pressure profile. No stellar truth used. Legacy prebroadened mode learns the already instrument-broadened stellar profile, not an intrinsic profile. Approximate sigma cannot calibrate recovery."),indent=2))
     print(json.dumps(rows,indent=2))
     return 0
 
