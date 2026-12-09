@@ -69,6 +69,7 @@ def main(argv=None):
     observe.add_argument('--snr', type=float, default=None,
                          help='Constant S/N for non-VIOLA; VIOLA uses ETC-derived electron noise')
     observe.add_argument('--stellar-npz', type=Path)
+    observe.add_argument('--master-library', type=Path, help='Vacuum optical-depth master (CRIRES_K only)')
     observe.add_argument('--overwrite', action='store_true')
     args, remaining = parser.parse_known_args(argv)
     if args.command == 'simulate':
@@ -110,7 +111,7 @@ def main(argv=None):
                                              create_templates=args.create_templates)
     else:
         result = workflow.simulate_observation(args.config, seed=args.seed,
-                snr=args.snr, stellar_npz=args.stellar_npz, overwrite=args.overwrite)
+                snr=args.snr, stellar_npz=args.stellar_npz, overwrite=args.overwrite, master_library=args.master_library)
     print(f'[SUCCESS] {args.command}: {result}')
     return 0
 
