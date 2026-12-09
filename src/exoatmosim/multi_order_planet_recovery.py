@@ -24,6 +24,11 @@ def main(argv=None):
     p.add_argument("--alpha-bounds",nargs=2,type=float,default=(-3.,5.))
     p.add_argument("--fixed-columns",action="store_true")
     p.add_argument("--no-truth",action="store_true")
+    p.add_argument("--control",choices=("observed","noiseless","null","null-noiseless","repeat"),default="observed")
+    p.add_argument("--noise-seed",type=int,default=1001)
+    p.add_argument("--stellar-fit-name",default="stellar_fit")
+    p.add_argument("--leave-one-out",action="store_true")
+    p.add_argument("--skip-trails",action="store_true")
     a=p.parse_args(argv)
     if a.output.exists(): p.error("Output exists")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders/seeds")
@@ -31,7 +36,7 @@ def main(argv=None):
     data=[]; truth_stars=[]; groups={}; templates={}
     for order in a.orders:
         folder=a.root/f"order_{order}"
-        fitdir=folder/"stellar_fit"
+        fitdir=folder/a.stellar_fit_name
         report=json.loads((fitdir/"fit.json").read_text())
         if report["sampling"]!="prebroadened" or report["wavelength_medium"]!="air":
             raise ValueError(f"{fitdir}: require prebroadened air fit")
@@ -50,6 +55,15 @@ def main(argv=None):
             truth=read_star(run/"truth"/"stellar_prebroadened.npz") if not a.no_truth else None
             rows,pw,pf=load_epoch(transit,run/f"{a.planet}.fits",wave,star,sw,support,truth)
             templates[order,seed]=(pw,pf)
+            if a.control!="observed":
+                manifest=json.loads((run/"run_manifest.json").read_text())
+                if manifest.get("noise_model")!="constant" or manifest.get("observer_frame_stellar_input") is not False:
+                    raise ValueError("Controls require legacy constant SNR positive noiseless flux")
+                snr=float(manifest["constant_snr"])
+                if not np.isfinite(snr) or snr<=0: raise ValueError("Invalid SNR")
+                from .planet_validation import synthetic_control
+                for d in rows:
+                    synthetic_control(d,snr,a.control,a.noise_seed,seed,order)
             for d in rows:
                 if str(d["segment"])!=f"order_{order}": raise ValueError("Mixed order")
                 d.update(order=order,seed=seed)
@@ -59,6 +73,7 @@ def main(argv=None):
     if len({str(d["source_id"]) for d in data})!=len(data): raise ValueError("Duplicate physical exposure/order")
     a.output.mkdir(parents=True)
     output=dict(orders=a.orders,seeds=a.seeds,sigma_exact=True,
+        control=a.control,noise_seed=a.noise_seed,stellar_fit_name=a.stellar_fit_name,
         n_exposure_orders=len(data),n_pixels=sum(int(d["mask"].sum()) for d in data),
         limitations="Conditional fixed-star profile; independent nuisance parameters per order/exposure; diagonal exact injected noise; no stellar uncertainty, no independent null injection. Legacy prebroadened model.")
     import matplotlib
@@ -78,6 +93,17 @@ def main(argv=None):
         result,fits=profile(data,stars,a.alpha_bounds,a.fixed_columns)
         output[label]=dict(**result,per_order=order_results)
         print(label,"ALL ORDERS",result["alpha"],result["interval_delta_chi2_1"],flush=True)
+        if a.leave_one_out and len(groups)>1:
+            loo={}
+            for order,indices in groups.items():
+                excluded=set(indices)
+                keep=[i for i in range(len(data)) if i not in excluded]
+                res,_=profile([data[i] for i in keep],[stars[i] for i in keep],a.alpha_bounds,a.fixed_columns)
+                loo[str(order)]=res
+                print(label,"omit order",order,"alpha",res["alpha"],flush=True)
+            output[label]["leave_one_order_out"]=loo
+        (a.output/"recovery.json").write_text(json.dumps(output,indent=2))
+        if a.skip_trails: continue
         # Aggregate matched-filter numerators and information across orders
         # at the same actual exposure time, never average per-order S/N.
         trails={}
