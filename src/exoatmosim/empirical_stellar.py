@@ -208,15 +208,25 @@ def solve_star(data, star, smooth, anchor):
     blocks.append(regularizer(n,smooth,anchor)); rhs.append(np.r_[np.zeros(n-2),np.full(n,anchor)])
     A=sparse.vstack(blocks,format="csr"); b=np.concatenate(rhs)
     # The physical star is nonnegative. Upper bound avoids unsupported spikes.
-    sol=lsmr(A,b,atol=1e-9,btol=1e-9,maxiter=3000)
+    # Right preconditioning: solve for z = column_norm * star. Include
+    # regularization rows in the norm so poorly observed nodes remain stable.
+    # This is a change of coordinates, not a change to the objective or prior.
+    norm=np.sqrt(np.asarray(A.power(2).sum(axis=0)).ravel())
+    if not np.isfinite(norm).all() or np.any(norm<=0):
+        raise ValueError("Invalid stellar design column norms")
+    B=A.multiply(1./norm).tocsr()
+    sol=lsmr(B,b,atol=1e-9,btol=1e-9,maxiter=max(10000,5*n))
     if sol[1] not in (0,1,2,4,5):
-        raise RuntimeError(f"Stellar LSMR did not converge (status {sol[1]})")
-    s=sol[0]
+        raise RuntimeError(f"Preconditioned stellar LSMR failed: status {sol[1]}, iterations {sol[2]}, residual {sol[3]:.6g}, normal residual {sol[4]:.6g}, condition estimate {sol[6]:.6g}")
+    s=sol[0]/norm
+    if not np.isfinite(s).all():
+        raise RuntimeError("Nonfinite stellar solution")
     if s.min()<.001 or s.max()>2.:
-        fit=lsq_linear(A,b,bounds=(.001,2.),tol=1e-7,lsmr_tol="auto",max_iter=200)
+        fit=lsq_linear(B,b,bounds=(.001*norm,2.*norm),tol=1e-7,lsmr_tol=1e-9,
+                       lsmr_maxiter=max(10000,5*n),max_iter=200)
         if not fit.success:
             raise RuntimeError("Bounded stellar solve failed: "+fit.message)
-        s=fit.x
+        s=fit.x/norm
     return s,information
 
 
