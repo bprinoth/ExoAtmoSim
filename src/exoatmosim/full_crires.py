@@ -70,7 +70,7 @@ def resolve_config(config_path: Path | None, *, planet: str | None,
 
 
 def run(config_path: Path, *, snr: float | None = None, seed: int = 42,
-        overwrite: bool = False, tellurics: bool | None = None):
+        overwrite: bool = False, tellurics: bool | None = None, master_library: Path | None = None):
     """Run with an optional seed-only telluric override.
 
     Keep the planet-level NASA template untouched. A temporary sibling config
@@ -79,7 +79,7 @@ def run(config_path: Path, *, snr: float | None = None, seed: int = 42,
     """
     config_path = Path(config_path).resolve()
     if tellurics is None:
-        return _run_pipeline(config_path, snr=snr, seed=seed, overwrite=overwrite)
+        return _run_pipeline(config_path, snr=snr, seed=seed, overwrite=overwrite, master_library=master_library)
 
     cfg = Config.from_file(config_path)
     cfg.set('tellurics', bool(tellurics))
@@ -90,13 +90,13 @@ def run(config_path: Path, *, snr: float | None = None, seed: int = 42,
         effective = Path(temporary)
         cfg.write(effective)
         print(f'[CONFIG] Tellurics override: {bool(tellurics)} (planet template unchanged)')
-        return _run_pipeline(effective, snr=snr, seed=seed, overwrite=overwrite)
+        return _run_pipeline(effective, snr=snr, seed=seed, overwrite=overwrite, master_library=master_library)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
 def _run_pipeline(config_path: Path, *, snr: float | None = None, seed: int = 42,
-                  overwrite: bool = False):
+                  overwrite: bool = False, master_library: Path | None = None):
     import numpy as np
     from exoatmosim.poseidon import TransmissionRun
     from exoatmosim.spectrum_fits import write_spectrum_fits
@@ -107,6 +107,11 @@ def _run_pipeline(config_path: Path, *, snr: float | None = None, seed: int = 42
     instrument = str(cfg.get('instrument', '')).upper()
     if instrument not in ('CRIRES_K', 'ANDES', 'ANDES_K', 'IGRINS_HK', 'IGRINS2_HK', 'SPIROU', 'ESPRESSO', 'VIOLA_J', 'VIOLA_H', 'VIOLA_K', 'VIOLA_VIS'):
         raise ValueError(f'Unsupported full-pipeline instrument: {instrument}')
+    if master_library is not None:
+        master_library = Path(master_library).expanduser().resolve()
+        if instrument != 'CRIRES_K' or not cfg.get_bool('tellurics', False):
+            raise ValueError('--master-library requires CRIRES_K and enabled tellurics')
+        if not master_library.is_file(): raise FileNotFoundError(master_library)
     chemistry = str(cfg.get('chemistry', 'fastchem')).lower()
     if chemistry not in ('fastchem', 'kaltenegger'):
         raise ValueError('Full pipeline requires chemistry fastchem or kaltenegger')
@@ -164,7 +169,7 @@ def _run_pipeline(config_path: Path, *, snr: float | None = None, seed: int = 42
                               config_path=config_path)
     print(f'[5/5] Generating schedule, stellar spectrum and {instrument} exposures')
     written = run_crires(config_path, None, output=mock_path, snr=snr, seed=seed,
-                         overwrite=overwrite, model_path=model_path)
+                         overwrite=overwrite, model_path=model_path, master_library=master_library)
     from exoatmosim.instruments import instrument_resource
     from exoatmosim.instruments import load_instrument_orders
     expected = len(load_instrument_orders(instrument))
@@ -201,6 +206,7 @@ def main(argv=None):
     telluric_group.add_argument('--no-tellurics', dest='tellurics', action='store_false',
                                help='Disable TelFit for this seed, without editing planet config')
     parser.set_defaults(tellurics=None)
+    parser.add_argument('--master-library', type=Path, help='Vacuum optical-depth master (CRIRES_K only)')
     parser.add_argument('--snr', type=float, default=None,
                         help='Constant SNR for non-VIOLA; VIOLA derives ETC noise')
     parser.add_argument('--seed', type=int, default=42)
@@ -222,7 +228,7 @@ def main(argv=None):
                                  refresh_config=args.refresh_config,
                                  data_dir=args.data_dir, fresh=args.fresh, instrument=args.instrument)
     run(config_path, snr=args.snr, seed=args.seed, overwrite=args.overwrite,
-        tellurics=args.tellurics)
+        tellurics=args.tellurics, master_library=args.master_library)
 
 
 if __name__ == '__main__':
