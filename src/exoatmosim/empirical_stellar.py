@@ -32,7 +32,7 @@ def interpolation_matrix(nodes, points):
                              shape=(len(points), len(nodes)))
 
 
-def pixel_operator(x, edges, resolution, shift):
+def pixel_operator(x, edges, resolution, shift, sampling="integrated", centers=None):
     """Gaussian LSF then pixel averaging, matching the local trapezoid convention.
 
     The cumulative trapezoid integral is linearly interpolated at pixel edges.
@@ -41,6 +41,16 @@ def pixel_operator(x, edges, resolution, shift):
     dx = np.diff(x).mean()
     if not np.allclose(np.diff(x), dx, rtol=1e-5, atol=1e-12):
         raise ValueError("Optical-depth grid must be uniformly log spaced")
+    if sampling not in ("integrated","center","prebroadened"):
+        raise ValueError("Unknown sampling convention")
+    if sampling != "integrated":
+        if centers is None or np.asarray(centers).shape!=(len(edges)-1,):
+            raise ValueError("Explicit centers required for sampled spectra")
+        centers=np.asarray(centers)-shift/C
+        if sampling=="prebroadened":
+            # Legacy simulator has already broadened the stellar spectrum;
+            # multiplication by sampled tellurics is its last operation.
+            return interpolation_matrix(np.exp(x),np.exp(centers))
     width = 1/(2.35482*resolution*dx)
     radius = int(np.ceil(5*width))
     mapped = edges-shift/C
@@ -50,6 +60,8 @@ def pixel_operator(x, edges, resolution, shift):
     weights = np.exp(-.5*(k/width)**2)
     weights /= weights.sum()
     G = sparse.diags(weights, k, shape=(len(x), len(x)), format="csr")
+    if sampling=="center":
+        return (interpolation_matrix(np.exp(x),np.exp(centers))@G).tocsr()
     rows, cols, vals = [], [], []
     for i, (a,b) in enumerate(zip(mapped[:-1], mapped[1:])):
         j = np.arange(max(0,np.searchsorted(x,a)-1),
@@ -62,7 +74,7 @@ def pixel_operator(x, edges, resolution, shift):
     return (P@G).tocsr()
 
 
-def load_datasets(folders, validation=False):
+def load_datasets(folders, validation=False, allow_unverified_oot=False):
     data = []
     for folder in folders:
         paths = sorted(Path(folder).glob("jax_*.npz"))
@@ -74,6 +86,13 @@ def load_datasets(folders, validation=False):
                 d = {k:f[k] for k in ("x","tau","edges","y","sigma","train","hold",
                     "airmass","columns","free","stellar_rv","resolution","shift",
                     "design","continuum","scale","exposure")}
+                for key in ("oot_verified","night","segment","source_id","object","setting","sampling","centers"):
+                    if key in f: d[key]=f[key]
+            if "oot_verified" in d and not bool(d["oot_verified"]):
+                raise ValueError(f"{path}: not an OOT exposure")
+            if "oot_verified" not in d and not allow_unverified_oot:
+                raise ValueError(f"{path}: no OOT provenance; re-export or explicitly use --allow-unverified-oot")
+            d["sampling"]=str(d.get("sampling","integrated"))
             n = len(d["y"])
             for k in ("x","tau","edges","airmass","columns","stellar_rv","resolution",
                       "shift","design","continuum","scale"):
@@ -123,7 +142,7 @@ def prepare(data, dv, resolution=None):
         if resolution is not None:
             d["resolution"]=float(resolution)
         d["S"]=interpolation_matrix(np.exp(grid),np.exp(r))
-        d["P"]=pixel_operator(d["x"],d["edges"],float(d["resolution"]),float(d["shift"]))
+        d["P"]=pixel_operator(d["x"],d["edges"],float(d["resolution"]),float(d["shift"]),d.get("sampling","integrated"),d.get("centers"))
         # Flat continuum initial state; never read the supplied stellar template.
         d["continuum"]=np.zeros_like(d["continuum"],dtype=float)
         d["columns"]=np.asarray(d["columns"],float).copy()
@@ -237,20 +256,27 @@ def save_results(out,data,grid,star,information,history,baseline,args):
                         diagonal_information=information)
     fig,ax=plt.subplots(2,1,figsize=(13,5),sharex=True,layout="constrained")
     ax[0].plot(wave,star,lw=.8); ax[0].set_ylabel("Relative stellar flux")
-    ax[1].plot(wave,information,lw=.8); ax[1].set(xlabel="Stellar-rest vacuum nm",ylabel="Diagonal information")
+    ax[1].plot(wave,information,lw=.8); ax[1].axhline(args.min_information_fraction*information.max(),ls="--",color="0.5")
+    ax[1].set(xlabel="Stellar-rest vacuum nm",ylabel="Diagonal information")
     fig.savefig(out/"stellar.png",dpi=150); plt.close(fig)
+    fig,ax=plt.subplots(figsize=(7,4),layout="constrained")
+    ax.semilogy(np.arange(1,len(history)+1),history,marker=".")
+    ax.set(xlabel="Alternating iteration",ylabel="Penalized training objective")
+    fig.savefig(out/"objective.png",dpi=130); plt.close(fig)
     rows=[]
+    threshold=args.min_information_fraction*information.max()
     for i,d in enumerate(data):
-        p=prediction(d,star); w=np.exp((d["edges"][1:]+d["edges"][:-1])/2)
+        p=prediction(d,star); w=np.exp(d.get("centers",(d["edges"][1:]+d["edges"][:-1])/2))
         r=(d["y"]-p)/d["sigma"]
         # Fraction of each pixel's model response from star nodes with training support.
-        A=response(d); support=np.asarray(A@(information>1e-8)).ravel()
+        A=response(d); support=np.asarray(A@(information>threshold)).ravel()
         denom=np.asarray(A.sum(axis=1)).ravel()
         covered=np.divide(support,denom,out=np.zeros_like(support),where=denom>0)>.99
         hold=d["hold"]&covered
         def rms(mask): return float(np.sqrt(np.mean(r[mask]**2))) if mask.any() else None
         rows.append(dict(id=i,path=d["path"],sha256=d["sha256"],exposure=d["exposure"],
-            validation=d["validation"],stellar_rv=float(d["stellar_rv"]),resolution=float(d["resolution"]),
+            validation=d["validation"],night=str(d.get("night",d["folder"])),
+            stellar_rv=float(d["stellar_rv"]),resolution=float(d["resolution"]),
             shift=float(d["shift"]),columns=d["columns"].tolist(),continuum=d["continuum"].tolist(),
             train_rms=rms(d["train"]&covered),hold_rms=rms(hold),
             hold_pixels=int(d["hold"].sum()),covered_hold_pixels=int(hold.sum())))
@@ -265,9 +291,17 @@ def save_results(out,data,grid,star,information,history,baseline,args):
         ax[1].scatter(w[hold],r[hold],s=4,label="Covered holdout")
         ax[1].legend(); ax[1].set(xlabel="Observed vacuum nm",ylabel="Residual / sigma")
         fig.savefig(out/f"exposure_{i:04d}.png",dpi=130); plt.close(fig)
+    def pooled(validation):
+        a=[r for r in rows if r["validation"]==validation and r["hold_rms"] is not None]
+        count=sum(r["covered_hold_pixels"] for r in a)
+        return dict(rms=float(np.sqrt(sum(r["hold_rms"]**2*r["covered_hold_pixels"] for r in a)/count)) if count else None,
+                    covered_pixels=count,total_hold_pixels=sum(r["hold_pixels"] for r in rows if r["validation"]==validation))
     report=dict(settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
-        initial_objective=baseline,objective=history,iterations=len(history),results=rows,
-        limitations="OOT input required; fixed RV, R and wavelength shifts; diagonal noise; regularized flux grid, not a posterior; diagonal information is sensitivity, not uncertainty; input initial masks/columns can leak information; validation nuisance parameters fitted only on its train pixels.")
+        initial_objective=baseline,objective=history,iterations=len(history),
+        objective_converged=len(history)>1 and abs(history[-2]-history[-1])<=1e-5*max(history[-1],1.),
+        training_holdout=pooled(False),validation_holdout=pooled(True),
+        supported_stellar_nodes=int((information>threshold).sum()),total_stellar_nodes=len(grid),results=rows,
+        limitations="OOT input required; fixed RV, R and wavelength shifts; diagonal noise; regularized relative flux grid, not a posterior; smooth continuum is not uniquely separable from per-exposure continua; diagonal information is sensitivity, not uncertainty; input initial masks/columns can leak information; validation nuisance parameters fitted only on its train pixels; legacy prebroadened inputs cannot recover intrinsic unbroadened profiles.")
     (out/"fit.json").write_text(json.dumps(report,indent=2,default=str))
     print(json.dumps(rows,indent=2),flush=True)
 
@@ -283,12 +317,19 @@ def main(argv=None):
     p.add_argument("--smooth",type=float,default=30.)
     p.add_argument("--anchor",type=float,default=.3)
     p.add_argument("--fixed-columns",action="store_true",help="Keep supplied telluric columns fixed")
+    p.add_argument("--min-information-fraction",type=float,default=.01,help="Relative diagonal-information cutoff for coverage diagnostics")
+    p.add_argument("--allow-unverified-oot",action="store_true",help="Explicitly trust OOT selection of older exports with no OOT flag")
     a=p.parse_args(argv)
     if a.output.exists(): p.error("Output already exists")
     if a.resolution is not None and (not np.isfinite(a.resolution) or a.resolution<=0): p.error("Invalid R")
     if not np.isfinite([a.smooth,a.anchor]).all(): p.error("Invalid regularization")
-    data=load_datasets(a.datasets)+load_datasets(a.validate,True)
+    if not 0<=a.min_information_fraction<1: p.error("Invalid information cutoff")
+    data=load_datasets(a.datasets,allow_unverified_oot=a.allow_unverified_oot)+load_datasets(a.validate,True,a.allow_unverified_oot)
     if len({d["sha256"] for d in data})!=len(data): p.error("Duplicate exposure file content")
+    ids=[str(d["source_id"]) for d in data if "source_id" in d]
+    if len(set(ids))!=len(ids): p.error("Duplicate physical exposure/segment across training or validation")
+    for key in ("segment","object","setting","sampling"):
+        if len({str(d[key]) for d in data if key in d})>1: p.error(f"Mixed {key}; fit one target/segment/forward convention at a time")
     grid=prepare(data,a.dv,a.resolution)
     star,information,history,baseline=fit(data,grid,a.iterations,a.smooth,a.anchor,a.fixed_columns)
     save_results(a.output,data,grid,star,information,history,baseline,a)
