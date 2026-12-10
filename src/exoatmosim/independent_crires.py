@@ -136,7 +136,7 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
     run_manifest_path = out / 'run_manifest.json'
     if run_manifest_path.exists():
         previous = json.loads(run_manifest_path.read_text())
-        if previous.get('backend') != 'NATIVE_PIXEL_V1':
+        if previous.get('backend') not in ('NATIVE_PIXEL_V1','NATIVE_PIXEL_V1_VIOLA_ETC'):
             raise ValueError('Use a new output directory for native-pixel simulations')
         if (previous.get('instrument') != instrument or
             previous.get('noise_seed') != seed):
@@ -254,7 +254,8 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         run_manifest_path.write_text(json.dumps({
             'instrument':instrument,'noise_seed':seed,'config_sha256':cfg_digest,
             'config_snapshot':'config','n_exposures':schedule.n_exposures,
-            'backend':'VIOLA_NATIVE_PHOENIX_HDF5_ETC_V0.5'},indent=2)+'\n')
+            'backend':'NATIVE_PIXEL_V1_VIOLA_ETC','sampling':'integrated','internal_medium':'vacuum',
+            'wavelength_medium':str(cfg.get('detector_wavelength_medium','air')).lower()},indent=2)+'\n')
         return written
     stellar_source = str(cfg.get('stellar_source', 'PHOENIX')).upper()
     if stellar_source not in ('PHOENIX', 'BLACKBODY'):
@@ -292,7 +293,7 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         sf = stellar.flux_erg_s_cm2_nm
         with publication_style():
             stellar.plot(diagnostic / f'stellar_{stellar_source.lower()}.png')
-        print(f'Loaded {stellar_source} stellar spectrum: {len(sw)} pixels ({sw[0]:.2f}–{sw[-1]:.2f} nm air)')
+        print(f'Loaded {stellar_source} stellar spectrum: {len(sw)} pixels ({sw[0]:.2f}–{sw[-1]:.2f} nm {stellar_medium})')
     else:
         with np.load(stellar_npz, allow_pickle=False) as star:
             sw = np.asarray(star['wavelength_nm'], float)
