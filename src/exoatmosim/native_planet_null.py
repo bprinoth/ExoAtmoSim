@@ -25,6 +25,7 @@ def main():
     p.add_argument("--planet-smooth",type=float,default=1.)
     p.add_argument("--planet-anchor",type=float,default=.01)
     p.add_argument("--iterations",type=int,default=12)
+    p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
     p.add_argument("--segment",type=int,default=18)
     p.add_argument("--oversampling",type=float,default=80.)
     a=p.parse_args()
@@ -32,6 +33,8 @@ def main():
     meta=json.loads((a.initial/"summary.json").read_text())
     if meta["convergence_status"]!="stationarity_verified": raise ValueError("Initial solution not certified")
     variant=meta["variant"]
+    tol=a.tol if a.tol is not None else (1e-12 if variant=="N2_joint_null" else .005)
+    if not np.isfinite(tol) or tol<=0: p.error("Positive finite tolerance required")
     if variant not in ("N2_joint_null","N3_noisy_null"): raise ValueError("Null data only")
     f=np.load(a.initial/"joint_fit.npz",allow_pickle=False)
     centers=f["wavelength_nm"]; edges=f["edges_nm"]
@@ -63,7 +66,7 @@ def main():
     Rp=a.planet_smooth*(D.T@D)+a.planet_anchor*sparse.eye(n)
     Rjoint=sparse.block_diag((L.T@L,Rp)).toarray()
     a.output.mkdir(parents=True,exist_ok=False)
-    c,depth,q,info,h,status=refine(J,f["coefficients"],np.zeros(n),f["log_columns"],basis,d["weight"],Rjoint,a.iterations)
+    c,depth,q,info,h,status=refine(J,f["coefficients"],np.zeros(n),f["log_columns"],basis,d["weight"],Rjoint,a.iterations,tol=tol)
     pred=np.stack([J.K@((J.B[i]@c)*J.transmission(i,q[i])*(1-1e-3*d["weight"][i]*(basis(i)@depth))) for i in range(len(q))])
     residual=pred-J.y
     grid=np.linspace(knots[3],knots[-4],3*n)
@@ -75,7 +78,7 @@ def main():
     se=np.sqrt(np.maximum(var,0)); ne=np.sqrt(np.maximum(noisevar,0))
     rest=np.linspace(J.knots[3],J.knots[-4],3*J.n)
     star=BSpline(J.knots,c,3)(rest)
-    report=dict(variant=variant,status=status,history=h,exposures=len(q),pixels=len(centers),
+    report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=len(centers),
         planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,
         stellar_penalty=meta["penalty"],stellar_min=float(star.min()),stellar_max=float(star.max()),
         residual_rms_ppm=float(np.sqrt(np.mean(residual[J.g]**2))*1e6),
