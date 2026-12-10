@@ -94,7 +94,7 @@ def prepare(a):
                     np.savez_compressed(path,**arrays)
             v=evaluate(pw,lines) if custom else (-1e6*(pf-1-b) if a.component=="differential" else np.zeros_like(pf))
             np.savez_compressed(truth/f"order_{order}_{tag}.npz",wavelength_nm=pw,depth=v)
-    (data/"dataset.json").write_text(json.dumps(dict(orders=a.orders,seeds=a.seeds),indent=2))
+    (data/"dataset.json").write_text(json.dumps(dict(orders=a.orders,seeds=a.seeds,synthetic_noiseless=bool(a.oot_noiseless and not a.noisy)),indent=2))
 
 
 def fit(a):
@@ -107,9 +107,22 @@ def fit(a):
           "--cycles","30","--star-iterations","50","--output",str(a.output),
           "--smooth-ppm",str(a.smooth_ppm),"--anchor-ppm",str(a.anchor_ppm)]
     if getattr(a,"stellar_window_nm",None) is not None: args.extend(["--stellar-window-nm",*map(str,a.stellar_window_nm)])
-    if getattr(a,"diagnostic_weight_scale",1.)!=1.: args.extend(["--diagnostic-weight-scale",str(a.diagnostic_weight_scale)])
+    if getattr(a,"diagnostic_weight_scale",1.)!=1.:
+        if not meta.get("synthetic_noiseless",False): raise ValueError("Weight stress test requires explicitly prepared noiseless synthetic data")
+        args.extend(["--diagnostic-weight-scale",str(a.diagnostic_weight_scale)])
     if getattr(a,"direct_joint",False): args.extend(["--direct-joint","--joint-iterations","15"])
-    if getattr(a,"dv",None) is not None: args.extend(["--dv",str(a.dv)])
+    if getattr(a,"oversampling",None) is not None:
+        from .template_free_benchmark import C
+        resolutions=[]
+        for order in meta["orders"]:
+            for seed in meta["seeds"]:
+                for path in sorted((a.data/f"order_{order}"/f"transit_seed_{seed:04d}").glob("jax_*.npz")):
+                    with np.load(path,allow_pickle=False) as f: resolutions.append(float(f["resolution"]))
+        if not resolutions or not np.allclose(resolutions,resolutions[0],rtol=1e-10): raise ValueError("Oversampling requires a common instrumental resolution")
+        dv=C/resolutions[0]/a.oversampling
+        print(f"  oversampling={a.oversampling:g}, R={resolutions[0]:g}, dv={dv:.9g} km/s",flush=True)
+        args.extend(["--dv",str(dv)])
+    elif getattr(a,"dv",None) is not None: args.extend(["--dv",str(a.dv)])
     if getattr(a,"holdout_stride",0): args.extend(["--holdout-stride",str(a.holdout_stride)])
     return fit_main(args)
 
@@ -162,12 +175,15 @@ def main():
     q=sub.add_parser("fit"); q.add_argument("--data",type=Path,required=True); q.add_argument("--output",type=Path,required=True)
     q.add_argument("--smooth-ppm",type=float,default=300.); q.add_argument("--anchor-ppm",type=float,default=1000.)
     q.add_argument("--holdout-stride",type=int,default=0)
-    q.add_argument("--dv",type=float,default=3.)
+    grid=q.add_mutually_exclusive_group()
+    grid.add_argument("--dv",type=float,default=3.)
+    grid.add_argument("--oversampling",type=float,help="Latent nodes per instrumental FWHM; reads R from observations")
     q.add_argument("--stellar-window-nm",type=float,nargs=2)
     q.add_argument("--diagnostic-weight-scale",type=float,default=1.)
     q.add_argument("--direct-joint",action="store_true")
     q=sub.add_parser("score"); q.add_argument("--fit",type=Path,required=True); q.add_argument("--truth",type=Path,required=True)
     a=p.parse_args()
+    if getattr(a,"oversampling",None) is not None and (not np.isfinite(a.oversampling) or a.oversampling<=0): p.error("Oversampling must be positive")
     if getattr(a,"snr",None) is not None and (not np.isfinite(a.snr) or a.snr<=0): p.error("SNR must be positive")
     return {"prepare":prepare,"fit":fit,"score":score}[a.command](a)
 
