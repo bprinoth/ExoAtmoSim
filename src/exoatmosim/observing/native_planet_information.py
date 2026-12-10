@@ -1,0 +1,134 @@
+"""Native joint local information, in log stellar and 1000 ppm planet units.
+
+Signed planet depths; no planetary template. Dense per-window pilot.
+Atmospheric nuisance projection follows native_profile / TF curvature.
+"""
+import numpy as np
+from scipy import sparse
+from scipy.linalg import cho_factor, cho_solve
+from scipy.interpolate import BSpline
+from scipy.optimize import least_squares
+from .native_linear import stellar_knots
+from .native_pixel_forward import C
+
+UNIT=1e-3
+
+
+def planet_basis(J,rv,weight,spacing):
+    knots=stellar_knots(J.x,rv[weight>0],spacing)
+    n=len(knots)-4
+    def basis(i):
+        if weight[i]==0:
+            return sparse.csr_matrix((len(J.x),n))
+        return sparse.csr_matrix(BSpline.design_matrix(J.x-np.log1p(rv[i]/C),knots,3,extrapolate=False))
+    return knots,basis
+
+
+def row(J,i,u,d,q,B,w,design=True):
+    c=np.exp(u)
+    star=J.B[i]@c
+    factor=1-UNIT*w*(B@d)
+    if np.min(factor)<=0: raise ValueError("Nonpositive planet transmission")
+    base=star*factor
+    g=J.g[i]; wt=J.w[i,g]; K=J.K[g]; y=J.y[i,g]
+    def residual(v):
+        return (K@(base*J.transmission(i,v))-y)*wt
+    def jac(v):
+        h=1e-5
+        return np.column_stack([(K@(base*(J.transmission(i,v+h*z)-J.transmission(i,v-h*z))/(2*h)))*wt for z in np.eye(2)])
+    lo=np.log([.1,.005]); hi=np.log([5.,30.])
+    ans=least_squares(residual,q,jac=jac,bounds=(lo,hi),x_scale="jac",
+        ftol=1e-10,xtol=1e-10,gtol=1e-8,max_nfev=100)
+    if not ans.success: raise RuntimeError(f"Atmosphere {i}: {ans.message}")
+    q=ans.x; r=ans.fun
+    if not design: return q,r,None,None
+    T=J.transmission(i,q)
+    As=(K@J.B[i].multiply((T*factor)[:,None]).tocsr()).multiply(c[None,:])
+    Ap=K@B.multiply((-UNIT*w*star*T)[:,None]).tocsr()
+    A=sparse.hstack((As,Ap),format="csr").multiply(wt[:,None]).tocsr()
+    V=jac(q)[:,(q>lo+1e-7)&(q<hi-1e-7)]
+    if V.shape[1]:
+        U,s,_=np.linalg.svd(V,full_matrices=False)
+        Q=U[:,s>max(1e-12,s[0]*1e-10)]
+    else: Q=np.empty((len(r),0))
+    return q,r,A,Q
+
+
+def assemble(J,u,d,q,basis,weight,design=True):
+    n=len(u)+len(d); H=sparse.csr_matrix((n,n)); grad=np.zeros(n)
+    q=q.copy(); cost=0.; cross=[]; noise=sparse.csr_matrix((n,n)); corrections=[]
+    # Effective uncertainties may be floored; propagate the actual supplied
+    # detector sigma separately from the weighting model.
+    for i in range(len(weight)):
+        q[i],r,A,Q=row(J,i,u,d,q[i],basis(i),weight[i],design)
+        cost+=float(r@r)
+        if not design: continue
+        H+=A.T@A
+        V=np.asarray(A.T@Q)
+        grad+=np.asarray(A.T@r).ravel()-V@(Q.T@r)
+        cross.append(V)
+        if hasattr(J,"raw_sigma"):
+            ratio=(J.raw_sigma[i,J.g[i]]*J.w[i,J.g[i]])**2
+        else: ratio=np.ones(len(r))
+        # Cov(A^T P r) = A^T P diag(ratio) P A.
+        noise+=A.T@A.multiply(ratio[:,None]).tocsr()
+        W=np.asarray(A.T@(ratio[:,None]*Q))
+        corrections.append((V,W,Q.T@(ratio[:,None]*Q)))
+    if not design: return cost,q,None,None,None
+    H=H.toarray(); noise=noise.toarray()
+    for k in range(0,len(cross),32):
+        V=np.concatenate(cross[k:k+32],axis=1)
+        H-=V@V.T
+        W=np.concatenate([v[1] for v in corrections[k:k+32]],axis=1)
+        noise-=W@V.T+V@W.T
+        Z=np.concatenate([v[0]@np.linalg.cholesky(v[2]+np.eye(v[2].shape[0])*1e-15) for v in corrections[k:k+32]],axis=1)
+        noise+=Z@Z.T
+    return cost,q,(H+H.T)/2,grad,(noise+noise.T)/2
+
+
+def information(H,R,noise,ns):
+    """Same Schur convention as TF curvature; distinguish prior and noise."""
+    S=H[:ns,:ns]+R[:ns,:ns]
+    X=H[:ns,ns:]
+    U=cho_solve(cho_factor(S),X)
+    E=H[ns:,ns:]-X.T@U; E=(E+E.T)/2
+    P=R[ns:,ns:]
+    cov=cho_solve(cho_factor(E+P),np.eye(len(P)))
+    T=np.hstack((-U.T,np.eye(len(P))))
+    nc=cov@(T@noise@T.T)@cov
+    response=cov@E
+    leakage=cov@U.T@R[:ns,:ns]
+    scov=cho_solve(cho_factor(S),np.eye(ns))
+    return dict(information=E,conditional_information=H[ns:,ns:],covariance=cov,
+        detector_noise_covariance=(nc+nc.T)/2,response=response,
+        stellar_leakage=leakage,stellar_information=H[:ns,:ns],
+        stellar_only_covariance=scov,stellar_only_response=scov@H[:ns,:ns],
+        stellar_joint_covariance=scov+U@cov@U.T)
+
+
+def refine(J,c,d,q,basis,weight,R,iterations=12,tol=.005):
+    u=np.log(c); ns=len(u); history=[]; status="iteration_limit"
+    for j in range(iterations+1):
+        cost,q,H,g,noise=assemble(J,u,d,q,basis,weight)
+        z=np.r_[u,d]; cost+=float(z@R@z); grad=g+R@z
+        M=H+R
+        step=-cho_solve(cho_factor(M),grad)
+        decrease=float(-grad@step)
+        rec=dict(iteration=j,objective=cost,undamped_decrease=decrease)
+        history.append(rec); print(rec,flush=True)
+        if 0<=decrease<tol:
+            status="stationarity_verified"; break
+        if j==iterations: break
+        for k in range(20):
+            a=2.**(-k); v=z+a*step
+            if np.max(np.abs(a*step[:ns]))>1 or v[:ns].min()<np.log(1e-4) or v[:ns].max()>np.log(20): continue
+            if np.max(np.abs(v[ns:]))>100: continue
+            trial,qn,_,_,_=assemble(J,v[:ns],v[ns:],q,basis,weight,False)
+            trial+=float(v@R@v)
+            if trial<cost and cost-trial>.01*(2*a-a*a)*decrease:
+                u,d,q=v[:ns],v[ns:],qn
+                rec.update(accepted_scale=a,actual_decrease=cost-trial)
+                break
+        else:
+            status="no_descent_step"; break
+    return np.exp(u),d,q,information(H,R,noise,ns),history,status
