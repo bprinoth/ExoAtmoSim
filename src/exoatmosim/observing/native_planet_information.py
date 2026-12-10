@@ -54,12 +54,12 @@ def row(J,i,u,d,q,B,w,design=True):
     return q,r,A,Q
 
 
-def assemble(J,u,d,q,basis,weight,design=True):
+def assemble(J,u,d,q,basis,weight,design=True,ids=None):
     n=len(u)+len(d); H=sparse.csr_matrix((n,n)); grad=np.zeros(n)
     q=q.copy(); cost=0.; cross=[]; noise=sparse.csr_matrix((n,n)); corrections=[]
     # Effective uncertainties may be floored; propagate the actual supplied
     # detector sigma separately from the weighting model.
-    for i in range(len(weight)):
+    for i in (range(len(weight)) if ids is None else ids):
         q[i],r,A,Q=row(J,i,u,d,q[i],basis(i),weight[i],design)
         cost+=float(r@r)
         if not design: continue
@@ -106,10 +106,10 @@ def information(H,R,noise,ns):
         stellar_joint_covariance=scov+U@cov@U.T)
 
 
-def refine(J,c,d,q,basis,weight,R,iterations=12,tol=.005):
+def refine(J,c,d,q,basis,weight,R,iterations=12,tol=.005,ids=None):
     u=np.log(c); ns=len(u); history=[]; status="iteration_limit"
     for j in range(iterations+1):
-        cost,q,H,g,noise=assemble(J,u,d,q,basis,weight)
+        cost,q,H,g,noise=assemble(J,u,d,q,basis,weight,ids=ids)
         z=np.r_[u,d]; cost+=float(z@R@z); grad=g+R@z
         M=H+R
         step=-cho_solve(cho_factor(M),grad)
@@ -123,7 +123,7 @@ def refine(J,c,d,q,basis,weight,R,iterations=12,tol=.005):
             a=2.**(-k); v=z+a*step
             if np.max(np.abs(a*step[:ns]))>1 or v[:ns].min()<np.log(1e-4) or v[:ns].max()>np.log(20): continue
             if np.max(np.abs(v[ns:]))>100: continue
-            trial,qn,_,_,_=assemble(J,v[:ns],v[ns:],q,basis,weight,False)
+            trial,qn,_,_,_=assemble(J,v[:ns],v[ns:],q,basis,weight,False,ids=ids)
             trial+=float(v@R@v)
             if trial<cost and cost-trial>.01*(2*a-a*a)*decrease:
                 u,d,q=v[:ns],v[ns:],qn
