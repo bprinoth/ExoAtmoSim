@@ -81,6 +81,6 @@ def resolution_report(grid,depth,expected,truth,lines,path,response=None):
             grid_samples_per_fwhm=float(w/np.median(np.diff(x)))))
     axes.flat[0].legend(fontsize=8)
     fig.savefig(path/"line_widths.png",dpi=160); plt.close(fig)
-    (path/"line_widths.json").write_text(json.dumps(dict(resolution=lines["resolution"],
-        instrumental_fwhm_kms=C/lines["resolution"],grid_dv_kms=float(np.median(np.diff(x))),
+    (path/"line_widths.json").write_text(json.dumps(dict(resolution=float(lines["resolution"]),
+        instrumental_fwhm_kms=float(C/lines["resolution"]),grid_dv_kms=float(np.median(np.diff(x))),
         records=records,limitations="Gaussian descriptive fits, not deconvolution; noisy widths may be unidentifiable."),indent=2))
