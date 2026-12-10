@@ -29,7 +29,7 @@ class Joint:
         self.D=sparse.diags([np.ones(self.n-2),-2*np.ones(self.n-2),np.ones(self.n-2)],[0,1,2],shape=(self.n-2,self.n),format="csr")
         self.norm=float(np.median(y[valid]))
         if not np.isfinite(self.norm) or self.norm<=0: raise ValueError("Invalid scale")
-        self.y=y/self.norm
+        self.y=np.where(valid,y/self.norm,0.)
         self.g=valid
         self.sig=np.maximum(sigma/self.norm,floor)
         self.floor_count=int(np.sum(valid&(sigma/self.norm<floor)))
@@ -74,6 +74,7 @@ class Joint:
             return (self.K@(star*self.transmission(i,v))-self.y[i])*w
         result=least_squares(residual,q,bounds=(np.log([.1,.005]),np.log([5.,30.])),
             max_nfev=25,ftol=1e-9,xtol=1e-9,gtol=1e-9)
+        if not np.isfinite(result.x).all(): raise ValueError('Invalid atmospheric solution')
         return result.x
 
     def metrics(self,ids,c,q):
