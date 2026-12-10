@@ -97,14 +97,32 @@ def projected_operator(As,Qs,rs,L,u,damping):
     return op,r,unscale
 
 
+def stationarity(As,Qs,rs,L,u,tol=.005):
+    """Undamped local quadratic decrease; independent of step damping.
+
+    A tiny negative decrease can arise from roundoff, but a failed linear
+    solve or large projected gradient is not evidence of stationarity.
+    """
+    op,r,unscale=projected_operator(As,Qs,rs,L,u,0.)
+    check=lsmr(op,-r,atol=1e-12,btol=1e-12,maxiter=max(4000,6*len(u)))
+    z=op@check[0]
+    decrease=float(-2*(r@z)-z@z)
+    gradient=float(np.linalg.norm(op.rmatvec(r),ord=np.inf))
+    diag=dict(undamped_decrease=decrease,undamped_lsmr_status=int(check[1]),
+        undamped_lsmr_iterations=int(check[2]),preconditioned_gradient_inf=gradient,
+        undamped_max_log_step=float(np.max(np.abs(unscale(check[0])))))
+    ok=check[1] in (0,1,2,4,5) and -1e-10<=decrease<tol and gradient<np.sqrt(tol)
+    return ok,diag
+
+
 def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False):
     u=np.log(np.maximum(c,1e-8))
     N=int(J.g[ids].sum())
     L=penalty(J,lam,N)
-    damping=1e-3; history=[]; status="iteration_limit"
+    damping=1e-3; history=[]; status="iteration_limit"; certificate={}; attempts=[]
     for j in range(iterations):
         cost,q,As,Qs,rs=profile(J,ids,u,q,L,known)
-        accepted=False
+        accepted=False; attempts=[]
         for attempt in range(14):
             try:
                 op,r,unscale=projected_operator(As,Qs,rs,L,u,damping)
@@ -115,15 +133,14 @@ def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False):
             step=unscale(sol[0])
             trial=u+step
             if np.max(np.abs(step))>1. or trial.min()<np.log(1e-4) or trial.max()>np.log(20.):
+                attempts.append(dict(reason="step_or_bounds",damping=damping,maximum_log_step=float(np.max(np.abs(step))),trial_min=float(np.exp(np.clip(trial.min(),-700,700))),trial_max=float(np.exp(np.clip(trial.max(),-700,700)))))
                 damping*=10; continue
             v=op@sol[0]
             predicted=float(-2*(r@v)-v@v)
             # If tiny decrease, certify using undamped projected system.
             if predicted<.005:
-                op0,r0,un0=projected_operator(As,Qs,rs,L,u,0.)
-                check=lsmr(op0,-r0,atol=1e-10,btol=1e-10,maxiter=max(2000,3*len(u)))
-                z=op0@check[0]; undamped=float(-2*(r0@z)-z@z)
-                if check[1] in (0,1,2,4,5) and 0<=undamped<.005:
+                ok,certificate=stationarity(As,Qs,rs,L,u)
+                if ok:
                     status="stationarity_verified"; break
             new,qn,_,_,_=profile(J,ids,trial,q,L,known,False)
             decrease=cost-new
@@ -138,9 +155,21 @@ def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False):
                     maximum_log_step=float(np.max(np.abs(step))))
                 history.append(m); print(json.dumps(m),flush=True)
                 break
+            attempts.append(dict(reason="objective_ratio",damping=damping,predicted=predicted,decrease=decrease,ratio=float(ratio) if np.isfinite(ratio) else None))
             damping*=10
         if status=="stationarity_verified": break
         if not accepted:
-            status="no_descent_step"; break
-    history.append(dict(stage=stage,status=status))
+            ok,certificate=stationarity(As,Qs,rs,L,u)
+            status="stationarity_verified" if ok else "no_descent_step"
+            break
+    # Recheck at the final accepted point, including iteration-limit exits.
+    cost,q,As,Qs,rs=profile(J,ids,u,q,L,known)
+    ok,certificate=stationarity(As,Qs,rs,L,u)
+    if ok: status="stationarity_verified"
+    elif status=="stationarity_verified": status="stationarity_recheck_failed"
+    terminal=dict(stage=stage,status=status,objective=cost,
+        minimum_coefficient=float(np.exp(u).min()),maximum_coefficient=float(np.exp(u).max()),
+        stationarity=certificate,rejected_attempts=attempts)
+    history.append(terminal)
+    print(json.dumps(terminal),flush=True)
     return np.exp(u),q,history
