@@ -56,7 +56,9 @@ def measure_width(x,y,center,width):
     fit=least_squares(lambda p:model(p)-z,p0,bounds=([-np.inf,-2*width,.1*dv,-np.inf,-np.inf],
                       [np.inf,2*width,6*width+dv,np.inf,np.inf]))
     return dict(fwhm_kms=float(fit.x[2]),peak_ppm=float(fit.x[0]),center_offset_kms=float(fit.x[1]),
+                area_ppm_kms=float(fit.x[0]*fit.x[2]*np.sqrt(np.pi/(4*np.log(2)))),
                 rms_ppm=float(np.sqrt(np.mean(fit.fun**2))),success=bool(fit.success),
+                at_bound=bool(np.any(fit.active_mask)),
                 samples=int(len(v)))
 
 
@@ -81,6 +83,7 @@ def resolution_report(grid,depth,expected,truth,lines,path,response=None):
         ax.set(title=f"Line {i+1}: injected FWHM {w:.2f} km/s",xlabel="Velocity (km/s)",ylabel="Absorption (ppm)")
         records.append(dict(line=i,center_nm=float(np.exp(c/C)),injected_fwhm_kms=float(w),
             intrinsic_fwhm_kms=float(lines["intrinsic_fwhm_kms"][i]),
+            injected_peak_ppm=float(a),injected_area_ppm_kms=float(a*w*np.sqrt(np.pi/(4*np.log(2)))),
             response_fit=measure_width(x,expected,c,w),recovered_fit=measure_width(x,depth,c,w),
             sampled_truth_fit=measure_width(x,truth,c,w),
             grid_samples_per_fwhm=float(w/np.median(np.diff(x)))))
