@@ -22,8 +22,9 @@ import numpy as np
 
 from exoatmosim.config import Config
 from exoatmosim.observing import make_observation_schedule, save_schedule
-from exoatmosim.observing.order_mock import simulate_orders, write_spectral_orders
-from exoatmosim.observing.spectral_processing import observer_frame_velocities, broaden_spectrum
+from exoatmosim.observing.native_orders import synthesize
+from exoatmosim.observing.native_atmosphere import atmosphere_factory
+from exoatmosim.observing.spectral_processing import observer_frame_velocities
 from exoatmosim.observing.obs_times import write_observation_times
 from exoatmosim.observing.conditions import (observing_conditions, write_observing_conditions,
                                              read_observing_conditions, plot_observing_conditions)
@@ -135,6 +136,8 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
     run_manifest_path = out / 'run_manifest.json'
     if run_manifest_path.exists():
         previous = json.loads(run_manifest_path.read_text())
+        if previous.get('backend') != 'NATIVE_PIXEL_V1':
+            raise ValueError('Use a new output directory for native-pixel simulations')
         if (previous.get('instrument') != instrument or
             previous.get('noise_seed') != seed):
             raise ValueError('Existing simulation run has a different instrument or seed. '
@@ -284,8 +287,7 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
                                   wavelength_min_um=max(0.001, phoenix.wavelength_min_um - 0.010),
                                   wavelength_max_um=phoenix.wavelength_max_um + 0.010)
             stellar = phoenix.get_spectrum(Star.from_config(cfg))
-        if stellar.wavelength_medium != 'air':
-            raise ValueError('Instrument order grid requires an AIR-wavelength stellar spectrum; set air True in config')
+        stellar_medium = stellar.wavelength_medium
         sw = stellar.wavelength_nm
         sf = stellar.flux_erg_s_cm2_nm
         with publication_style():
@@ -295,6 +297,8 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         with np.load(stellar_npz, allow_pickle=False) as star:
             sw = np.asarray(star['wavelength_nm'], float)
             sf = np.asarray(star['flux'], float)
+            if 'wavelength_medium' not in star: raise ValueError('Stellar NPZ needs wavelength_medium')
+            stellar_medium = str(star['wavelength_medium'])
         print(f'Loaded supplied stellar spectrum: {stellar_npz}')
     model_file = (Path(model_path).resolve() if model_path is not None else
                   out / f'{config_path.parent.name}.fits')
@@ -313,26 +317,11 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         bad = [i for i,w in enumerate(orders) if not np.all(np.diff(w)>0)]
         raise ValueError(f'{instrument} calibration has non-monotonic wavelengths in order(s) '
                          f'{bad}; order data must be validated before simulation')
-    # Crop PHOENIX before applying rotational broadening; the original model
-    # can span millions of pixels. Keep enough margin for Doppler + broadening.
-    margin_nm = max(3., np.max(np.abs(rv_star)) / 299792.458 * max(w.max() for w in orders) + 1.)
-    selected = (sw >= min(w.min() for w in orders) - margin_nm) & (sw <= max(w.max() for w in orders) + margin_nm)
-    if np.count_nonzero(selected) < 8:
-        raise ValueError('Stellar spectrum does not cover instrument orders')
-    sw = sw[selected]
-    sf = sf[selected]
-    unbroadened_wave, unbroadened_flux = sw.copy(), sf.copy()
-    resolution = cfg.get_float('resolution')
-    vsini = cfg.get_float('vsini', 0.)
-    print(f'Stellar rotational broadening: vsini={vsini:.3f} km/s; instrument R={resolution:.0f}')
-    sw, sf = broaden_spectrum(sw, sf, resolution=resolution, vsini_kms=vsini)
-    from exoatmosim.observing.viola_plots import plot_stellar_spectrum_comparison
-    stellar_diagnostic = plot_stellar_spectrum_comparison(
-        out, unbroadened_wave, unbroadened_flux, sw, sf, vsini,
-        instrument_resolution=resolution)
-    print(f'Stellar spectrum comparison: {stellar_diagnostic}')
-    # Broaden the POSEIDON transmission to instrument resolution (without planetary rotation).
-    pw, pf = broaden_spectrum(pw, pf, resolution=resolution)
+    detector_medium = str(cfg.get('detector_wavelength_medium', 'vacuum' if instrument == 'CRIRES_K' else 'air')).lower()
+    planet_medium = str(cfg.get('planet_wavelength_medium', 'air' if cfg.get_bool('air',True) else 'vacuum')).lower()
+    oversampling = cfg.get_float('forward_oversampling',80.)
+    if instrument == 'CRIRES_K' and (len(orders)!=21 or any(len(w)!=2048 for w in orders)):
+        raise ValueError('Expected calibrated 21-segment CRIRES+ resource')
     from exoatmosim.andes_etc import AndesETCGrid, spectrum_snr
     etc_mode = instrument == 'ANDES' and str(cfg.get('noise_model', 'andes_etc')).lower() == 'andes_etc'
     if instrument == 'ANDES' and str(cfg.get('noise_model', 'andes_etc')).lower() not in ('andes_etc', 'constant'):
@@ -349,49 +338,26 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         print('[ANDES ETC] Using 9 local CSVs; wavelength- and airmass-dependent S/N per resel')
     else:
         use_snr = float(snr) if snr is not None else cfg.get_float('SNR', 100.0)
-    extra = {}
-    if cfg.get_bool('tellurics', False):
-        from exoatmosim.observing.telluric_grid import grid_transmission, resolve_grid_file
-        from exoatmosim.observing.telluric_utils import plot_tellurics
-        # Evaluate optical-depth interpolation at the instrument's native air-nm
-        # sample wavelengths; no coarse 2000-point telluric sampling.
-        telluric_wavelengths = np.unique(np.concatenate(orders))
-        tw, transmission = grid_transmission(
-            schedule, telluric_wavelengths, pwv_mm=np.asarray(conditions['pwv_mm'],float),
-            grid_file=resolve_grid_file(cfg.get('observatory','paranal'), config_path=config_path))
-        plot_tellurics(tw, transmission, schedule, diagnostic / 'telluric_transmission.png')
-        extra = dict(telluric_wavelength_nm=tw, telluric_transmission=transmission)
-    if etc_mode:
-        # Some official ETC bins contain zero source electrons, notably in
-        # deep absorption/throughput gaps. A Gaussian sigma from SNR=0 is
-        # undefined. Exclude only those samples from the computational
-        # wavelength segments, without inventing a detection/noise floor.
-        masked_orders = []
-        removed = 0
-        for index, wavelengths in enumerate(orders):
-            predicted = use_snr(index, wavelengths)
-            valid = np.all(np.isfinite(predicted) & (predicted > 0), axis=0)
-            discarded = int(np.count_nonzero(~valid))
-            removed += discarded
-            if np.count_nonzero(valid) < 2:
-                raise ValueError(f'ANDES segment {index}: fewer than two '
-                                 'positive-ETC-SNR wavelengths remain')
-            masked_orders.append(wavelengths[valid])
-        orders = masked_orders
-        if removed:
-            print(f'[ANDES ETC] Excluded {removed} wavelength samples with '
-                  'zero ETC source S/N (all exposure airmasses checked).')
-    results = simulate_orders(orders, sw, sf, pw, pf, rv_star, rv_planet,
-                              weight, snr=use_snr, seed=seed,
-                              stellar_observer_frame=False, **extra)
+    atmosphere = atmosphere_factory(cfg,config_path,conditions['airmass'],conditions['pwv_mm'])
     plot_observing_conditions(conditions, diagnostic / 'observing_conditions.png',
                               tellurics_enabled=cfg.get_bool('tellurics', False))
-    written = write_spectral_orders(results, out, overwrite=overwrite)
+    written=[]; wave0=flux0=None
+    for k,(wave,flux,sigma,noiseless) in enumerate(synthesize(
+            orders,sw,sf,pw,pf,rv_star,rv_planet,weight,resolution=resolution,
+            vsini=vsini,detector_medium=detector_medium,stellar_medium=stellar_medium,
+            planet_medium=planet_medium,oversampling=oversampling,telluric_factory=atmosphere,
+            snr=use_snr,seed=seed,add_noise=cfg.get_bool('add_noise',True))):
+        hdr=fits.Header({'WAVEMED':detector_medium.upper(),'WAVEFRAM':'TOPOCENT','INSTRUME':instrument})
+        for name,data in [('wave',wave),('order',flux),('noise',sigma),('noiseless',noiseless)]:
+            file=out/f'{name}_{k}.fits'
+            fits.writeto(file,data,header=hdr,overwrite=overwrite)
+            written.append(file)
+        if k==0: wave0,flux0=wave,flux
+        print(f'Native segment {k+1}/{len(orders)}',flush=True)
     # Mandatory quick-look diagnostic: verify that an actual order was synthesized.
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    wave0, flux0, _ = results[0]
     with publication_style():
         fig, ax = plt.subplots(figsize=(10, 4))
         for j in sorted(set([0, len(flux0)//2, len(flux0)-1])):
@@ -414,10 +380,14 @@ def run(config_path, stellar_npz, *, output=None, snr=None, seed=42, overwrite=F
         'constant_snr': None if etc_mode else use_snr,
         'etc_source': 'andes_etc' if etc_mode else None,
         'observer_frame_stellar_input': False,
+        'backend':'NATIVE_PIXEL_V1','sampling':'integrated','wavelength_medium':detector_medium,
+        'internal_medium':'vacuum','planet_medium':planet_medium,'forward_oversampling':oversampling,
+        'instrument_resource_sha256':hashlib.sha256(instrument_resource(instrument).read_bytes()).hexdigest(),
+        'noise_drawn':cfg.get_bool('add_noise',True),
     }, indent=2) + '\n')
     print(f'Stellar source: {stellar_source}')
     snr_label = 'ETC-calibrated' if etc_mode else f'{use_snr:g}'
-    print(f'Wrote {len(results)} {instrument} orders for {schedule.n_exposures} exposures, SNR={snr_label}')
+    print(f'Wrote {len(orders)} {instrument} orders for {schedule.n_exposures} exposures, SNR={snr_label}')
     print(f'Observation window: {schedule.window_hours:.3f} h ({schedule.mode})')
     print(f'Output: {out} ({len(written)} verified FITS files)')
     return written
