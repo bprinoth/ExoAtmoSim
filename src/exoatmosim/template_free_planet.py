@@ -225,7 +225,7 @@ def read_stellar_truth(paths,wave):
     return curves[0]
 
 
-def plot_result(path,grid,result,truth,label):
+def plot_result(path,grid,result,truth,label,truth_label="Injected POSEIDON (differential)"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
