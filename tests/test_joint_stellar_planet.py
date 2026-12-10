@@ -108,3 +108,37 @@ def test_log_gauge_prior_projection():
     parts=objective_parts(rows,star,0.,L,.3,True,refit=False)
     assert parts["continuum_penalty"]>=0
     assert parts["chi2_transit"]>0
+
+
+def test_component_injections():
+    from exoatmosim.planet_validation import split_planet_delta,component_control
+    pw=np.linspace(2440.,2441.,101)
+    pf=1-.005-.001*np.exp(-((pw-2440.5)/.03)**2)
+    weight=.7
+    delta=weight*(pf-1)
+    mask=np.arange(len(pw))%3!=0
+    star=np.linspace(.7,1.,len(pw))
+    original=star*(1+delta)
+    for injection in ("full","broadband","differential","null"):
+        d=dict(planet_delta=delta.copy(),transit_weight=weight,mask=mask,
+               sigma=original/100.,y=original.copy(),exposure=3)
+        c,b=split_planet_delta(d,pw,pf,(pw[0],pw[-1]))
+        np.testing.assert_allclose(c["broadband"]+c["differential"],c["full"])
+        component_control(d,100.,c,injection,"differential",False,1001,4,1)
+        np.testing.assert_allclose(d["y"][mask],star[mask]*(1+c[injection][mask]))
+        np.testing.assert_allclose(d["sigma"][mask],d["y"][mask]/100.)
+        np.testing.assert_array_equal(d["planet_delta"],c["differential"])
+        np.testing.assert_array_equal(d["mask"],mask)
+        np.testing.assert_array_equal(d["y"][~mask],original[~mask])
+
+
+def test_exposure_diagnostic_prediction(tmp_path):
+    from exoatmosim.joint_stellar_planet import plot_diagnostics
+    rows,star=make_rows(1.)
+    wave=np.linspace(2440,2441,len(star))
+    plot_diagnostics(tmp_path,1,wave,star,star,rows,1.,True)
+    for tag in ("oot","transit"):
+        assert (tmp_path/f"order_1_{tag}_components.png").is_file()
+        with np.load(tmp_path/f"order_1_{tag}_components.npz") as f:
+            np.testing.assert_allclose(f["prediction"],f["input_flux"],atol=1e-12)
+            np.testing.assert_allclose(f["telluric"],1.)
