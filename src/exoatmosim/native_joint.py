@@ -12,6 +12,7 @@ from scipy.interpolate import BSpline, PchipInterpolator
 from scipy.sparse.linalg import spsolve
 from scipy.optimize import least_squares
 from .native_extraction import load_segment
+from .observing.native_joint_solver import optimize_joint
 from .native_campaign import digest
 from .observing.native_orders import vacuum
 from .observing.native_pixel_forward import C,pixel_edges,forward
@@ -86,16 +87,8 @@ class Joint:
             chi2_per_valid=float(np.mean(z*z)),valid=int(g.sum()))
 
     def optimize(self,ids,c,q,lam,iterations,stage):
-        q=q.copy(); history=[]
-        for j in range(iterations):
-            old=c.copy()
-            for i in ids: q[i]=self.atmosphere(i,c,q[i])
-            c=self.linear(ids,q,lam)
-            m=self.metrics(ids,c,q)
-            m.update(stage=stage,iteration=j+1,stellar_change=float(np.linalg.norm(c-old)/max(np.linalg.norm(old),1e-15)))
-            history.append(m); print(json.dumps(m),flush=True)
-            if j>1 and m["stellar_change"]<1e-8: break
-        return c,q,history
+        return optimize_joint(self,ids,c,q,lam,iterations,stage)
+
 
 
 def main(argv=None):
@@ -112,8 +105,8 @@ def main(argv=None):
     p.add_argument("--penalty",type=float,default=1e-6)
     p.add_argument("--oversampling",type=float,default=80.)
     p.add_argument("--sigma-floor",type=float,default=1e-6,help="Normalized flux uncertainty floor for numerical stability")
-    p.add_argument("--iterations",type=int,default=12)
-    p.add_argument("--oot-iterations",type=int,default=8)
+    p.add_argument("--iterations",type=int,default=40)
+    p.add_argument("--oot-iterations",type=int,default=25)
     a=p.parse_args(argv)
     if a.spacing<=0 or a.penalty<=0 or a.sigma_floor<=0 or min(a.iterations,a.oot_iterations)<1: p.error("Invalid fit settings")
     arrays={k:[] for k in ("y","sigma","valid","rv","am","pwv","weight","seed","exposure")}
@@ -144,7 +137,8 @@ def main(argv=None):
     a.output.mkdir(parents=True,exist_ok=False)
     if a.strategy=="known":
         q[:,1]=np.log(d["pwv"]/J.ref)
-        c=J.linear(ids,q,a.penalty)
+        c,q,h=optimize_joint(J,ids,c,q,a.penalty,a.iterations,'known',known=True)
+        history+=h
     else:
         if a.strategy=="oot":
             c,q,h=J.optimize(oot,c,q,a.penalty,a.oot_iterations,"oot")
@@ -174,7 +168,7 @@ def main(argv=None):
         floored_valid_samples=J.floor_count,all=J.metrics(ids,c,q),oot=J.metrics(oot,c,q),in_transit=J.metrics(it,c,q),
         sparse_vs_reference=op,minimum_stellar_flux=float(np.min(fn(rest))),
         pwv_rmse_mm=float(np.sqrt(np.mean((pwv-d["pwv"])**2))),dry_scale_rmse=float(np.sqrt(np.mean((dry-1)**2))),
-        history=history,limitations="Conditional block-coordinate MAP-like fit; no posterior. Fixed regularization, no predictive selection yet. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
+        history=history,solver='positive_log_spline_joint_damped_GN',convergence_status=history[-1].get('status'),limitations="Joint penalized Gauss-Newton fit; no posterior. Broad coefficient and atmospheric bounds; poorly constrained modes remain prior dependent. Fixed regularization, no predictive selection yet. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
     np.savez_compressed(a.output/"joint_fit.npz",wavelength_nm=centers,edges_nm=edges,
         rest_wavelength_nm=np.exp(rest),stellar_flux=fn(rest),knots=J.knots,coefficients=c,
         predicted=pred,observed=J.y,valid=J.g,sigma_effective=J.sig,normalization=J.norm,
