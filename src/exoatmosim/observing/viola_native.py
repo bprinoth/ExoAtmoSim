@@ -17,7 +17,10 @@ import numpy as np
 from ..instruments import load_instrument_orders
 from ..objects import Star
 from ..stellar_spectra import PhoenixSpectrumProvider
-from .spectral_processing import broaden_spectrum
+from .native_pixel_forward import forward, pixel_edges, interpolator
+from .rotation_reference import rotated_spectrum
+from .telluric_utils import air_to_vacuum_nm
+from .native_atmosphere import atmosphere_factory
 from .telluric_utils import vacuum_to_air_nm
 
 C = 299792458.0
@@ -275,12 +278,17 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     star_shape *= reference/np.interp(center, star_wave, star_shape)
     original_stellar_wave = star_wave.copy()
     original_stellar_flux = star_shape.copy()
-    # Apply stellar rotation ONCE, in the stellar rest frame, before Doppler
-    # shifting and before multiplying planet/telluric transmission. Never
-    # convolve the star separately with the instrument LSF here.
-    if vsini > 0:
-        star_wave, star_shape = broaden_spectrum(
-            star_wave, star_shape, resolution=None, vsini_kms=vsini)
+    # Intrinsic stellar spectrum is rotated only, in vacuum coordinates.
+    star_vac=air_to_vacuum_nm(star_wave)
+    star_fn=rotated_spectrum(interpolator(star_vac,star_shape),vsini,n=128)
+    planet_medium=str(cfg.get('planet_wavelength_medium','air')).lower()
+    if planet_medium not in ('air','vacuum'): raise ValueError('Invalid planet medium')
+    planet_fn=interpolator(air_to_vacuum_nm(pw) if planet_medium=='air' else pw,pf)
+    oversampling=cfg.get_float('forward_oversampling',80.)
+    detector_medium=str(cfg.get('detector_wavelength_medium','air')).lower()
+    if detector_medium not in ('air','vacuum'): raise ValueError('Invalid detector medium')
+    all_edges=pixel_edges(grid)
+    if detector_medium=='air': all_edges=air_to_vacuum_nm(all_edges)
     # PWV is sampled once per exposure and used for the SkyCalc background.
     # The external HDF5 library was generated with its own atmospheric profile;
     # PWV (mm) is NOT interchangeable with RH (%).
@@ -294,30 +302,17 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     sky_nodes = None
     sky_by_exp = [np.zeros_like(grid)] * n_exp
     sky_source = 'ZERO SKY (UNMODELLED; SNR IS AN OPTIMISTIC UPPER LIMIT)'
-    if cfg.get_bool('tellurics', False):
-        if telluric_provider is None:
-            from .telluric_grid import grid_transmission, resolve_grid_file
-            tw, transmission = grid_transmission(
-                schedule,high,pwv_mm=pwv_per_exp,
-                grid_file=resolve_grid_file(cfg.get('observatory','paranal'), config_path=config_path))
-        else:
-            tw, transmission = telluric_provider(schedule,high)
-        if tw.shape != high.shape or not np.allclose(tw, high, atol=1e-8, rtol=0):
-            raise ValueError('Telluric model grid differs from high-resolution grid')
-        if transmission.shape != (n_exp,len(high)) or np.any((transmission < 0)|(transmission > 1)):
-            raise ValueError('Invalid telluric transmission')
-    else:
-        transmission = np.ones((n_exp,len(high)))
-    # Only samples within the instrumental LSF footprint contribute to the
-    # delivered spectrum. The 5 nm high-grid padding is for the star/tellurics,
-    # not a requirement for the planetary FITS.
-    kernel_nm = 6.*grid[-1]/resolution
-    required_low = min((grid[0]-kernel_nm)/(1.+v/299792.458) for v in rv_planet)
-    required_high = max((grid[-1]+kernel_nm)/(1.+v/299792.458) for v in rv_planet)
-    if pw[0] > required_low or pw[-1] < required_high:
-        raise ValueError(f'Planetary FITS covers {pw[0]:.3f}-{pw[-1]:.3f} nm, '
-                         f'but VIOLA {band} needs at least {required_low:.3f}-{required_high:.3f} nm. '
-                         'Re-run exoatmosim spectrum with instrument VIOLA_'+band)
+    factory=atmosphere_factory(cfg,config_path,schedule.airmass,pwv_per_exp) if telluric_provider is None else None
+    # Chunk long VIOLA bands without changing detector edges or LSF padding.
+    chunks=[slice(k,min(k+512,len(grid))) for k in range(0,len(grid),512)]
+    edge_chunks=[all_edges[c.start:c.stop+1] for c in chunks]
+    factories=[factory(k,e) for k,e in enumerate(edge_chunks)] if factory else [None]*len(chunks)
+    if telluric_provider is not None and cfg.get_bool('tellurics',False):
+        tw, transmission=telluric_provider(schedule,high)
+        if transmission.shape!=(n_exp,len(high)) or not np.allclose(tw,high):
+            raise ValueError('Invalid supplied telluric provider')
+        if not np.isfinite(transmission).all() or np.any((transmission<0)|(transmission>1)):
+            raise ValueError('Invalid supplied telluric transmission')
     if np.any(np.diff(star_wave) <= 0):
         raise ValueError('PHOENIX wavelength grid not monotonic')
     output_dir = Path(output_dir).resolve()
@@ -339,21 +334,16 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
     rng = np.random.default_rng(seed)
     stars, models, sigmas, draws, snrs = [], [], [], [], []
     for i in range(n_exp):
-        rest_star = high/(1.+rv_star[i]/299792.458)
-        rest_planet = high/(1.+rv_planet[i]/299792.458)
-        if rest_star[0] < star_wave[0] or rest_star[-1] > star_wave[-1]:
-            raise ValueError(f'{stellar_source} RV shifted beyond model coverage')
-        stellar_high = np.interp(rest_star, star_wave, star_shape)
-        planet_high = 1.+weight[i]*(np.interp(rest_planet,pw,pf,left=1.,right=1.)-1.)
-        # Convolve the *combined* star x planet x atmosphere once.
-        flux_star_high = stellar_high*transmission[i]
-        flux_model_high = flux_star_high*planet_high
-        lsf_star_wave, star_blurred = broaden_spectrum(high,flux_star_high,resolution=resolution)
-        lsf_model_wave, model_blurred = broaden_spectrum(high,flux_model_high,resolution=resolution)
-        # broaden_spectrum resamples to a log-wavelength grid. Use its returned
-        # wavelength axis, never the original `high` axis: the lengths can differ.
-        star_grid = np.interp(grid, lsf_star_wave, star_blurred)
-        model_grid = np.interp(grid, lsf_model_wave, model_blurred)
+        star_parts=[]; model_parts=[]
+        for e,fac in zip(edge_chunks,factories):
+            tau=fac(i) if fac else None
+            if telluric_provider is not None and cfg.get_bool('tellurics',False):
+                tau=interpolator(air_to_vacuum_nm(high),-np.log(np.clip(transmission[i],1e-10,1.)),'pchip')
+            kw=dict(rv_star=rv_star[i],resolution=resolution,oversampling=oversampling)
+            star_parts.append(forward(e,star_fn,tau,**kw))
+            model_parts.append(forward(e,star_fn,tau,planet_fn,rv_planet=rv_planet[i],weight=weight[i],**kw))
+        star_grid=np.concatenate(star_parts)
+        model_grid=np.concatenate(model_parts)
         star_e, var, _ = electron_budget(grid,star_grid,sky_by_exp[i],cfg,
                                          exposure_s=cfg.get_float('exposure_time'))
         model_e, _, _ = electron_budget(grid,model_grid,sky_by_exp[i],cfg,
@@ -362,7 +352,7 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
         model_var = np.maximum(0.,var-star_e)+model_e
         sigma = np.sqrt(model_var)
         stars.append(star_e); models.append(model_e); sigmas.append(sigma)
-        draws.append(model_e+rng.normal(size=len(grid))*sigma)
+        draws.append(model_e+rng.normal(size=len(grid))*sigma if cfg.get_bool('add_noise',True) else model_e.copy())
         snrs.append(np.divide(star_e,np.sqrt(var),out=np.zeros_like(star_e),where=var>0))
     data = {'wave_0.fits':np.broadcast_to(grid,(n_exp,len(grid))),
             'order_0.fits':np.asarray(draws), 'stellar_flux_0.fits':np.asarray(stars),
@@ -378,12 +368,12 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
             name, a, w = sky_nodes[i] if sky_nodes is not None else ('', '', '')
             writer.writerow([i, float(alt), float(water), name, a, w])
     for filename, array in data.items():
-        hdr=fits.Header({'INSTRUME':instrument,'WAVEMED':'AIR',
+        hdr=fits.Header({'INSTRUME':instrument,'WAVEMED':detector_medium.upper(),
                          'BUNIT':'nm' if filename.startswith('wave') else
                                  'dimensionless' if filename.startswith('snr') else 'electron/resel'})
         fits.writeto(output_dir/filename,array,header=hdr,overwrite=overwrite)
     # No redundant VIOLA spectral comparison; POSEIDON already has its plot.
-    metadata={'backend':'VIOLA_NATIVE_PHOENIX_HDF5_ETC_V0.5', 'instrument':instrument,
+    metadata={'backend':'NATIVE_PIXEL_V1_VIOLA_ETC', 'instrument':instrument,
               'telescope_diameter_m':8.0,
               'resolving_power':resolution,'stellar_vsini_kms':vsini,'magnitude':magnitude,'magnitude_system':'Vega',
               'sky_source':sky_source,
@@ -392,7 +382,8 @@ def make_native_viola_observation(schedule, rv_star, rv_planet, transit_weight,
               'pwv_note':'External HDF5 grids may use an approximate PWV-to-RH mapping; scientific calibration pending',
               'sky_conditions_csv':'viola_sky_conditions.csv',
               'tellurics':cfg.get_bool('tellurics',False),
-              'sampling':'native supplied centers, resolution-element photon counts; overlapping samples correlated in reality',
+              'sampling':'integrated supplied pixel boundaries, resolution-element photon counts; overlapping samples correlated in reality',
+              'forward_oversampling':oversampling,'internal_medium':'vacuum','wavelength_medium':detector_medium,
               'noise':'independent Gaussian samples are approximation; ETC nod/read variance conventions',
               'stellar_normalization':'monochromatic PHOENIX anchor; synthetic filter photometry pending',
               'n_exposures':n_exp,'n_samples':len(grid)}
