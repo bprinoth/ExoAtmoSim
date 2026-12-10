@@ -1,0 +1,196 @@
+"""NE2: empirical star and exposure-level dry/wet columns on native pixels.
+
+Only N2/N3 observations enter the fit. Known columns are used solely in the
+explicit oracle experiment and in post-fit diagnostics. No N1 or truth access.
+"""
+import argparse
+import json
+from pathlib import Path
+import numpy as np
+from scipy import sparse
+from scipy.interpolate import BSpline, PchipInterpolator
+from scipy.sparse.linalg import spsolve
+from scipy.optimize import least_squares
+from .native_extraction import load_segment
+from .native_campaign import digest
+from .observing.native_orders import vacuum
+from .observing.native_pixel_forward import C,pixel_edges,forward
+from .observing.native_linear import detector_response,stellar_knots
+from .observing.native_telluric import load_master
+from .observing.conditions import read_observing_conditions
+
+
+class Joint:
+    def __init__(self,edges,R,rv,y,sigma,valid,airmass,master,spacing,os,floor):
+        self.edges=edges; self.R=R; self.rv=rv; self.am=airmass
+        self.x,self.K=detector_response(edges,R,os)
+        self.knots=stellar_knots(self.x,rv,spacing)
+        self.n=len(self.knots)-4
+        self.D=sparse.diags([np.ones(self.n-2),-2*np.ones(self.n-2),np.ones(self.n-2)],[0,1,2],shape=(self.n-2,self.n),format="csr")
+        self.norm=float(np.median(y[valid]))
+        if not np.isfinite(self.norm) or self.norm<=0: raise ValueError("Invalid scale")
+        self.y=y/self.norm
+        self.g=valid
+        self.sig=np.maximum(sigma/self.norm,floor)
+        self.floor_count=int(np.sum(valid&(sigma/self.norm<floor)))
+        self.w=np.zeros_like(y)
+        self.w[valid]=1/self.sig[valid]
+        w,d,t,self.ref,_,_=load_master(master,edges[0]-.5,edges[-1]+.5)
+        self.lw=np.log(w); self.d=d; self.t=t
+        # Same PCHIP of combined optical depth as the simulator; do not
+        # interpolate dry/wet separately and then sum.
+        self.B=[sparse.csr_matrix(BSpline.design_matrix(self.x-np.log1p(v/C),self.knots,3,extrapolate=False)) for v in rv]
+
+    def tau(self,i,q,x=None):
+        dry,wet=np.exp(q)
+        spline=PchipInterpolator(self.lw,self.am[i]*(dry*self.d+wet*self.t),extrapolate=False)
+        z=spline(self.x if x is None else x)
+        if not np.isfinite(z).all(): raise ValueError("Atmospheric coverage")
+        return np.maximum(z,0.)
+
+    def transmission(self,i,q):
+        return np.exp(-self.tau(i,q))
+
+    def predict(self,i,c,q):
+        return self.K@((self.B[i]@c)*self.transmission(i,q))
+
+    def linear(self,ids,q,lam):
+        n=self.n; H=sparse.csr_matrix((n,n)); rhs=np.zeros(n)
+        N=int(self.g[ids].sum())
+        if not N: raise ValueError("No valid training samples")
+        for i in ids:
+            A=self.K@self.B[i].multiply(self.transmission(i,q[i])[:,None]).tocsr()
+            Aw=A.multiply(self.w[i,:,None]).tocsr()
+            H=H+Aw.T@Aw; rhs+=Aw.T@(self.y[i]*self.w[i])
+        M=H/N+lam*(self.D.T@self.D)/(n-2)+sparse.eye(n)*1e-10
+        c=spsolve(M.tocsc(),rhs/N+1e-10)
+        if not np.isfinite(c).all(): raise ValueError("Invalid stellar solve")
+        return c
+
+    def atmosphere(self,i,c,q,mask=None):
+        star=self.B[i]@c
+        w=self.w[i] if mask is None else self.w[i]*mask
+        def residual(v):
+            return (self.K@(star*self.transmission(i,v))-self.y[i])*w
+        result=least_squares(residual,q,bounds=(np.log([.1,.005]),np.log([5.,30.])),
+            max_nfev=25,ftol=1e-9,xtol=1e-9,gtol=1e-9)
+        return result.x
+
+    def metrics(self,ids,c,q):
+        pred=np.stack([self.predict(i,c,q[i]) for i in ids])
+        g=self.g[ids]; r=pred-self.y[ids]
+        z=r[g]/self.sig[ids][g]
+        return dict(rms_ppm=float(np.sqrt(np.mean(r[g]**2))*1e6),
+            max_abs_ppm=float(np.max(np.abs(r[g]))*1e6),
+            chi2_per_valid=float(np.mean(z*z)),valid=int(g.sum()))
+
+    def optimize(self,ids,c,q,lam,iterations,stage):
+        q=q.copy(); history=[]
+        for j in range(iterations):
+            old=c.copy()
+            for i in ids: q[i]=self.atmosphere(i,c,q[i])
+            c=self.linear(ids,q,lam)
+            m=self.metrics(ids,c,q)
+            m.update(stage=stage,iteration=j+1,stellar_change=float(np.linalg.norm(c-old)/max(np.linalg.norm(old),1e-15)))
+            history.append(m); print(json.dumps(m),flush=True)
+            if j>1 and m["stellar_change"]<1e-8: break
+        return c,q,history
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--campaign",type=Path,required=True)
+    p.add_argument("--master",type=Path,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--seeds",type=int,nargs="+",default=[4,5])
+    p.add_argument("--segment",type=int,default=18)
+    p.add_argument("--window-nm",type=float,nargs=2,default=[2427,2433.5])
+    p.add_argument("--variant",choices=["N2_joint_null","N3_noisy_null"],required=True)
+    p.add_argument("--strategy",choices=["known","oot","flat"],required=True)
+    p.add_argument("--spacing",type=float,default=1.)
+    p.add_argument("--penalty",type=float,default=1e-6)
+    p.add_argument("--oversampling",type=float,default=80.)
+    p.add_argument("--sigma-floor",type=float,default=1e-6,help="Normalized flux uncertainty floor for numerical stability")
+    p.add_argument("--iterations",type=int,default=12)
+    p.add_argument("--oot-iterations",type=int,default=8)
+    a=p.parse_args(argv)
+    if a.spacing<=0 or a.penalty<=0 or a.sigma_floor<=0 or min(a.iterations,a.oot_iterations)<1: p.error("Invalid fit settings")
+    arrays={k:[] for k in ("y","sigma","valid","rv","am","pwv","weight","seed","exposure")}
+    edges=None; R=None; centers=None
+    master_hash=digest(a.master)
+    for seed in a.seeds:
+        root=a.campaign/f"seed_{seed:04d}"
+        w,y,s,g,m=load_segment(root,a.variant,a.segment)
+        if m["master_sha256"]!=master_hash: raise ValueError("Master hash differs from simulator")
+        rv=np.atleast_1d(np.genfromtxt(root/"rv_kms.csv",names=True,delimiter=","))
+        cond=read_observing_conditions(root/"observing_conditions.ecsv")
+        if len(rv)!=len(y) or len(cond)!=len(y) or not np.array_equal(rv["source_exposure"],m["source_exposures"]) or not np.allclose(rv["mid_jd_utc"],cond["midpoint_jd_utc"],rtol=0,atol=1e-8):
+            raise ValueError("Geometry mismatch")
+        vac=vacuum(w,m["wavelength_medium"])
+        ix=np.flatnonzero((vac>=a.window_nm[0])&(vac<=a.window_nm[1]))
+        if len(ix)<8 or np.any(np.diff(ix)!=1): raise ValueError("Invalid window")
+        e=vacuum(pixel_edges(w),m["wavelength_medium"])[ix[0]:ix[-1]+2]
+        if edges is None: edges=e; R=float(m["resolution"]); centers=vac[ix]
+        elif not np.array_equal(e,edges) or R!=float(m["resolution"]): raise ValueError("Common grid required")
+        for k,v in dict(y=y[:,ix],sigma=s[:,ix],valid=g[:,ix],rv=rv["rvstar_observer_kms"],
+                am=np.asarray(cond["airmass"]),pwv=np.asarray(cond["pwv_mm"]),weight=rv["transit_weight"],
+                seed=np.full(len(y),seed),exposure=rv["source_exposure"]).items(): arrays[k].append(v)
+    d={k:np.concatenate(v) for k,v in arrays.items()}
+    J=Joint(edges,R,d["rv"],d["y"],d["sigma"],d["valid"],d["am"],a.master,a.spacing,a.oversampling,a.sigma_floor)
+    ids=np.arange(len(d["rv"])); oot=ids[d["weight"]==0]; it=ids[d["weight"]>0]
+    if not len(oot) or not len(it): raise ValueError("Need OOT and in-transit")
+    q=np.zeros((len(ids),2)); c=np.ones(J.n); history=[]
+    a.output.mkdir(parents=True,exist_ok=False)
+    if a.strategy=="known":
+        q[:,1]=np.log(d["pwv"]/J.ref)
+        c=J.linear(ids,q,a.penalty)
+    else:
+        if a.strategy=="oot":
+            c,q,h=J.optimize(oot,c,q,a.penalty,a.oot_iterations,"oot")
+            history+=h
+            np.savez_compressed(a.output/"oot_fit.npz",coefficients=c,knots=J.knots,ids=oot,log_columns=q[oot])
+            for i in it: q[i]=J.atmosphere(i,c,q[i])
+            c0=c.copy()
+            # OOT-only star prediction, conditional atmosphere fitted on each IT exposure.
+            (a.output/"oot_summary.json").write_text(json.dumps(dict(oot=J.metrics(oot,c0,q),in_transit_conditional=J.metrics(it,c0,q)),indent=2))
+        c,q,h=J.optimize(ids,c,q,a.penalty,a.iterations,"all")
+        history+=h
+    pred=np.stack([J.predict(i,c,q[i]) for i in ids])
+    fn=BSpline(J.knots,c,3,extrapolate=False)
+    rest=np.linspace(J.knots[3],J.knots[-4],3*J.n)
+    # Verify sparse prediction against direct native forward reference for
+    # a small fixed subset. Never evaluate against intrinsic generating truth.
+    check=np.unique(np.linspace(0,len(ids)-1,12,dtype=int))
+    delta=[]
+    if np.min(fn(rest))>=0:
+        for i in check:
+            ref=forward(edges,fn,lambda x:J.tau(i,q[i],x),rv_star=d["rv"][i],resolution=R,oversampling=160)
+            delta.append((pred[i]-ref)*1e6)
+    op=None if not delta else dict(rms_ppm=float(np.sqrt(np.mean(np.asarray(delta)**2))),max_abs_ppm=float(np.max(np.abs(delta))))
+    dry,wet=np.exp(q).T; pwv=wet*J.ref
+    report=dict(strategy=a.strategy,variant=a.variant,exposures=len(ids),oot_exposures=len(oot),in_transit_exposures=len(it),
+        pixels=len(centers),normalization=J.norm,spacing_kms=a.spacing,penalty=a.penalty,sigma_floor=a.sigma_floor,
+        floored_valid_samples=J.floor_count,all=J.metrics(ids,c,q),oot=J.metrics(oot,c,q),in_transit=J.metrics(it,c,q),
+        sparse_vs_reference=op,minimum_stellar_flux=float(np.min(fn(rest))),
+        pwv_rmse_mm=float(np.sqrt(np.mean((pwv-d["pwv"])**2))),dry_scale_rmse=float(np.sqrt(np.mean((dry-1)**2))),
+        history=history,limitations="Conditional block-coordinate MAP-like fit; no posterior. Fixed regularization, no predictive selection yet. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
+    np.savez_compressed(a.output/"joint_fit.npz",wavelength_nm=centers,edges_nm=edges,
+        rest_wavelength_nm=np.exp(rest),stellar_flux=fn(rest),knots=J.knots,coefficients=c,
+        predicted=pred,observed=J.y,valid=J.g,sigma_effective=J.sig,normalization=J.norm,
+        residual_ppm=(pred-J.y)*1e6,exposure_seed=d["seed"],source_exposure=d["exposure"],transit_weight=d["weight"],
+        pwv_mm=pwv,dry_scale=dry,pwv_reference_mm=d["pwv"],log_columns=q)
+    (a.output/"summary.json").write_text(json.dumps(report,indent=2))
+    print(json.dumps({k:v for k,v in report.items() if k!="history"}),flush=True)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig,ax=plt.subplots(4,1,figsize=(12,10),layout="constrained")
+    ax[0].plot(np.exp(rest),fn(rest)); ax[0].set(xlabel="Rest vacuum nm",ylabel="Stellar flux")
+    i=it[len(it)//2]
+    ax[1].plot(centers,J.y[i],label="Observed"); ax[1].plot(centers,pred[i],ls="--",label="Model"); ax[1].legend()
+    ax[2].plot(centers,(pred[i]-J.y[i])*1e6); ax[2].set(ylabel="Residual ppm",xlabel="Detector vacuum nm")
+    ax[3].plot(ids,d["pwv"],label="Reference (scoring only)"); ax[3].plot(ids,pwv,label="Inferred"); ax[3].legend(); ax[3].set(ylabel="PWV mm",xlabel="Exposure index")
+    fig.savefig(a.output/"joint_fit.png",dpi=150); plt.close(fig)
+
+
+if __name__=="__main__": main()
