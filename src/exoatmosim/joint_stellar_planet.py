@@ -332,7 +332,7 @@ def load_oot(folder,wave):
     return rows
 
 
-def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged,support=None):
+def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged,support=None,planet_component=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -355,7 +355,8 @@ def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged,support=No
             sigma=d["sigma"],prediction=pred,stellar=stellar,telluric=tell,
             continuum=cont,planet=planet,alpha=alpha,path=d["path"])
         plot_exposure_pixels(out/f"order_{order}_{tag}_components.png",arrays,
-            label+" | "+tag+" | "+Path(d["path"]).name)
+            label+" | "+tag+" | "+Path(d["path"]).name,
+            planet_component=planet_component)
         np.savez_compressed(out/f"order_{order}_{tag}_components.npz",**arrays)
 
 
@@ -523,7 +524,7 @@ def main(argv=None):
             with np.load(a.output/f"order_{order}_alpha_{best:03d}_checkpoint.npz",allow_pickle=False) as f:
                 fitted=f["flux"]; packed=f["q"]; offsets=f["offsets"]
                 for i,d in enumerate(rows): d["q"]=packed[offsets[i]:offsets[i+1]].copy()
-            plot_diagnostics(a.output,order,wave,initial,fitted,rows,alphas[best],results[best]["converged"],support=support)
+            plot_diagnostics(a.output,order,wave,initial,fitted,rows,alphas[best],results[best]["converged"],support=support,planet_component=a.recover_component)
     report.update(inject_component=a.inject_component,recover_component=a.recover_component,continuum_mode=a.continuum_mode,stellar_regularizer="log_flux" if a.continuum_mode!="legacy" else "linear_flux",continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     total=np.sum([[r["objective"] for r in v["profile"]] for v in report["orders"].values()],axis=0)
     rel=total-total.min()
