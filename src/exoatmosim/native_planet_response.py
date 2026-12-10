@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import numpy as np
 from scipy.interpolate import BSpline
+from scipy.integrate import trapezoid
 from scipy.linalg import lstsq
 from .observing.native_pixel_forward import C
 
@@ -28,7 +29,7 @@ def profile_metrics(v,y):
             right=np.interp(peak/2,y[j-1:j+1][::-1],v[j-1:j+1][::-1])
             fwhm=float(right-left)
     return dict(peak_ppm=peak,centroid_peak_kms=float(v[k]),fwhm_kms=fwhm,
-        area_ppm_kms=float(np.trapz(y,v)),negative_area_ppm_kms=float(np.trapz(np.minimum(y,0),v)))
+        area_ppm_kms=float(trapezoid(y,v)),negative_area_ppm_kms=float(trapezoid(np.minimum(y,0),v)))
 
 
 def analyze(path,output,widths,amplitude,positions):
