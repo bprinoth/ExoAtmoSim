@@ -5,6 +5,8 @@ columns are estimated from calibration pixels and scored on disjoint pixels.
 The final all-exposure fit is separate from predictive scoring.
 """
 import numpy as np
+import json
+from pathlib import Path
 from .native_profile import optimize_profile, local
 
 
@@ -49,7 +51,7 @@ def heldout(J,ids,c,q,score):
                 valid=count),np.array(qs)
 
 
-def select_penalty(J,seed,exposure,weight,penalties,iterations,warm_iterations,initial_floor):
+def select_penalty(J,seed,exposure,weight,penalties,iterations,warm_iterations,initial_floor,diagnostics_path=None):
     train,val,test,score=partitions(seed,exposure,weight,J.y.shape[1])
     q=np.zeros((len(seed),2)); c=np.ones(J.n)
     orig_sig=J.sig.copy(); orig_w=J.w.copy()
@@ -71,12 +73,14 @@ def select_penalty(J,seed,exposure,weight,penalties,iterations,warm_iterations,i
         rec=dict(penalty=float(lam),validation=v,status=h[-1]["status"],history=h,
                  minimum_coefficient=float(ci.min()),maximum_coefficient=float(ci.max()))
         trials.append(rec)
+        if diagnostics_path is not None:
+            Path(diagnostics_path).write_text(json.dumps(dict(candidates=trials,warm_history=history,train_ids=train.tolist(),validation_ids=val.tolist(),test_ids=test.tolist()),indent=2))
         print("candidate",lam,v,rec["status"],flush=True)
         if rec["status"]!="stationarity_verified":
             continue
         if best is None or v["chi2_per_valid"]<best[0]:
             best=(v["chi2_per_valid"],float(lam),ci,qi)
-    if best is None: raise RuntimeError("No candidate achieved verified stationarity")
+    if best is None: raise RuntimeError("No candidate achieved verified stationarity; inspect candidate diagnostics and terminal stationarity certificates")
     _,lam,c,q=best
     test_result,_=heldout(J,test,c,q,score)
     report=dict(selected_penalty=lam,candidates=trials,heldout_test=test_result,
