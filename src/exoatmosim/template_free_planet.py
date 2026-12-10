@@ -234,7 +234,7 @@ def plot_result(path,grid,result,truth,label,truth_label="Injected POSEIDON (dif
     fig,ax=plt.subplots(3,1,figsize=(14,8),sharex=True,layout="constrained",
                         gridspec_kw={"height_ratios":[3,2,1]})
     if truth is not None:
-        ax[0].plot(grid,truth,color=".6",lw=.8,label="Injected POSEIDON (differential)")
+        ax[0].plot(grid,truth,color=".6",lw=.8,label=truth_label)
         filtered=response@truth
         ax[0].plot(grid,filtered,color=".25",lw=1,label=("Joint" if result.get("joint_curvature_used",False) else "Conditional")+" response × injected truth")
         ax[1].plot(grid,d-filtered,".",ms=2,color="tab:purple")
@@ -264,6 +264,9 @@ def main(argv=None):
     p.add_argument("--noisy",action="store_true")
     p.add_argument("--noise-seed",type=int,default=2001)
     p.add_argument("--dv",type=float,default=3.)
+    p.add_argument("--stellar-window-nm",type=float,nargs=2,help="Crop stellar grid by a predetermined wavelength interval; planet grid follows native coverage")
+    p.add_argument("--diagnostic-weight-scale",type=float,default=1.,help="Synthetic-only information stress test: divide sigma by this factor, do not change flux")
+    p.add_argument("--direct-joint",action="store_true",help="Start simultaneous GN from empirical star and zero planet, without alternating warm-up")
     p.add_argument("--smooth-ppm",type=float,default=300.)
     p.add_argument("--anchor-ppm",type=float,default=1000.)
     p.add_argument("--rv-offset",type=float,default=0.)
@@ -283,6 +286,10 @@ def main(argv=None):
     if a.noisy and a.component=="observed": p.error("--noisy applies only to synthetic controls")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
     if a.holdout_stride and (a.holdout_stride<3 or a.stellar_mode!="joint" or a.component!="observed"): p.error("Holdout requires observed joint fit and stride >=3")
+    if not np.isfinite(a.diagnostic_weight_scale) or a.diagnostic_weight_scale<=0: p.error("Invalid diagnostic weight scale")
+    if a.diagnostic_weight_scale!=1 and a.component!="observed": p.error("Use prepared synthetic observations for weight stress tests")
+    if a.stellar_window_nm is not None and (not np.isfinite(a.stellar_window_nm).all() or not 0<a.stellar_window_nm[0]<a.stellar_window_nm[1]): p.error("Invalid stellar window")
+    if a.direct_joint and not a.simultaneous: p.error("Direct joint requires simultaneous refinement")
     if a.simultaneous and not a.joint_curvature: p.error("Simultaneous refinement requires --joint-curvature")
     if not np.isfinite(a.joint_tol) or a.joint_tol<=0 or a.joint_iterations<1: p.error("Invalid joint tolerance")
     if a.joint_curvature and a.stellar_mode!="joint": p.error("Joint curvature requires joint stellar mode")
@@ -298,7 +305,13 @@ def main(argv=None):
         with np.load(fitdir/"stellar.npz",allow_pickle=False) as f:
             wave=f["wavelength_nm"]; star=f["flux"]; info=f["diagonal_information"]
             if str(f["sampling"])!="prebroadened" or str(f["wavelength_medium"])!="air": raise ValueError("Wrong stellar convention")
+        # Freeze the support threshold on the full original stellar grid.
         support=info>float(settings["min_information_fraction"])*info.max()
+        if a.stellar_window_nm is not None:
+            lo,hi=a.stellar_window_nm
+            keep=(wave>=lo)&(wave<=hi)
+            if keep.sum()<30: raise ValueError("Too few stellar nodes in window")
+            wave,star,info,support=(v[keep].copy() for v in (wave,star,info,support))
         initial_star=star.copy()
         data=[]; truths=[]; oot=[]; stellar_truth_paths=[]
         for seed in a.seeds:
@@ -323,6 +336,9 @@ def main(argv=None):
         hi=max(np.log(d["planet_rest"][d["mask"]].max()*(1+float(d["planet_rv"])/C)/(1+(float(d["planet_rv"])+a.rv_offset)/C)) for d in data)
         grid=np.exp(np.linspace(lo-1e-10,hi+1e-10,int(np.ceil((hi-lo)*C/a.dv))+1))
         rows=prepare_rows(data,wave,grid,a.rv_offset)
+        if a.diagnostic_weight_scale!=1:
+            for row in oot+rows: row["sigma"]=row["sigma"]/a.diagnostic_weight_scale
+        del data
         held=[]
         if a.holdout_stride:
             counts={}
@@ -341,9 +357,16 @@ def main(argv=None):
                 tmp=out/"alternating_checkpoint.tmp.npz"
                 np.savez_compressed(tmp,stellar_flux=s,depth=d,history=json.dumps(h))
                 tmp.replace(out/"alternating_checkpoint.npz")
-            star,result=alternate(oot,rows,star,support,len(grid),a.smooth_ppm,a.anchor_ppm,
-                float(settings["smooth"]),float(settings.get("anchor",.3)),a.cycles,a.iterations,
-                star_iterations=a.star_iterations,checkpoint=checkpoint)
+            if a.direct_joint:
+                n=len(grid)
+                if not 3<=n<=3000: raise ValueError("Direct dense pilot requires 3–3000 planetary nodes")
+                D=sparse.diags([1.,-2.,1.],[0,1,2],shape=(n-2,n))
+                R=(D.T@D/a.smooth_ppm**2+sparse.eye(n)/a.anchor_ppm**2).toarray()
+                result=dict(depth=np.zeros(n),prior_precision=R,history=[],converged=True)
+            else:
+                star,result=alternate(oot,rows,star,support,len(grid),a.smooth_ppm,a.anchor_ppm,
+                    float(settings["smooth"]),float(settings.get("anchor",.3)),a.cycles,a.iterations,
+                    star_iterations=a.star_iterations,checkpoint=checkpoint)
         else:
             result=solve_spectrum(rows,star,len(grid),a.smooth_ppm,a.anchor_ppm,a.iterations)
         if a.joint_curvature:
@@ -354,6 +377,7 @@ def main(argv=None):
                 from .template_free_curvature import refine_joint
                 star,depth,joint,hist,ok=refine_joint(oot,rows,star,result["depth"],*args,tol=a.joint_tol,iterations=a.joint_iterations)
                 result.update(depth=depth,converged=ok,simultaneous_history=hist)
+                if a.direct_joint: result["history"]=[v["objective"] for v in hist]
                 # Recompute conditional comparison at the final joint point.
                 from scipy.linalg import cho_factor,cho_solve
                 P=joint["conditional_information"]
@@ -396,6 +420,7 @@ def main(argv=None):
             rms_ppm=float(np.sqrt(np.mean(result["depth"]**2))),effective_dof=float(np.trace(result["response"])),
             median_curvature_sigma_ppm=float(np.median(np.sqrt(np.diag(result["covariance"])))),
             predictive=predictive,simultaneous_history=result.get("simultaneous_history",[]),joint_curvature_used=a.joint_curvature,joint_predicted_decrease=result.get("joint_predicted_decrease"),
+            diagnostic_weight_scale=a.diagnostic_weight_scale,stellar_window_nm=a.stellar_window_nm,
             median_detector_sigma_ppm=float(np.median(np.sqrt(np.maximum(0,np.diag(result["detector_noise_covariance"]))))) if a.joint_curvature else None)
         (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     return 0 if all(v["converged"] for v in report["orders"].values()) else 1
