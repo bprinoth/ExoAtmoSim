@@ -12,7 +12,7 @@ from scipy.interpolate import BSpline, PchipInterpolator
 from scipy.sparse.linalg import spsolve
 from scipy.optimize import least_squares
 from .native_extraction import load_segment
-from .observing.native_joint_solver import optimize_joint
+from .observing.native_profile import optimize_profile
 from .native_campaign import digest
 from .observing.native_orders import vacuum
 from .observing.native_pixel_forward import C,pixel_edges,forward
@@ -87,7 +87,7 @@ class Joint:
             chi2_per_valid=float(np.mean(z*z)),valid=int(g.sum()))
 
     def optimize(self,ids,c,q,lam,iterations,stage):
-        return optimize_joint(self,ids,c,q,lam,iterations,stage)
+        return optimize_profile(self,ids,c,q,lam,iterations,stage)
 
 
 
@@ -105,6 +105,8 @@ def main(argv=None):
     p.add_argument("--penalty",type=float,default=1e-6)
     p.add_argument("--oversampling",type=float,default=80.)
     p.add_argument("--sigma-floor",type=float,default=1e-6,help="Normalized flux uncertainty floor for numerical stability")
+    p.add_argument("--initial-sigma-floor",type=float,default=0.01)
+    p.add_argument("--warm-iterations",type=int,default=15)
     p.add_argument("--iterations",type=int,default=40)
     p.add_argument("--oot-iterations",type=int,default=25)
     a=p.parse_args(argv)
@@ -137,10 +139,21 @@ def main(argv=None):
     a.output.mkdir(parents=True,exist_ok=False)
     if a.strategy=="known":
         q[:,1]=np.log(d["pwv"]/J.ref)
-        c,q,h=optimize_joint(J,ids,c,q,a.penalty,a.iterations,'known',known=True)
+        c,q,h=optimize_profile(J,ids,c,q,a.penalty,a.iterations,'known',known=True)
         history+=h
     else:
         if a.strategy=="oot":
+            target=J.w.copy()
+            original_sig=J.sig.copy()
+            J.sig=np.maximum(original_sig,a.initial_sigma_floor)
+            J.w[J.g]=1/J.sig[J.g]
+            c,q,h=J.optimize(oot,c,q,max(a.penalty,1e-4),a.warm_iterations,"oot_stabilized")
+            history+=h
+            J.sig=np.maximum(original_sig,max(a.sigma_floor,a.initial_sigma_floor*.1))
+            J.w[J.g]=1/J.sig[J.g]
+            c,q,h=J.optimize(oot,c,q,max(a.penalty,1e-6),a.warm_iterations,"oot_intermediate")
+            history+=h
+            J.sig=original_sig; J.w=target
             c,q,h=J.optimize(oot,c,q,a.penalty,a.oot_iterations,"oot")
             history+=h
             np.savez_compressed(a.output/"oot_fit.npz",coefficients=c,knots=J.knots,ids=oot,log_columns=q[oot])
@@ -168,7 +181,7 @@ def main(argv=None):
         floored_valid_samples=J.floor_count,all=J.metrics(ids,c,q),oot=J.metrics(oot,c,q),in_transit=J.metrics(it,c,q),
         sparse_vs_reference=op,minimum_stellar_flux=float(np.min(fn(rest))),
         pwv_rmse_mm=float(np.sqrt(np.mean((pwv-d["pwv"])**2))),dry_scale_rmse=float(np.sqrt(np.mean((dry-1)**2))),
-        history=history,solver='positive_log_spline_joint_damped_GN',convergence_status=history[-1].get('status'),limitations="Joint penalized Gauss-Newton fit; no posterior. Broad coefficient and atmospheric bounds; poorly constrained modes remain prior dependent. Fixed regularization, no predictive selection yet. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
+        history=history,solver='native_variable_projection_preconditioned_LSMR',convergence_status=history[-1].get('status'),limitations="Profiled penalized Gauss-Newton fit; no posterior. Broad coefficient and atmospheric bounds; poorly constrained modes remain prior dependent. Fixed regularization, no predictive selection yet. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
     np.savez_compressed(a.output/"joint_fit.npz",wavelength_nm=centers,edges_nm=edges,
         rest_wavelength_nm=np.exp(rest),stellar_flux=fn(rest),knots=J.knots,coefficients=c,
         predicted=pred,observed=J.y,valid=J.g,sigma_effective=J.sig,normalization=J.norm,
