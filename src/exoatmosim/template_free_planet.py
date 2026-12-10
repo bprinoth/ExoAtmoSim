@@ -236,13 +236,13 @@ def plot_result(path,grid,result,truth,label):
     if truth is not None:
         ax[0].plot(grid,truth,color=".6",lw=.8,label="Injected POSEIDON (differential)")
         filtered=response@truth
-        ax[0].plot(grid,filtered,color=".25",lw=1,label="Conditional response × injected truth")
+        ax[0].plot(grid,filtered,color=".25",lw=1,label=("Joint" if result.get("joint_curvature_used",False) else "Conditional")+" response × injected truth")
         ax[1].plot(grid,d-filtered,".",ms=2,color="tab:purple")
         ax[1].set_ylabel("Recovered − expected (ppm)")
     else:
         ax[1].plot(grid,d/sigma,".",ms=2,color="tab:purple")
-        ax[1].set_ylabel("Depth / conditional sigma")
-    ax[0].fill_between(grid,d-sigma,d+sigma,color="tab:purple",alpha=.14,label="Conditional curvature ±1σ")
+        ax[1].set_ylabel("Depth / curvature sigma")
+    ax[0].fill_between(grid,d-sigma,d+sigma,color="tab:purple",alpha=.14,label=("Joint" if result.get("joint_curvature_used",False) else "Conditional")+" curvature ±1σ")
     ax[0].plot(grid,d,".",ms=2,color="tab:purple",label="Template-free absorption")
     ax[0].axhline(0,color=".6",lw=.7); ax[0].set_ylabel("Differential absorption (ppm)")
     ax[0].legend(ncol=2,fontsize=9); ax[0].set_title(label)
@@ -270,6 +270,7 @@ def main(argv=None):
     p.add_argument("--iterations",type=int,default=8)
     p.add_argument("--stellar-mode",choices=("fixed","truth","joint"),default="fixed")
     p.add_argument("--oot-noiseless",action="store_true")
+    p.add_argument("--joint-curvature",action="store_true",help="Propagate stellar and exposure nuisance freedom through local joint curvature")
     p.add_argument("--cycles",type=int,default=12)
     p.add_argument("--star-iterations",type=int,default=30)
     p.add_argument("--output",type=Path,required=True)
@@ -277,12 +278,13 @@ def main(argv=None):
     if not np.isfinite([a.dv,a.smooth_ppm,a.anchor_ppm,a.rv_offset]).all() or min(a.dv,a.smooth_ppm,a.anchor_ppm)<=0 or a.iterations<1: p.error("Invalid solver settings")
     if a.noisy and a.component=="observed": p.error("--noisy applies only to synthetic controls")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
+    if a.joint_curvature and a.stellar_mode!="joint": p.error("Joint curvature requires joint stellar mode")
     if a.stellar_mode=="truth" and a.component=="observed": p.error("Truth star is synthetic-control only")
     if a.oot_noiseless and (a.stellar_mode!="joint" or a.component=="observed"): p.error("Noiseless OOT requires joint synthetic control")
     if min(a.cycles,a.star_iterations)<1: p.error("Invalid alternating settings")
     a.output.mkdir(parents=True,exist_ok=False)
     report=dict(settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},orders={},
-                limitations="Stationary shared spectrum; fixed, truth-control or alternating star; conditional local curvature only even for joint mode; no stellar uncertainty; legacy prebroadened simulation; regularized continuum gauge; synthetic controls use injection truth only outside estimator.")
+                limitations="Stationary shared spectrum; fixed, truth-control or alternating star; local Gauss-Newton curvature; stellar freedom included only with --joint-curvature; no full nonlinear posterior; legacy prebroadened simulation; regularized continuum gauge; synthetic controls use injection truth only outside estimator.")
     for order in a.orders:
         folder=a.root/f"order_{order}"; fitdir=folder/a.stellar_fit_name
         settings=json.loads((fitdir/"fit.json").read_text())["settings"]
@@ -328,6 +330,15 @@ def main(argv=None):
                 star_iterations=a.star_iterations,checkpoint=checkpoint)
         else:
             result=solve_spectrum(rows,star,len(grid),a.smooth_ppm,a.anchor_ppm,a.iterations)
+        if a.joint_curvature:
+            if not result["converged"]: raise RuntimeError("Alternating fit not converged; refusing joint uncertainty calculation")
+            from .template_free_curvature import joint_curvature
+            joint=joint_curvature(oot,rows,star,result["depth"],support,float(settings["smooth"]),float(settings.get("anchor",.3)),result["prior_precision"])
+            result["conditional_covariance"]=result["covariance"]
+            result["conditional_response"]=result["response"]
+            result.pop("augmented_noise_covariance",None)
+            result.update(joint)
+            result["joint_curvature_used"]=True
         truth=None
         if truths and a.rv_offset==0:
             curves=[]
@@ -350,7 +361,9 @@ def main(argv=None):
         plot_result(out/"planet_recovery.png",grid,result,truth,f"Order {order} | {a.component} | converged={result['converged']}")
         report["orders"][str(order)]=dict(n_exposures=len(rows),n_nodes=len(grid),history=result["history"],alternating_history=result.get("alternating_history",[]),converged=result["converged"],
             rms_ppm=float(np.sqrt(np.mean(result["depth"]**2))),effective_dof=float(np.trace(result["response"])),
-            median_conditional_sigma_ppm=float(np.median(np.sqrt(np.diag(result["covariance"])))))
+            median_curvature_sigma_ppm=float(np.median(np.sqrt(np.diag(result["covariance"])))),
+            joint_curvature_used=a.joint_curvature,joint_predicted_decrease=result.get("joint_predicted_decrease"),
+            median_detector_sigma_ppm=float(np.median(np.sqrt(np.maximum(0,np.diag(result["detector_noise_covariance"]))))) if a.joint_curvature else None)
         (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     return 0 if all(v["converged"] for v in report["orders"].values()) else 1
 
