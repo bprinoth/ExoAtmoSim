@@ -1,0 +1,121 @@
+"""Truth-isolated legacy simulation workflow.
+
+Prepare writes only observation exports to data/ and comparison spectra to
+a separate truth directory. Fit accepts no simulation path or truth option.
+Score opens truth only after the fit has finished.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import numpy as np
+from .template_free_planet import read_epoch, synthetic_inputs, main as fit_main, plot_result
+
+
+def digest(path):
+    h=hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+    return h.hexdigest()
+
+
+def prepare(a):
+    data=a.output/"data"; truth=a.output/"truth"
+    data.mkdir(parents=True,exist_ok=False); truth.mkdir()
+    for order in a.orders:
+        src=a.root/f"order_{order}"; dst=data/f"order_{order}"; dst.mkdir()
+        fit=src/"stellar_selected"
+        shutil.copytree(fit,dst/"stellar_selected")
+        settings=json.loads((fit/"fit.json").read_text())["settings"]
+        with np.load(fit/"stellar.npz",allow_pickle=False) as f:
+            wave=f["wavelength_nm"]; star=f["flux"]; info=f["diagonal_information"]
+        support=info>float(settings["min_information_fraction"])*info.max()
+        for seed in a.seeds:
+            tag=f"seed_{seed:04d}"; run=a.sim/tag
+            manifest=json.loads((run/"run_manifest.json").read_text())
+            source=src/f"transit_{tag}"
+            ds=read_epoch(source,wave,star,support,seed)
+            pw,pf,b=synthetic_inputs(ds,run/f"{a.planet}.fits",manifest,(wave[0],wave[-1]),a.component,a.noisy,a.noise_seed,seed,order)
+            dest=dst/f"transit_{tag}"; dest.mkdir()
+            meta=json.loads((source/"selection.json").read_text())
+            # No source simulation path is necessary for the blind estimator.
+            meta["run"]=str((data/tag).resolve())
+            (dest/"selection.json").write_text(json.dumps(meta,indent=2))
+            for d in ds:
+                path=Path(d["path"])
+                with np.load(path,allow_pickle=False) as f:
+                    arrays={k:f[k] for k in f.files}
+                arrays.update(y=d["y"],sigma=d["sigma"])
+                np.savez_compressed(dest/path.name,**arrays)
+            oot=dst/f"oot_{tag}"
+            shutil.copytree(src/f"oot_{tag}",oot)
+            om=json.loads((oot/"selection.json").read_text()); om["run"]=str((data/tag).resolve())
+            (oot/"selection.json").write_text(json.dumps(om,indent=2))
+            if a.oot_noiseless:
+                for path in (oot/"train").glob("jax_*.npz"):
+                    with np.load(path,allow_pickle=False) as f: arrays={k:f[k] for k in f.files}
+                    mask=arrays["train"]
+                    arrays["y"]=arrays["y"].copy()
+                    arrays["y"][mask]=arrays["sigma"][mask]*float(manifest["constant_snr"])
+                    np.savez_compressed(path,**arrays)
+            v=-1e6*(pf-1-b) if a.component=="differential" else np.zeros_like(pf)
+            np.savez_compressed(truth/f"order_{order}_{tag}.npz",wavelength_nm=pw,depth=v)
+    (data/"dataset.json").write_text(json.dumps(dict(orders=a.orders,seeds=a.seeds),indent=2))
+
+
+def fit(a):
+    meta=json.loads((a.data/"dataset.json").read_text())
+    # Legacy observed CLI uses sim only for matching the synthetic export
+    # provenance string; no simulation file is opened in observed mode.
+    args=["--root",str(a.data),"--sim",str(a.data),"--planet","blind",
+          "--seeds",*map(str,meta["seeds"]),"--orders",*map(str,meta["orders"]),
+          "--stellar-mode","joint","--joint-curvature","--simultaneous",
+          "--cycles","30","--star-iterations","50","--output",str(a.output),
+          "--smooth-ppm",str(a.smooth_ppm),"--anchor-ppm",str(a.anchor_ppm)]
+    return fit_main(args)
+
+
+def score(a):
+    report=json.loads((a.fit/"summary.json").read_text())
+    if not all(v["converged"] for v in report["orders"].values()): raise ValueError("Fit not converged")
+    for order in report["orders"]:
+        folder=a.fit/f"order_{order}"; path=folder/"planet_spectrum.npz"
+        before=digest(path)
+        with np.load(path,allow_pickle=False) as f:
+            result={k:f[k] for k in ("depth","covariance","response","information")}
+            grid=f["wavelength_nm"]
+        curves=[]
+        for p in sorted(a.truth.glob(f"order_{order}_seed_*.npz")):
+            with np.load(p,allow_pickle=False) as f:
+                if grid.min()<f["wavelength_nm"][0] or grid.max()>f["wavelength_nm"][-1]: raise ValueError("Truth coverage")
+                curves.append(np.interp(grid,f["wavelength_nm"],f["depth"]))
+        if not curves or not all(np.allclose(v,curves[0],atol=.001) for v in curves): raise ValueError("Missing or variable truth")
+        truth=curves[0]; expected=result["response"]@truth
+        result["joint_curvature_used"]=True
+        plot_result(folder/"blind_validation.png",grid,result,truth,"Independent extraction | post-fit validation")
+        np.savez_compressed(folder/"blind_validation.npz",wavelength_nm=grid,truth_ppm=truth,expected_ppm=expected)
+        assert before==digest(path)
+        (folder/"blind_validation.json").write_text(json.dumps(dict(fit_sha256=before,
+            rms_error_ppm=float(np.sqrt(np.mean((result["depth"]-expected)**2))),
+            truth_rms_ppm=float(np.sqrt(np.mean(truth**2)))),indent=2))
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest="command",required=True)
+    q=sub.add_parser("prepare")
+    for key in ("root","sim","output"): q.add_argument("--"+key,type=Path,required=True)
+    q.add_argument("--planet",required=True); q.add_argument("--orders",type=int,nargs="+",default=[6])
+    q.add_argument("--seeds",type=int,nargs="+",default=[4,5])
+    q.add_argument("--component",choices=("differential","null","broadband"),required=True)
+    q.add_argument("--noisy",action="store_true"); q.add_argument("--oot-noiseless",action="store_true")
+    q.add_argument("--noise-seed",type=int,default=2001)
+    q=sub.add_parser("fit"); q.add_argument("--data",type=Path,required=True); q.add_argument("--output",type=Path,required=True)
+    q.add_argument("--smooth-ppm",type=float,default=300.); q.add_argument("--anchor-ppm",type=float,default=1000.)
+    q=sub.add_parser("score"); q.add_argument("--fit",type=Path,required=True); q.add_argument("--truth",type=Path,required=True)
+    a=p.parse_args()
+    return {"prepare":prepare,"fit":fit,"score":score}[a.command](a)
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
