@@ -78,12 +78,19 @@ def prepare(a):
             shutil.copy2(src/f"oot_{tag}"/"selection.json",oot/"selection.json")
             om=json.loads((oot/"selection.json").read_text()); om["run"]=str((data/tag).resolve())
             (oot/"selection.json").write_text(json.dumps(om,indent=2))
-            if a.oot_noiseless:
+            if a.oot_noiseless or a.snr is not None:
                 for path in (oot/"train").glob("jax_*.npz"):
                     with np.load(path,allow_pickle=False) as f: arrays={k:f[k] for k in f.files}
                     mask=arrays["train"]
                     arrays["y"]=arrays["y"].copy()
-                    arrays["y"][mask]=arrays["sigma"][mask]*float(manifest["constant_snr"])
+                    noiseless=arrays["sigma"][mask]*float(manifest["constant_snr"])
+                    if a.snr is not None: arrays["sigma"][mask]=noiseless/a.snr
+                    arrays["y"][mask]=noiseless
+                    if not a.oot_noiseless:
+                        # independent OOT noise stream, stable per exposure file
+                        index=int(path.stem.split("_")[-1])
+                        rng=np.random.default_rng(np.random.SeedSequence([a.noise_seed,seed,order,index,987]))
+                        arrays["y"][mask]+=arrays["sigma"][mask]*rng.standard_normal(mask.sum())
                     np.savez_compressed(path,**arrays)
             v=evaluate(pw,lines) if custom else (-1e6*(pf-1-b) if a.component=="differential" else np.zeros_like(pf))
             np.savez_compressed(truth/f"order_{order}_{tag}.npz",wavelength_nm=pw,depth=v)
