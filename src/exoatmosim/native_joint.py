@@ -147,7 +147,8 @@ def main(argv=None):
     else:
         if a.strategy=="oot" and a.predictive_penalties is not None:
             a.penalty,c,q,selection=select_penalty(J,d["seed"],d["exposure"],d["weight"],
-                a.predictive_penalties,a.iterations,a.warm_iterations,a.initial_sigma_floor)
+                a.predictive_penalties,a.iterations,a.warm_iterations,a.initial_sigma_floor,
+                diagnostics_path=a.output/'candidate_diagnostics.json')
             (a.output/"predictive_selection.json").write_text(json.dumps(selection,indent=2))
             c,q,h=J.optimize(oot,c,q,a.penalty,a.oot_iterations,"oot")
             history+=h
