@@ -114,12 +114,15 @@ def projected_system(rows,star,depth):
 def dense_profile(H,blocks):
     """Small per-order pilot: exact dense Schur complement, bounded size."""
     out=H.toarray()
-    for V in blocks: out-=V@V.T
+    for start in range(0,len(blocks),64):
+        V=np.concatenate(blocks[start:start+64],axis=1)
+        out-=V@V.T
     return (out+out.T)*.5
 
 
 def solve_spectrum(rows,star,n,smooth,anchor,iterations=8,tol=.005):
     from scipy.linalg import cho_factor,cho_solve
+    if n<3: raise ValueError("Need at least three planetary nodes")
     if n>3000: raise ValueError("Pilot dense covariance limited to 3000 nodes; increase --dv")
     D=sparse.diags([1.,-2.,1.],[0,1,2],shape=(n-2,n))
     # Prior widths specified in ppm, not flux units.
@@ -134,7 +137,7 @@ def solve_spectrum(rows,star,n,smooth,anchor,iterations=8,tol=.005):
         step=cho_solve(fac,b-R@depth)
         predicted=float((b-R@depth)@step)
         print(f"  iteration {i}: objective={cost:.9f}, predicted decrease={predicted:.6g}, max step={np.max(np.abs(step)):.3g} ppm",flush=True)
-        if predicted<tol:
+        if 0<=predicted<tol:
             converged=True; break
         if i==iterations: break
         # The multiplicative model is nearly linear at ppm amplitudes;
@@ -153,11 +156,11 @@ def solve_spectrum(rows,star,n,smooth,anchor,iterations=8,tol=.005):
         else: raise RuntimeError("Template-free step failed")
     covariance=cho_solve(fac,np.eye(n))
     response=covariance@K
-    # Conditional noise covariance (sandwich); posterior curvature inverse
-    # additionally includes the assumed Gaussian regularizer.
+    # Augmented-likelihood sandwich: treats nuisance prior pseudo-data
+    # as random too; not a calibrated repeated-detector-noise covariance.
     noise_covariance=response@covariance
     return dict(depth=depth,information=K,covariance=covariance,response=response,
-                noise_covariance=(noise_covariance+noise_covariance.T)*.5,
+                augmented_noise_covariance=(noise_covariance+noise_covariance.T)*.5,
                 history=history,converged=converged,prior_precision=R)
 
 
@@ -170,7 +173,7 @@ def plot_result(path,grid,result,truth,label):
     fig,ax=plt.subplots(3,1,figsize=(14,8),sharex=True,layout="constrained",
                         gridspec_kw={"height_ratios":[3,2,1]})
     if truth is not None:
-        ax[0].plot(grid,truth,color=".6",lw=.8,label="Injected POSEIDON (gauge-aligned)")
+        ax[0].plot(grid,truth,color=".6",lw=.8,label="Injected POSEIDON (differential)")
         filtered=response@truth
         ax[0].plot(grid,filtered,color=".25",lw=1,label="Expected reconstruction (response applied)")
         ax[1].plot(grid,d-filtered,".",ms=2,color="tab:purple")
@@ -206,7 +209,9 @@ def main(argv=None):
     p.add_argument("--iterations",type=int,default=8)
     p.add_argument("--output",type=Path,required=True)
     a=p.parse_args(argv)
-    if min(a.dv,a.smooth_ppm,a.anchor_ppm)<=0 or a.iterations<1: p.error("Invalid solver settings")
+    if not np.isfinite([a.dv,a.smooth_ppm,a.anchor_ppm,a.rv_offset]).all() or min(a.dv,a.smooth_ppm,a.anchor_ppm)<=0 or a.iterations<1: p.error("Invalid solver settings")
+    if a.noisy and a.component=="observed": p.error("--noisy applies only to synthetic controls")
+    if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
     a.output.mkdir(parents=True,exist_ok=False)
     report=dict(settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},orders={},
                 limitations="Stationary shared spectrum; fixed OOT star; conditional local curvature only; no stellar uncertainty; legacy prebroadened simulation; regularized continuum gauge; synthetic controls use injection truth only outside estimator.")
@@ -235,15 +240,15 @@ def main(argv=None):
         print(f"Order {order}: {len(rows)} exposures, {len(grid)} planet nodes",flush=True)
         result=solve_spectrum(rows,star,len(grid),a.smooth_ppm,a.anchor_ppm,a.iterations)
         truth=None
-        if truths:
+        if truths and a.rv_offset==0:
             curves=[]
             for pw,pf,b in truths:
                 v=-1e6*(np.interp(grid,pw,pf)-1-b) if a.component=="differential" else np.zeros(len(grid))
                 curves.append(v)
             if not all(np.allclose(v,curves[0],atol=1e-3,rtol=1e-5) for v in curves): raise ValueError("Epoch truth differs; stationary validation inappropriate")
             truth=curves[0]
-            # Constant continuum mode is not physically identifiable.
-            truth=truth-truth.mean()
+            # Preserve the actual injected baseline; response accounts for
+            # regularization and weak continuum gauge information.
         out=a.output/f"order_{order}"; out.mkdir()
         arrays={k:v for k,v in result.items() if k not in ("history","converged")}
         np.savez_compressed(out/"planet_spectrum.npz",wavelength_nm=grid,**arrays,
