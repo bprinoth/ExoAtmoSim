@@ -57,14 +57,20 @@ def test_preconditioned_projection_parity():
 
 def test_fixed_continuum_uses_physical_flux():
     from exoatmosim.joint_stellar_planet import configure_continuum, nuisance
-    rows,star=make_rows(1.)
-    for row in rows:
-        row["factor"]*=.7
-        row["scale"]=.7
-    configure_continuum(rows,"fixed")
-    for row in rows:
-        assert row["X"].shape[1]==0
-        np.testing.assert_allclose(nuisance(row,star,1.),0.,atol=1e-10)
+    for flux_unit in (1e-8,1.,1e8):
+        rows,star=make_rows(1.)
+        for i,row in enumerate(rows):
+            scale=flux_unit*(.7+.05*i)
+            row["factor"]*=scale
+            row["scale"]=scale
+            row["y"]*=flux_unit
+            row["sigma"]*=flux_unit
+        common=configure_continuum(rows,"fixed",reference_star=star)
+        np.testing.assert_allclose(common,flux_unit,rtol=1e-12)
+        for row in rows:
+            assert row["X"].shape[1]==0
+            np.testing.assert_allclose(nuisance(row,star,1.),0.,atol=1e-10)
+
 
 
 def test_log_gauge_prior_projection():
