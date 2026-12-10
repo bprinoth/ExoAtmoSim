@@ -56,19 +56,21 @@ def select_penalty(J,seed,exposure,weight,penalties,iterations,warm_iterations,i
     q=np.zeros((len(seed),2)); c=np.ones(J.n)
     orig_sig=J.sig.copy(); orig_w=J.w.copy()
     history=[]
-    try:
-        # Initialization sees training OOT exposures only.
-        for floor,lam in [(initial_floor,1e-2),(initial_floor*.1,1e-3)]:
-            J.sig=np.maximum(orig_sig,floor)
-            J.w[J.g]=1/J.sig[J.g]
-            c,q,h=optimize_profile(J,train,c,q,lam,warm_iterations,"selection_warm")
-            history+=h
-    finally:
-        J.sig=orig_sig; J.w=orig_w
     trials=[]; best=None
-    # Each candidate begins with identical train-only initialization.
+    # Each candidate starts flat and retains its own regularization throughout
+    # the weighting continuation. Never inherit a weak-prior warm solution.
     for lam in penalties:
-        ci,qi,h=optimize_profile(J,train,c.copy(),q.copy(),lam,iterations,"candidate")
+        ci=c.copy(); qi=q.copy(); h=[]
+        try:
+            for floor in (initial_floor,initial_floor*.1):
+                J.sig=np.maximum(orig_sig,floor)
+                J.w[J.g]=1/J.sig[J.g]
+                ci,qi,stage=optimize_profile(J,train,ci,qi,lam,warm_iterations,"selection_warm")
+                h+=stage
+        finally:
+            J.sig=orig_sig; J.w=orig_w
+        ci,qi,stage=optimize_profile(J,train,ci,qi,lam,iterations,"candidate")
+        h+=stage
         v,_=heldout(J,val,ci,qi,score)
         rec=dict(penalty=float(lam),validation=v,status=h[-1]["status"],history=h,
                  minimum_coefficient=float(ci.min()),maximum_coefficient=float(ci.max()))
@@ -76,7 +78,7 @@ def select_penalty(J,seed,exposure,weight,penalties,iterations,warm_iterations,i
         if diagnostics_path is not None:
             Path(diagnostics_path).write_text(json.dumps(dict(candidates=trials,warm_history=history,train_ids=train.tolist(),validation_ids=val.tolist(),test_ids=test.tolist()),indent=2))
         print("candidate",lam,v,rec["status"],flush=True)
-        if rec["status"]!="stationarity_verified":
+        if rec["status"]!="stationarity_verified" or ci.min()<=1.01e-4 or ci.max()>=19.99:
             continue
         if best is None or v["chi2_per_valid"]<best[0]:
             best=(v["chi2_per_valid"],float(lam),ci,qi)
