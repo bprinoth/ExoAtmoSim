@@ -128,7 +128,9 @@ def score(a):
         if not curves or not all(np.allclose(v,curves[0],atol=.001) for v in curves): raise ValueError("Missing or variable truth")
         truth=curves[0]; expected=result["response"]@truth
         result["joint_curvature_used"]=True
-        plot_result(folder/"blind_validation.png",grid,result,truth,"Independent extraction | post-fit validation")
+        analytic=bool(list(a.truth.glob(f"lines_{order}_seed_*.npz")))
+        plot_result(folder/"blind_validation.png",grid,result,truth,"Independent extraction | post-fit validation",
+                    truth_label="Injected analytic benchmark (post-LSF)" if analytic else "Injected POSEIDON (differential)")
         np.savez_compressed(folder/"blind_validation.npz",wavelength_nm=grid,truth_ppm=truth,expected_ppm=expected)
         linefiles=sorted(a.truth.glob(f"lines_{order}_seed_*.npz"))
         if linefiles:
