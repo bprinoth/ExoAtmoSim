@@ -13,6 +13,7 @@ from scipy.sparse.linalg import spsolve
 from scipy.optimize import least_squares
 from .native_extraction import load_segment
 from .observing.native_profile import optimize_profile
+from .observing.native_predictive import select_penalty
 from .native_campaign import digest
 from .observing.native_orders import vacuum
 from .observing.native_pixel_forward import C,pixel_edges,forward
@@ -103,6 +104,7 @@ def main(argv=None):
     p.add_argument("--strategy",choices=["known","oot","flat"],required=True)
     p.add_argument("--spacing",type=float,default=1.)
     p.add_argument("--penalty",type=float,default=1e-6)
+    p.add_argument("--predictive-penalties",type=float,nargs="+")
     p.add_argument("--oversampling",type=float,default=80.)
     p.add_argument("--sigma-floor",type=float,default=1e-6,help="Normalized flux uncertainty floor for numerical stability")
     p.add_argument("--initial-sigma-floor",type=float,default=0.01)
@@ -137,12 +139,20 @@ def main(argv=None):
     if not len(oot) or not len(it): raise ValueError("Need OOT and in-transit")
     q=np.zeros((len(ids),2)); c=np.ones(J.n); history=[]
     a.output.mkdir(parents=True,exist_ok=False)
+    if a.predictive_penalties is not None and (a.strategy!="oot" or min(a.predictive_penalties)<=0): p.error("Predictive selection requires OOT strategy and positive penalties")
     if a.strategy=="known":
         q[:,1]=np.log(d["pwv"]/J.ref)
         c,q,h=optimize_profile(J,ids,c,q,a.penalty,a.iterations,'known',known=True)
         history+=h
     else:
-        if a.strategy=="oot":
+        if a.strategy=="oot" and a.predictive_penalties is not None:
+            a.penalty,c,q,selection=select_penalty(J,d["seed"],d["exposure"],d["weight"],
+                a.predictive_penalties,a.iterations,a.warm_iterations,a.initial_sigma_floor)
+            (a.output/"predictive_selection.json").write_text(json.dumps(selection,indent=2))
+            c,q,h=J.optimize(oot,c,q,a.penalty,a.oot_iterations,"oot")
+            history+=h
+            np.savez_compressed(a.output/"oot_fit.npz",coefficients=c,knots=J.knots,ids=oot,log_columns=q[oot])
+        elif a.strategy=="oot":
             target=J.w.copy()
             original_sig=J.sig.copy()
             J.sig=np.maximum(original_sig,a.initial_sigma_floor)
@@ -181,7 +191,7 @@ def main(argv=None):
         floored_valid_samples=J.floor_count,all=J.metrics(ids,c,q),oot=J.metrics(oot,c,q),in_transit=J.metrics(it,c,q),
         sparse_vs_reference=op,minimum_stellar_flux=float(np.min(fn(rest))),
         pwv_rmse_mm=float(np.sqrt(np.mean((pwv-d["pwv"])**2))),dry_scale_rmse=float(np.sqrt(np.mean((dry-1)**2))),
-        history=history,solver='native_variable_projection_preconditioned_LSMR',convergence_status=history[-1].get('status'),limitations="Profiled penalized Gauss-Newton fit; no posterior. Broad coefficient and atmospheric bounds; poorly constrained modes remain prior dependent. Fixed regularization, no predictive selection yet. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
+        history=history,solver='native_variable_projection_preconditioned_LSMR',convergence_status=history[-1].get('status'),limitations="Profiled penalized Gauss-Newton fit; no posterior. Broad coefficient and atmospheric bounds; poorly constrained modes remain prior dependent. Regularization fixed or selected on disjoint OOT holdouts; see predictive_selection.json if present. Same atmosphere library as generator. In-sample metrics, not blind predictive accuracy. Sigma floor changes simulated likelihood for very dark pixels. Fixed common grid; no planet fitted.")
     np.savez_compressed(a.output/"joint_fit.npz",wavelength_nm=centers,edges_nm=edges,
         rest_wavelength_nm=np.exp(rest),stellar_flux=fn(rest),knots=J.knots,coefficients=c,
         predicted=pred,observed=J.y,valid=J.g,sigma_effective=J.sig,normalization=J.norm,
