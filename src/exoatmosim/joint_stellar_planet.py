@@ -32,8 +32,25 @@ def native_row(d,wave,mask):
     hi=np.r_[np.full(n,30.),10.,np.full(m-1,2.)]
     q=np.clip(np.r_[d["columns"][free],np.zeros(m)],lo+1e-8,hi-1e-8)
     return dict(S=S,X=X,factor=factor,y=d["y"][mask],sigma=d["sigma"][mask],
-                delta=d["planet_delta"][mask],q=q,lo=lo,hi=hi,n=n,
+                delta=d["planet_delta"][mask],q=q,lo=lo,hi=hi,n=n,scale=float(d["scale"]),
                 transit=bool(np.any(d["planet_delta"])),path=d["path"])
+
+
+def configure_continuum(rows,mode,constant_sigma=1.,shape_sigma=.3):
+    """C0: unit physical throughput (undo export's numerical scale).
+    C1: free log continuum with the original OOT Gaussian widths.
+    Legacy: unpenalized continuum and linear-flux regularization.
+    """
+    for row in rows:
+        n=row["n"]
+        if mode=="fixed":
+            row["factor"]=row["factor"]/row["scale"]
+            for key in ("q","lo","hi"):
+                row[key]=row[key][:n].copy()
+            row["X"]=row["X"][:,:n].copy()
+        row["prior"]=np.zeros(len(row["q"]))
+        if mode=="constrained":
+            row["prior"][n:]=np.r_[1/constant_sigma,np.full(len(row["q"])-n-1,1/shape_sigma)]
 
 
 def nuisance(row,star,alpha):
@@ -41,8 +58,11 @@ def nuisance(row,star,alpha):
     base=(S@star)*(1+alpha*row["delta"])*row["factor"]/row["sigma"]
     y=row["y"]/row["sigma"]
     if np.any(base<=0): raise ValueError("Nonpositive flux factor")
-    def fun(q): return base*np.exp(X@q)-y
-    def jac(q): return (base*np.exp(X@q))[:,None]*X
+    prior=row.get("prior",np.zeros(len(row["q"])))
+    penalized=prior>0
+    def fun(q): return np.r_[base*np.exp(X@q)-y,(prior*q)[penalized]]
+    def jac(q): return np.vstack(((base*np.exp(X@q))[:,None]*X,np.diag(prior)[penalized]))
+    if not len(row["q"]): return fun(row["q"])
     f=least_squares(fun,row["q"],jac=jac,bounds=(row["lo"],row["hi"]),
                     x_scale="jac",ftol=1e-11,xtol=1e-11,gtol=1e-9,max_nfev=200)
     if not f.success: raise RuntimeError(f"Nuisance fit failed {row['path']}: {f.message}")
@@ -50,7 +70,7 @@ def nuisance(row,star,alpha):
     return f.fun
 
 
-def linearize(rows,star,alpha,L,anchor,fit_alpha,damping=0.):
+def linearize(rows,star,alpha,L,anchor,fit_alpha,damping=0.,log_space=False,gauge=None):
     """Stack sparse blocks once; right-precondition by the banded unprojected
     normal matrix. The nuisance projection and least-squares objective are
     unchanged. Never form the dense projected normal matrix.
@@ -62,11 +82,17 @@ def linearize(rows,star,alpha,L,anchor,fit_alpha,damping=0.):
     n=len(star); blocks=[]; qs=[]; residuals=[]
     for row in rows:
         r=nuisance(row,star,alpha)
-        X=row["X"]; p=r+row["y"]/row["sigma"]
+        X=row["X"]; mdata=len(row["y"]); p=r[:mdata]+row["y"]/row["sigma"]
         coeff=row["factor"]*np.exp(X@row["q"])/row["sigma"]
         A=row["S"].multiply((coeff*(1+alpha*row["delta"]))[:,None]).tocsr()
         active=(row["q"]-row["lo"]>1e-6)&(row["hi"]-row["q"]>1e-6)
-        J=p[:,None]*X[:,active]
+        if log_space:
+            A=A.multiply(star[None,:]).tocsr()
+        prior=row.get("prior",np.zeros(len(row["q"])))
+        penalized=prior>0
+        if penalized.any():
+            A=sparse.vstack((A,sparse.csr_matrix((int(penalized.sum()),n))),format="csr")
+        J=np.vstack((p[:,None]*X,np.diag(prior)[penalized]))[:,active]
         if J.shape[1]:
             U,sv,_=np.linalg.svd(J,full_matrices=False)
             Q=U[:,sv>sv.max()*1e-10]
@@ -94,10 +120,18 @@ def linearize(rows,star,alpha,L,anchor,fit_alpha,damping=0.):
     RT=np.zeros_like(R)
     for k in range(3):
         RT[k,:n-k]=R[2-k,k:]
+    # Enforce gauge @ delta(log S) = 0 by orthogonal projection in
+    # right-preconditioned coordinates, retaining the exact adjoint.
+    normal=None
+    if gauge is not None:
+        normal=solve_banded((2,0),RT,gauge,check_finite=False)
+        normal/=np.linalg.norm(normal)
+    def tangent(v):
+        return v if normal is None else v-normal*(normal@v)
     def unscale(v):
-        return solve_banded((0,2),R,v,check_finite=False)
+        return solve_banded((0,2),R,tangent(v),check_finite=False)
     def adjoint_scale(v):
-        return solve_banded((2,0),RT,v,check_finite=False)
+        return tangent(solve_banded((2,0),RT,v,check_finite=False))
     def project(v):
         return v-Q@(QT@v)
     m=A.shape[0]
@@ -106,23 +140,37 @@ def linearize(rows,star,alpha,L,anchor,fit_alpha,damping=0.):
         return np.r_[project(A@x),L@x,D@x]
     def rm(v):
         return adjoint_scale(AT@project(v[:m])+LT@v[m:m+L.shape[0]]+D.T@v[m+L.shape[0]:])
-    target=np.r_[np.zeros(n-2),np.full(n,anchor)]
-    residuals.append(L@star-target)
+    target=np.zeros(L.shape[0]) if log_space else np.r_[np.zeros(n-2),np.full(n,anchor)]
+    residuals.append(L@(np.log(star) if log_space else star)-target)
     residuals.append(np.zeros(D.shape[0]))
     op=LinearOperator((m+L.shape[0]+D.shape[0],n),matvec=mv,rmatvec=rm,dtype=float)
     return op,np.concatenate(residuals),unscale
 
 
-def objective(rows,star,alpha,L,anchor):
-    r=L@star-np.r_[np.zeros(len(star)-2),np.full(len(star),anchor)]
-    val=float(r@r)
+def objective_parts(rows,star,alpha,L,anchor,log_space=False,refit=True):
+    z=np.log(star) if log_space else star-1.
+    smooth_r=(L@z)[:len(star)-2]
+    anchor_r=(L@z)[len(star)-2:]
+    parts=dict(chi2_oot=0.,chi2_transit=0.,continuum_penalty=0.,
+               smooth_penalty=float(smooth_r@smooth_r),anchor_penalty=float(anchor_r@anchor_r))
     for row in rows:
-        r=nuisance(row,star,alpha)
-        val+=float(r@r)
-    return val
+        if refit:
+            r=nuisance(row,star,alpha)
+        else:
+            pred=(row["S"]@star)*(1+alpha*row["delta"])*row["factor"]*np.exp(row["X"]@row["q"])
+            prior=row.get("prior",np.zeros(len(row["q"])))
+            r=np.r_[(pred-row["y"])/row["sigma"],(prior*row["q"])[prior>0]]
+        m=len(row["y"])
+        parts["chi2_transit" if row["transit"] else "chi2_oot"]+=float(r[:m]@r[:m])
+        parts["continuum_penalty"]+=float(r[m:]@r[m:])
+    return parts
 
 
-def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,checkpoint=None):
+def objective(rows,star,alpha,L,anchor,log_space=False):
+    return sum(objective_parts(rows,star,alpha,L,anchor,log_space).values())
+
+
+def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,checkpoint=None,log_space=False,gauge=None,gauge_target=None):
     """Optimize at fixed alpha; require absolute objective convergence.
 
     The stopping tolerance is in chi-square units, not a fraction of the
@@ -130,7 +178,10 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,c
     """
     from scipy.sparse.linalg import lsmr
     star=initial.copy(); L=regularizer(len(star),smooth,anchor)
-    cost=objective(rows,star,alpha,L,anchor); hist=[cost]
+    if log_space and np.any(star<=0): raise ValueError("Log stellar spectrum must be positive")
+    if gauge is not None:
+        star*=np.exp(gauge_target-gauge@np.log(star))
+    cost=objective(rows,star,alpha,L,anchor,log_space); hist=[cost]
     print(f"  alpha={alpha:g}: initial objective {cost:.9f}",flush=True)
     # Levenberg-Marquardt damping is applied to increments only, not
     # to the physical objective. Adapt it using actual/predicted decrease.
@@ -146,19 +197,29 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,c
         for attempt in range(12):
             for d,q in zip(rows,oldq): d["q"]=q.copy()
             print(f"  iteration {k+1}/{iterations}, damping={damping:.3g}, attempt={attempt+1}",flush=True)
-            op,r,unscale=linearize(rows,star,alpha,L,anchor,False,damping=damping)
+            op,r,unscale=linearize(rows,star,alpha,L,anchor,False,damping=damping,log_space=log_space,gauge=gauge)
             sol=lsmr(op,-r,atol=1e-8,btol=1e-8,maxiter=max(2000,3*len(star)))
             if sol[1] not in (0,1,2,4,5): raise RuntimeError(f"Joint LSMR status {sol[1]}")
             step=unscale(sol[0])
-            print(f"  LSMR iterations={sol[2]}, max physical flux increment={np.max(np.abs(step)):.6g}",flush=True)
-            trial=np.clip(star+step,.001,2.)
-            # If clipping changes the step, the unbounded quadratic prediction
-            # is not trustworthy. Increase damping instead of accepting it.
-            if np.max(np.abs(trial-star-step))>1e-8:
-                damping*=10.
-                continue
+            if log_space:
+                if np.max(np.abs(step))>2.:
+                    damping*=10.
+                    continue
+                trial=star*np.exp(step)
+                if gauge is not None:
+                    trial*=np.exp(gauge_target-gauge@np.log(trial))
+                # Wide numerical safety bounds, not a normalization prior.
+                if trial.min()<1e-6 or trial.max()>100.:
+                    damping*=10.
+                    continue
+            else:
+                trial=np.clip(star+step,.001,2.)
+                if np.max(np.abs(trial-star-step))>1e-8:
+                    damping*=10.
+                    continue
+            print(f"  LSMR iterations={sol[2]}, max physical flux increment={np.max(np.abs(trial-star)):.6g}",flush=True)
             predicted=float(r@r-np.linalg.norm(r+op@sol[0])**2)
-            v=objective(rows,trial,alpha,L,anchor)
+            v=objective(rows,trial,alpha,L,anchor,log_space)
             decrease=cost-v
             ratio=decrease/predicted if predicted>0 else -np.inf
             print(f"  objective={v:.9f}, decrease={decrease:.6g}, predicted={predicted:.6g}, ratio={ratio:.4g}",flush=True)
@@ -181,10 +242,15 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,c
         diag=dict(iteration=len(hist)-1,objective=cost,decrease=decrease,
                   predicted=predicted,ratio=ratio,damping=damping,
                   max_increment=float(np.max(np.abs(step))),
+                  step_coordinates="log_flux" if log_space else "flux",
                   stellar_min=float(star.min()),stellar_median=float(np.median(star)),
                   stellar_max=float(star.max()),continuum_mean=co.mean(axis=0).tolist(),
                   continuum_std=co.std(axis=0).tolist(),
                   continuum_max_abs=np.max(np.abs(co),axis=0).tolist())
+        diag.update(objective_parts(rows,star,alpha,L,anchor,log_space,refit=False))
+        if gauge is not None:
+            diag["gauge_log_mean"]=float(gauge@np.log(star))
+            diag["gauge_target"]=float(gauge_target)
         print("  diagnostics",json.dumps(diag),flush=True)
         if checkpoint is not None:
             checkpoint(star,rows,hist,damping,converged,diag)
@@ -229,7 +295,12 @@ def main(argv=None):
     p.add_argument("--resume",action="store_true",help="Resume matching checkpoints in output")
     p.add_argument("--initial-from",type=Path,help="Previous profile directory; use matching order/alpha spectrum as initialization only")
     p.add_argument("--warm-start",action="store_true",help="Solve central amplitude first, then neighboring amplitudes from nearest converged point")
+    p.add_argument("--continuum-mode",choices=("legacy","fixed","constrained"),default="legacy")
+    p.add_argument("--continuum-constant-sigma",type=float,default=1.)
+    p.add_argument("--continuum-shape-sigma",type=float,default=.3)
     a=p.parse_args(argv)
+    if not np.isfinite([a.continuum_constant_sigma,a.continuum_shape_sigma]).all() or min(a.continuum_constant_sigma,a.continuum_shape_sigma)<=0:
+        p.error("Continuum prior widths must be positive")
     alphas=sorted(set(a.alpha_grid))
     if len(alphas)<3 or not np.isfinite(alphas).all() or a.tol<=0 or a.iterations<1: p.error("Invalid profile settings")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
@@ -238,6 +309,8 @@ def main(argv=None):
                       seeds=a.seeds,orders=a.orders,stellar_fit_name=a.stellar_fit_name,
                       control=a.control,noise_seed=a.noise_seed,alpha_grid=alphas,tol=a.tol,
                       warm_start=a.warm_start,initial_from=str(a.initial_from.resolve()) if a.initial_from else None)
+    if a.continuum_mode!="legacy":
+        run_settings.update(continuum_mode=a.continuum_mode,continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     if a.resume:
         if json.loads((a.output/"run_settings.json").read_text())!=run_settings:
             p.error("Resume settings differ from saved run")
@@ -271,6 +344,13 @@ def main(argv=None):
                     synthetic_control(d,float(manifest["constant_snr"]),a.control,a.noise_seed,seed,order)
                 rows.append(native_row(d,wave,d["mask"])); n_transit+=1
         print(f"Order {order}: {n_oot} OOT + {n_transit} transit exposures, {len(wave)} stellar nodes",flush=True)
+        configure_continuum(rows,a.continuum_mode,a.continuum_constant_sigma,a.continuum_shape_sigma)
+        log_space=a.continuum_mode!="legacy"
+        gauge=None; gauge_target=None
+        if a.continuum_mode=="constrained":
+            if not support.any() or np.any(initial<=0): raise ValueError("Invalid OOT gauge reference")
+            gauge=support.astype(float)/support.sum()
+            gauge_target=float(gauge@np.log(initial))
         results={}; finished={}
         q0=[d["q"].copy() for d in rows]
         # Fingerprint actual fitted native arrays and stellar regularization;
@@ -282,6 +362,9 @@ def main(argv=None):
             h.update(d["path"].encode())
             for v in (d["S"].data,d["S"].indices,d["S"].indptr,d["X"],d["factor"],d["y"],d["sigma"],d["delta"],d["lo"],d["hi"]):
                 h.update(np.ascontiguousarray(v).tobytes())
+        if log_space:
+            h.update(a.continuum_mode.encode())
+            for d in rows: h.update(d["prior"].tobytes())
         fingerprint=h.hexdigest()
         center=0. if a.control.startswith("null") else 1.
         sequence=sorted(range(len(alphas)),key=lambda j:abs(alphas[j]-center)) if a.warm_start else list(range(len(alphas)))
@@ -330,13 +413,14 @@ def main(argv=None):
             if state is not None and ok:
                 star,cost,hist=start,state["history"][-1],state["history"]
             else:
-                star,cost,hist,ok=solve(rows,start,alpha,smooth,anchor,a.iterations,a.tol,state=state,checkpoint=save_checkpoint)
+                star,cost,hist,ok=solve(rows,start,alpha,smooth,anchor,a.iterations,a.tol,state=state,checkpoint=save_checkpoint,log_space=log_space,gauge=gauge,gauge_target=gauge_target)
             if ok: finished[j]=(star.copy(),[d["q"].copy() for d in rows])
             results[j]=dict(alpha=alpha,objective=cost,history=hist,converged=ok,diagnostics=diagnostics)
             np.savez_compressed(a.output/f"{stem}.npz",wavelength_nm=wave,flux=star,alpha=alpha)
             print("order",order,"alpha",alpha,"objective",cost,"converged",ok,flush=True)
             report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,profile=[results[k] for k in sorted(results)])
             (a.output/"joint_profile.json").write_text(json.dumps(report,indent=2))
+    report.update(continuum_mode=a.continuum_mode,stellar_regularizer="log_flux" if a.continuum_mode!="legacy" else "linear_flux",continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     total=np.sum([[r["objective"] for r in v["profile"]] for v in report["orders"].values()],axis=0)
     rel=total-total.min()
     report["combined"]=dict(alpha_grid=alphas,objective=total.tolist(),delta_objective=rel.tolist(),grid_best=float(alphas[int(np.argmin(total))]),all_converged=all(r["converged"] for v in report["orders"].values() for r in v["profile"]))
