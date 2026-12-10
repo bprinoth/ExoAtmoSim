@@ -12,7 +12,7 @@ import numpy as np
 from scipy import sparse
 from scipy.linalg import cholesky_banded, cho_solve_banded
 from .empirical_stellar import C, interpolation_matrix
-from .joint_stellar_planet import native_row, configure_continuum, nuisance
+from .joint_stellar_planet import native_row, configure_continuum, nuisance, load_oot, solve as solve_star
 from .planet_validation import split_planet_delta, component_control
 from .observing.spectral_processing import broaden_spectrum
 
@@ -120,14 +120,15 @@ def dense_profile(H,blocks):
     return (out+out.T)*.5
 
 
-def solve_spectrum(rows,star,n,smooth,anchor,iterations=8,tol=.005):
+def solve_spectrum(rows,star,n,smooth,anchor,iterations=8,tol=.005,initial_depth=None):
     from scipy.linalg import cho_factor,cho_solve
     if n<3: raise ValueError("Need at least three planetary nodes")
     if n>3000: raise ValueError("Pilot dense covariance limited to 3000 nodes; increase --dv")
     D=sparse.diags([1.,-2.,1.],[0,1,2],shape=(n-2,n))
     # Prior widths specified in ppm, not flux units.
     R=(D.T@D/smooth**2+sparse.eye(n)/anchor**2).toarray()
-    depth=np.zeros(n); history=[]; converged=False
+    depth=np.zeros(n) if initial_depth is None else np.asarray(initial_depth,float).copy()
+    history=[]; converged=False
     for i in range(iterations+1):
         H,b,blocks,obj=projected_system(rows,star,depth)
         K=dense_profile(H,blocks)
@@ -164,6 +165,66 @@ def solve_spectrum(rows,star,n,smooth,anchor,iterations=8,tol=.005):
                 history=history,converged=converged,prior_precision=R)
 
 
+def alternate(oot,rows,star,support,n,smooth,anchor,stellar_smooth,stellar_anchor,
+              cycles=12,iterations=8,tol=.005,star_iterations=30,checkpoint=None):
+    """Block coordinate MAP refinement, with fixed OOT normalization gauge.
+
+    Both blocks optimize the same penalized objective. Conditional planet
+    covariance is deliberately labelled; alternating convergence is not a
+    joint Hessian or a proof of global stationarity.
+    """
+    from .empirical_stellar import regularizer
+    gauge=support.astype(float)/support.sum()
+    target=float(gauge@np.log(star))
+    L=regularizer(len(star),stellar_smooth,stellar_anchor)
+    depth=np.zeros(n); history=[]; converged=False
+    def stellar_penalty(s):
+        z=L@np.log(s)
+        return float(z@z)
+    def oot_cost(s):
+        return sum(float(v@v) for v in (nuisance(r,s,1.) for r in oot))
+    result=solve_spectrum(rows,star,n,smooth,anchor,iterations,tol,depth)
+    if not result["converged"]: raise RuntimeError("Initial planet block failed")
+    depth=result["depth"]
+    previous=result["history"][-1]+oot_cost(star)+stellar_penalty(star)
+    history.append(dict(cycle=0,objective=previous))
+    for cycle in range(1,cycles+1):
+        for r in rows: r["delta"]=-r["weight"]*(r["B"]@depth)*1e-6
+        star,cost,_,ok=solve_star(oot+rows,star,1.,stellar_smooth,stellar_anchor,
+            star_iterations,tol,log_space=True,gauge=gauge,gauge_target=target)
+        if not ok: raise RuntimeError("Stellar block failed to converge")
+        result=solve_spectrum(rows,star,n,smooth,anchor,iterations,tol,depth)
+        if not result["converged"]: raise RuntimeError("Planet block failed")
+        new=result["depth"]
+        total=result["history"][-1]+oot_cost(star)+stellar_penalty(star)
+        decrease=previous-total
+        history.append(dict(cycle=cycle,objective=total,decrease=decrease,
+                            max_planet_change_ppm=float(np.max(np.abs(new-depth)))))
+        print("  alternating",json.dumps(history[-1]),flush=True)
+        if decrease < -tol: raise RuntimeError("Alternating objective increased")
+        depth=new
+        if checkpoint is not None: checkpoint(star,depth,history)
+        if abs(decrease)<tol:
+            converged=True; break
+        previous=total
+    result.update(converged=converged,alternating_history=history)
+    return star,result
+
+
+def read_stellar_truth(paths,wave):
+    curves=[]
+    for path in paths:
+        with np.load(path,allow_pickle=False) as f:
+            if str(f["wavelength_medium"])!="air": raise ValueError("Wrong stellar truth medium")
+            x=f["wavelength_nm"]; y=f["flux"]
+        if x[0]>wave[0] or x[-1]<wave[-1]: raise ValueError("Stellar truth coverage")
+        v=np.interp(wave,x,y)
+        curves.append(v/np.median(v))
+    if not all(np.allclose(v,curves[0],rtol=1e-7,atol=1e-9) for v in curves):
+        raise ValueError("Stationary stellar truth differs across epochs")
+    return curves[0]
+
+
 def plot_result(path,grid,result,truth,label):
     import matplotlib
     matplotlib.use("Agg")
@@ -175,7 +236,7 @@ def plot_result(path,grid,result,truth,label):
     if truth is not None:
         ax[0].plot(grid,truth,color=".6",lw=.8,label="Injected POSEIDON (differential)")
         filtered=response@truth
-        ax[0].plot(grid,filtered,color=".25",lw=1,label="Expected reconstruction (response applied)")
+        ax[0].plot(grid,filtered,color=".25",lw=1,label="Conditional response × injected truth")
         ax[1].plot(grid,d-filtered,".",ms=2,color="tab:purple")
         ax[1].set_ylabel("Recovered − expected (ppm)")
     else:
@@ -207,14 +268,21 @@ def main(argv=None):
     p.add_argument("--anchor-ppm",type=float,default=1000.)
     p.add_argument("--rv-offset",type=float,default=0.)
     p.add_argument("--iterations",type=int,default=8)
+    p.add_argument("--stellar-mode",choices=("fixed","truth","joint"),default="fixed")
+    p.add_argument("--oot-noiseless",action="store_true")
+    p.add_argument("--cycles",type=int,default=12)
+    p.add_argument("--star-iterations",type=int,default=30)
     p.add_argument("--output",type=Path,required=True)
     a=p.parse_args(argv)
     if not np.isfinite([a.dv,a.smooth_ppm,a.anchor_ppm,a.rv_offset]).all() or min(a.dv,a.smooth_ppm,a.anchor_ppm)<=0 or a.iterations<1: p.error("Invalid solver settings")
     if a.noisy and a.component=="observed": p.error("--noisy applies only to synthetic controls")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
+    if a.stellar_mode=="truth" and a.component=="observed": p.error("Truth star is synthetic-control only")
+    if a.oot_noiseless and (a.stellar_mode!="joint" or a.component=="observed"): p.error("Noiseless OOT requires joint synthetic control")
+    if min(a.cycles,a.star_iterations)<1: p.error("Invalid alternating settings")
     a.output.mkdir(parents=True,exist_ok=False)
     report=dict(settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},orders={},
-                limitations="Stationary shared spectrum; fixed OOT star; conditional local curvature only; no stellar uncertainty; legacy prebroadened simulation; regularized continuum gauge; synthetic controls use injection truth only outside estimator.")
+                limitations="Stationary shared spectrum; fixed, truth-control or alternating star; conditional local curvature only even for joint mode; no stellar uncertainty; legacy prebroadened simulation; regularized continuum gauge; synthetic controls use injection truth only outside estimator.")
     for order in a.orders:
         folder=a.root/f"order_{order}"; fitdir=folder/a.stellar_fit_name
         settings=json.loads((fitdir/"fit.json").read_text())["settings"]
@@ -222,12 +290,21 @@ def main(argv=None):
             wave=f["wavelength_nm"]; star=f["flux"]; info=f["diagonal_information"]
             if str(f["sampling"])!="prebroadened" or str(f["wavelength_medium"])!="air": raise ValueError("Wrong stellar convention")
         support=info>float(settings["min_information_fraction"])*info.max()
-        data=[]; truths=[]
+        initial_star=star.copy()
+        data=[]; truths=[]; oot=[]; stellar_truth_paths=[]
         for seed in a.seeds:
             run=a.sim/f"seed_{seed:04d}"; transit=folder/f"transit_seed_{seed:04d}"
             meta=json.loads((transit/"selection.json").read_text())
             if Path(meta["run"]).resolve()!=run.resolve() or int(meta["order"])!=order: raise ValueError("Provenance mismatch")
             ds=read_epoch(transit,wave,star,support,seed)
+            if a.stellar_mode=="truth": stellar_truth_paths.append(run/"truth"/"stellar_prebroadened.npz")
+            if a.stellar_mode=="joint":
+                extra=load_oot(folder/f"oot_seed_{seed:04d}",wave)
+                if a.oot_noiseless:
+                    manifest=json.loads((run/"run_manifest.json").read_text())
+                    if manifest.get("noise_model")!="constant" or manifest.get("observer_frame_stellar_input") is not False: raise ValueError("Unsupported OOT control")
+                    for row in extra: row["y"]=row["sigma"]*float(manifest["constant_snr"])
+                oot.extend(extra)
             if a.component!="observed":
                 truths.append(synthetic_inputs(ds,run/f"{a.planet}.fits",json.loads((run/"run_manifest.json").read_text()),
                                                (wave[0],wave[-1]),a.component,a.noisy,a.noise_seed,seed,order))
@@ -238,7 +315,19 @@ def main(argv=None):
         grid=np.exp(np.linspace(lo-1e-10,hi+1e-10,int(np.ceil((hi-lo)*C/a.dv))+1))
         rows=prepare_rows(data,wave,grid,a.rv_offset)
         print(f"Order {order}: {len(rows)} exposures, {len(grid)} planet nodes",flush=True)
-        result=solve_spectrum(rows,star,len(grid),a.smooth_ppm,a.anchor_ppm,a.iterations)
+        out=a.output/f"order_{order}"; out.mkdir()
+        if a.stellar_mode=="truth": star=read_stellar_truth(stellar_truth_paths,wave)
+        if a.stellar_mode=="joint":
+            configure_continuum(oot,"constrained")
+            def checkpoint(s,d,h):
+                tmp=out/"alternating_checkpoint.tmp.npz"
+                np.savez_compressed(tmp,stellar_flux=s,depth=d,history=json.dumps(h))
+                tmp.replace(out/"alternating_checkpoint.npz")
+            star,result=alternate(oot,rows,star,support,len(grid),a.smooth_ppm,a.anchor_ppm,
+                float(settings["smooth"]),float(settings.get("anchor",.3)),a.cycles,a.iterations,
+                star_iterations=a.star_iterations,checkpoint=checkpoint)
+        else:
+            result=solve_spectrum(rows,star,len(grid),a.smooth_ppm,a.anchor_ppm,a.iterations)
         truth=None
         if truths and a.rv_offset==0:
             curves=[]
@@ -249,15 +338,17 @@ def main(argv=None):
             truth=curves[0]
             # Preserve the actual injected baseline; response accounts for
             # regularization and weak continuum gauge information.
-        out=a.output/f"order_{order}"; out.mkdir()
-        arrays={k:v for k,v in result.items() if k not in ("history","converged")}
+        np.savez_compressed(out/"stellar_spectrum.npz",wavelength_nm=wave,flux=star,initial_flux=initial_star,support=support)
+        from .joint_pixel_plots import plot_stellar_pixels
+        plot_stellar_pixels(out/"stellar_recovery.png",wave,initial_star,star,support,f"Order {order} | {a.stellar_mode}")
+        arrays={k:v for k,v in result.items() if k not in ("history","converged","alternating_history")}
         np.savez_compressed(out/"planet_spectrum.npz",wavelength_nm=grid,**arrays,
                             **({"truth_ppm":truth,"expected_ppm":result["response"]@truth} if truth is not None else {}))
         np.savez_compressed(out/"exposures.npz",epoch=[r["epoch"] for r in rows],time_jd_utc=[r["time"] for r in rows],
                             exposure=[r["exposure"] for r in rows],transit_weight=[r["weight"] for r in rows],
                             planet_rv=[r["planet_rv"] for r in rows],stellar_rv=[r["stellar_rv"] for r in rows])
         plot_result(out/"planet_recovery.png",grid,result,truth,f"Order {order} | {a.component} | converged={result['converged']}")
-        report["orders"][str(order)]=dict(n_exposures=len(rows),n_nodes=len(grid),history=result["history"],converged=result["converged"],
+        report["orders"][str(order)]=dict(n_exposures=len(rows),n_nodes=len(grid),history=result["history"],alternating_history=result.get("alternating_history",[]),converged=result["converged"],
             rms_ppm=float(np.sqrt(np.mean(result["depth"]**2))),effective_dof=float(np.trace(result["response"])),
             median_conditional_sigma_ppm=float(np.median(np.sqrt(np.diag(result["covariance"])))))
         (a.output/"summary.json").write_text(json.dumps(report,indent=2))
