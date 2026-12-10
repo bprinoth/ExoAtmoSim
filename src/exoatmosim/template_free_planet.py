@@ -271,6 +271,9 @@ def main(argv=None):
     p.add_argument("--stellar-mode",choices=("fixed","truth","joint"),default="fixed")
     p.add_argument("--oot-noiseless",action="store_true")
     p.add_argument("--joint-curvature",action="store_true",help="Propagate stellar and exposure nuisance freedom through local joint curvature")
+    p.add_argument("--simultaneous",action="store_true")
+    p.add_argument("--joint-tol",type=float,default=.0005)
+    p.add_argument("--joint-iterations",type=int,default=6)
     p.add_argument("--cycles",type=int,default=12)
     p.add_argument("--star-iterations",type=int,default=30)
     p.add_argument("--output",type=Path,required=True)
@@ -278,6 +281,8 @@ def main(argv=None):
     if not np.isfinite([a.dv,a.smooth_ppm,a.anchor_ppm,a.rv_offset]).all() or min(a.dv,a.smooth_ppm,a.anchor_ppm)<=0 or a.iterations<1: p.error("Invalid solver settings")
     if a.noisy and a.component=="observed": p.error("--noisy applies only to synthetic controls")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
+    if a.simultaneous and not a.joint_curvature: p.error("Simultaneous refinement requires --joint-curvature")
+    if not np.isfinite(a.joint_tol) or a.joint_tol<=0 or a.joint_iterations<1: p.error("Invalid joint tolerance")
     if a.joint_curvature and a.stellar_mode!="joint": p.error("Joint curvature requires joint stellar mode")
     if a.stellar_mode=="truth" and a.component=="observed": p.error("Truth star is synthetic-control only")
     if a.oot_noiseless and (a.stellar_mode!="joint" or a.component=="observed"): p.error("Noiseless OOT requires joint synthetic control")
@@ -333,7 +338,19 @@ def main(argv=None):
         if a.joint_curvature:
             if not result["converged"]: raise RuntimeError("Alternating fit not converged; refusing joint uncertainty calculation")
             from .template_free_curvature import joint_curvature
-            joint=joint_curvature(oot,rows,star,result["depth"],support,float(settings["smooth"]),float(settings.get("anchor",.3)),result["prior_precision"])
+            args=(support,float(settings["smooth"]),float(settings.get("anchor",.3)),result["prior_precision"])
+            if a.simultaneous:
+                from .template_free_curvature import refine_joint
+                star,depth,joint,hist,ok=refine_joint(oot,rows,star,result["depth"],*args,tol=a.joint_tol,iterations=a.joint_iterations)
+                result.update(depth=depth,converged=ok,simultaneous_history=hist)
+                # Recompute conditional comparison at the final joint point.
+                from scipy.linalg import cho_factor,cho_solve
+                P=joint["conditional_information"]
+                result["covariance"]=cho_solve(cho_factor(P+result["prior_precision"]),np.eye(len(depth)))
+                result["response"]=result["covariance"]@P
+            else:
+                joint=joint_curvature(oot,rows,star,result["depth"],*args)
+                joint.pop("stellar_step"); joint.pop("planet_step")
             result["conditional_covariance"]=result["covariance"]
             result["conditional_response"]=result["response"]
             result.pop("augmented_noise_covariance",None)
@@ -352,7 +369,7 @@ def main(argv=None):
         np.savez_compressed(out/"stellar_spectrum.npz",wavelength_nm=wave,flux=star,initial_flux=initial_star,support=support)
         from .joint_pixel_plots import plot_stellar_pixels
         plot_stellar_pixels(out/"stellar_recovery.png",wave,initial_star,star,support,f"Order {order} | {a.stellar_mode}")
-        arrays={k:v for k,v in result.items() if k not in ("history","converged","alternating_history")}
+        arrays={k:v for k,v in result.items() if k not in ("history","converged","alternating_history","simultaneous_history")}
         np.savez_compressed(out/"planet_spectrum.npz",wavelength_nm=grid,**arrays,
                             **({"truth_ppm":truth,"expected_ppm":result["response"]@truth} if truth is not None else {}))
         np.savez_compressed(out/"exposures.npz",epoch=[r["epoch"] for r in rows],time_jd_utc=[r["time"] for r in rows],
@@ -362,7 +379,7 @@ def main(argv=None):
         report["orders"][str(order)]=dict(n_exposures=len(rows),n_nodes=len(grid),history=result["history"],alternating_history=result.get("alternating_history",[]),converged=result["converged"],
             rms_ppm=float(np.sqrt(np.mean(result["depth"]**2))),effective_dof=float(np.trace(result["response"])),
             median_curvature_sigma_ppm=float(np.median(np.sqrt(np.diag(result["covariance"])))),
-            joint_curvature_used=a.joint_curvature,joint_predicted_decrease=result.get("joint_predicted_decrease"),
+            simultaneous_history=result.get("simultaneous_history",[]),joint_curvature_used=a.joint_curvature,joint_predicted_decrease=result.get("joint_predicted_decrease"),
             median_detector_sigma_ppm=float(np.median(np.sqrt(np.maximum(0,np.diag(result["detector_noise_covariance"]))))) if a.joint_curvature else None)
         (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     return 0 if all(v["converged"] for v in report["orders"].values()) else 1
