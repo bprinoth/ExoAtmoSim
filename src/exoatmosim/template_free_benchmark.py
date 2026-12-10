@@ -69,6 +69,10 @@ def resolution_report(grid,depth,expected,truth,lines,path,response=None):
     records=[]
     fig,axes=plt.subplots(3,3,figsize=(14,10),layout="constrained")
     for i,(ax,c,w,a) in enumerate(zip(axes.flat,lines["centers_kms"],lines["observed_fwhm_kms"],lines["peak_ppm"])):
+        margin=max(12.,4*w)
+        if c-margin<x[0] or c+margin>x[-1]:
+            ax.set_visible(False)
+            continue
         use=np.abs(x-c)<=max(12.,4*w)
         dense=np.linspace(-max(12.,4*w),max(12.,4*w),400)
         ax.plot(dense,a*np.exp(-.5*(dense/(w/F))**2),color=".65",label="Injected post-LSF")
@@ -78,8 +82,10 @@ def resolution_report(grid,depth,expected,truth,lines,path,response=None):
         records.append(dict(line=i,center_nm=float(np.exp(c/C)),injected_fwhm_kms=float(w),
             intrinsic_fwhm_kms=float(lines["intrinsic_fwhm_kms"][i]),
             response_fit=measure_width(x,expected,c,w),recovered_fit=measure_width(x,depth,c,w),
+            sampled_truth_fit=measure_width(x,truth,c,w),
             grid_samples_per_fwhm=float(w/np.median(np.diff(x)))))
-    axes.flat[0].legend(fontsize=8)
+    if not records: raise ValueError("No complete isolated line windows in fitted grid")
+    next(ax for ax in axes.flat if ax.get_visible()).legend(fontsize=8)
     fig.savefig(path/"line_widths.png",dpi=160); plt.close(fig)
     (path/"line_widths.json").write_text(json.dumps(dict(resolution=float(lines["resolution"]),
         instrumental_fwhm_kms=float(C/lines["resolution"]),grid_dv_kms=float(np.median(np.diff(x))),
