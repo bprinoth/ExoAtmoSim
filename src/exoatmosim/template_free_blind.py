@@ -37,7 +37,30 @@ def prepare(a):
             manifest=json.loads((run/"run_manifest.json").read_text())
             source=src/f"transit_{tag}"
             ds=read_epoch(source,wave,star,support,seed)
-            pw,pf,b=synthetic_inputs(ds,run/f"{a.planet}.fits",manifest,(wave[0],wave[-1]),a.component,a.noisy,a.noise_seed,seed,order)
+            # Remove original injection only in the synthetic preparation adapter.
+            custom=a.component in ("isolated","forest")
+            pw,pf,b=synthetic_inputs(ds,run/f"{a.planet}.fits",manifest,(wave[0],wave[-1]),
+                "null" if custom else a.component,False if custom else a.noisy,a.noise_seed,seed,order)
+            if custom:
+                from .template_free_benchmark import make_lines,evaluate
+                lines=make_lines((wave[0],wave[-1]),float(ds[0]["resolution"]),a.component,a.line_seed+order)
+                for d in ds:
+                    mask=d["mask"]
+                    factor=1-float(d["transit_weight"])*evaluate(d["planet_rest"][mask],lines)*1e-6
+                    if np.any(factor<=0): raise ValueError("Invalid benchmark injection")
+                    y=d["y"][mask]*factor
+                    sig=y/float(a.snr or manifest["constant_snr"])
+                    if a.noisy:
+                        rng=np.random.default_rng(np.random.SeedSequence([a.noise_seed,seed,order,int(d["exposure"])]))
+                        y+=sig*rng.standard_normal(len(y))
+                    d["y"][mask]=y; d["sigma"][mask]=sig
+                # Dense independent truth grid, finer than any recovery grid.
+                pw=np.exp(np.linspace(np.log(wave[0])-0.002,np.log(wave[-1])+0.002,
+                    int(np.ceil((np.log(wave[-1]/wave[0])+.004)*299792.458/.1))+1))
+                np.savez_compressed(truth/f"lines_{order}_{tag}.npz",**lines)
+            elif a.snr is not None:
+                # Reweight and regenerate noise from exact noiseless control.
+                raise ValueError("--snr currently supported for analytic benchmarks only")
             dest=dst/f"transit_{tag}"; dest.mkdir()
             meta=json.loads((source/"selection.json").read_text())
             # No source simulation path is necessary for the blind estimator.
@@ -62,7 +85,7 @@ def prepare(a):
                     arrays["y"]=arrays["y"].copy()
                     arrays["y"][mask]=arrays["sigma"][mask]*float(manifest["constant_snr"])
                     np.savez_compressed(path,**arrays)
-            v=-1e6*(pf-1-b) if a.component=="differential" else np.zeros_like(pf)
+            v=evaluate(pw,lines) if custom else (-1e6*(pf-1-b) if a.component=="differential" else np.zeros_like(pf))
             np.savez_compressed(truth/f"order_{order}_{tag}.npz",wavelength_nm=pw,depth=v)
     (data/"dataset.json").write_text(json.dumps(dict(orders=a.orders,seeds=a.seeds),indent=2))
 
@@ -76,6 +99,7 @@ def fit(a):
           "--stellar-mode","joint","--joint-curvature","--simultaneous",
           "--cycles","30","--star-iterations","50","--output",str(a.output),
           "--smooth-ppm",str(a.smooth_ppm),"--anchor-ppm",str(a.anchor_ppm)]
+    if getattr(a,"dv",None) is not None: args.extend(["--dv",str(a.dv)])
     if getattr(a,"holdout_stride",0): args.extend(["--holdout-stride",str(a.holdout_stride)])
     return fit_main(args)
 
@@ -99,6 +123,12 @@ def score(a):
         result["joint_curvature_used"]=True
         plot_result(folder/"blind_validation.png",grid,result,truth,"Independent extraction | post-fit validation")
         np.savez_compressed(folder/"blind_validation.npz",wavelength_nm=grid,truth_ppm=truth,expected_ppm=expected)
+        linefiles=sorted(a.truth.glob(f"lines_{order}_seed_*.npz"))
+        if linefiles:
+            with np.load(linefiles[0],allow_pickle=False) as f: lines={k:f[k] for k in f.files}
+            if str(lines["kind"])=="isolated":
+                from .template_free_benchmark import resolution_report
+                resolution_report(grid,result["depth"],expected,truth,lines,folder)
         assert before==digest(path)
         (folder/"blind_validation.json").write_text(json.dumps(dict(fit_sha256=before,
             rms_error_ppm=float(np.sqrt(np.mean((result["depth"]-expected)**2))),
@@ -111,14 +141,18 @@ def main():
     for key in ("root","sim","output"): q.add_argument("--"+key,type=Path,required=True)
     q.add_argument("--planet",required=True); q.add_argument("--orders",type=int,nargs="+",default=[6])
     q.add_argument("--seeds",type=int,nargs="+",default=[4,5])
-    q.add_argument("--component",choices=("differential","null","broadband"),required=True)
+    q.add_argument("--component",choices=("differential","null","broadband","isolated","forest"),required=True)
     q.add_argument("--noisy",action="store_true"); q.add_argument("--oot-noiseless",action="store_true")
     q.add_argument("--noise-seed",type=int,default=2001)
+    q.add_argument("--line-seed",type=int,default=4817)
+    q.add_argument("--snr",type=float)
     q=sub.add_parser("fit"); q.add_argument("--data",type=Path,required=True); q.add_argument("--output",type=Path,required=True)
     q.add_argument("--smooth-ppm",type=float,default=300.); q.add_argument("--anchor-ppm",type=float,default=1000.)
     q.add_argument("--holdout-stride",type=int,default=0)
+    q.add_argument("--dv",type=float,default=3.)
     q=sub.add_parser("score"); q.add_argument("--fit",type=Path,required=True); q.add_argument("--truth",type=Path,required=True)
     a=p.parse_args()
+    if getattr(a,"snr",None) is not None and (not np.isfinite(a.snr) or a.snr<=0): p.error("SNR must be positive")
     return {"prepare":prepare,"fit":fit,"score":score}[a.command](a)
 
 
