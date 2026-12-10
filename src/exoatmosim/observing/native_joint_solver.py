@@ -60,14 +60,19 @@ def schur_step(H,g,blocks,damping):
     ds=np.maximum(H.diagonal(),1e-12)
     S=H.toarray()
     S.flat[::len(g)+1]+=damping*ds
-    rhs=-g.copy(); factors=[]
+    rhs=-g.copy(); factors=[]; whitened=[]
     for i,C,L,b in blocks:
         D=L+damping*np.diag(np.maximum(np.diag(L),1e-12))
-        invC=np.linalg.solve(D,C.T)
+        Lchol=np.linalg.cholesky(D)
+        Z=np.linalg.solve(Lchol,C.T)
+        whitened.append(Z)
+        invC=np.linalg.solve(Lchol.T,Z)
         invb=np.linalg.solve(D,b)
-        S-=C@invC
         rhs+=C@invb
         factors.append((i,invC,invb))
+    if whitened:
+        Z=np.concatenate(whitened,axis=0)
+        S-=Z.T@Z
     S=(S+S.T)*.5
     from scipy.linalg import solve
     du=solve(S,rhs,assume_a="pos")
