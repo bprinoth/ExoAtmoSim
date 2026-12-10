@@ -86,8 +86,48 @@ def joint_curvature(oot,rows,star,depth,support,stellar_smooth,stellar_anchor,pl
     # Sensitivity to an injected stellar log-flux perturbation, rather than
     # assuming the stellar penalty is an independent noise source.
     stellar_leakage=cov@(U.T@Rs)
-    return dict(information=eff,covariance=cov,response=response,
+    return dict(stellar_step=-us+U@step,planet_step=-step,information=eff,covariance=cov,response=response,
                 detector_noise_covariance=(noise+noise.T)*.5,
                 stellar_leakage=stellar_leakage,
                 joint_predicted_decrease=decrease,
                 conditional_information=P)
+
+
+def refine_joint(oot,rows,star,depth,support,stellar_smooth,stellar_anchor,R,
+                 tol=.0005,iterations=6):
+    """Simultaneous gauge-preserving GN polishing with actual cost line search."""
+    L=regularizer(len(star),stellar_smooth,stellar_anchor)
+    def objective(s,d):
+        z=L@np.log(s)
+        val=float(z@z+d@R@d)
+        for row in oot+rows:
+            row["delta"]=-row["weight"]*(row["B"]@d)*1e-6 if "B" in row else np.zeros(len(row["y"]))
+            res=nuisance(row,s,1.)
+            val+=float(res@res)
+        return val
+    history=[]
+    for i in range(iterations+1):
+        result=joint_curvature(oot,rows,star,depth,support,stellar_smooth,stellar_anchor,R)
+        ds=result.pop("stellar_step"); dp=result.pop("planet_step")
+        pred=result["joint_predicted_decrease"]
+        cost=objective(star,depth)
+        record=dict(iteration=i,objective=cost,predicted_decrease=pred)
+        history.append(record)
+        print("  simultaneous",record,flush=True)
+        if 0<=pred<tol:
+            return star,depth,result,history,True
+        if i==iterations: return star,depth,result,history,False
+        oldq=[row["q"].copy() for row in oot+rows]
+        for k in range(12):
+            t=2.**(-k)
+            if np.max(np.abs(t*ds))>2: continue
+            trial=star*np.exp(t*ds); d=depth+t*dp
+            if trial.min()<1e-6 or trial.max()>100 or np.max(np.abs(d))>1e5: continue
+            for row,q in zip(oot+rows,oldq): row["q"]=q.copy()
+            value=objective(trial,d)
+            if value<cost and cost-value>.01*(2*t-t*t)*pred:
+                star,depth=trial,d
+                record.update(accepted_scale=t,actual_decrease=cost-value)
+                break
+        else: raise RuntimeError("Simultaneous refinement line search failed")
+        del result
