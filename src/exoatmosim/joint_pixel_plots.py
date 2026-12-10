@@ -22,7 +22,7 @@ def plot_stellar_pixels(path,wave,initial,star,support=None,label=""):
     fig.savefig(path,dpi=180); plt.close(fig)
 
 
-def plot_exposure_pixels(path,d,label=""):
+def plot_exposure_pixels(path,d,label="",planet_component=None,planet_view="absorption"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -39,8 +39,29 @@ def plot_exposure_pixels(path,d,label=""):
     for a,key,name in zip(ax[1:4],("stellar","telluric","continuum"),
                          ("Stellar flux","Telluric T","Continuum factor")):
         a.plot(x,d[key],".",ms=2); a.set_ylabel(name)
-    ax[4].plot(x,1e6*(1-np.asarray(d["planet"])),".",ms=2)
-    ax[4].set_ylabel("Planet (ppm)")
+    # Stored planet is the multiplicative, exposure-weighted transmission.
+    # Positive absorption means lower transmission; never invert twice.
+    absorption=1e6*(1-np.asarray(d["planet"]))
+    if planet_view=="absorption":
+        values=absorption
+        ylabel="Planet absorption (ppm)"
+        convention="Absorption upward"
+    elif planet_view=="transmission":
+        values=-absorption
+        ylabel="Planet transmission\u000aoffset (ppm)"
+        convention="Absorption downward"
+    else:
+        raise ValueError("Unknown planetary plotting convention")
+    if planet_component=="differential":
+        ylabel="Differential "+ylabel.lower()
+        reference="relative to order baseline"
+    else:
+        reference="relative to unit transmission"
+    ax[4].plot(x,values,".",ms=2,color="tab:purple")
+    ax[4].axhline(0,color="0.5",lw=.7,ls="--")
+    ax[4].set_ylabel(ylabel)
+    ax[4].set_title("Fitted planetary template (exposure-weighted) | "+convention+
+                    " | "+reference,fontsize=9,loc="left")
     ax[5].errorbar(x,(y-pred)/sig,yerr=np.ones(len(x)),fmt=".",ms=2,
                    elinewidth=.4,alpha=.55,capsize=0)
     ax[5].axhline(0,color="0.4",lw=.8)
@@ -50,7 +71,7 @@ def plot_exposure_pixels(path,d,label=""):
     fig.savefig(path,dpi=180); plt.close(fig)
 
 
-def replot(folder):
+def replot(folder,planet_view="absorption"):
     folder=Path(folder)
     report=json.loads((folder/"joint_profile.json").read_text())
     settings=json.loads((folder/"run_settings.json").read_text())
@@ -81,15 +102,18 @@ def replot(folder):
                 d={k:f[k] for k in f.files}
             if float(d["alpha"])!=float(best["alpha"]):
                 raise ValueError("Exposure diagnostics do not match best amplitude")
-            plot_exposure_pixels(out/f"{stem}.png",d,label+" | "+tag+" | "+Path(str(d["path"])).name)
+            plot_exposure_pixels(out/f"{stem}.png",d,label+" | "+tag+" | "+Path(str(d["path"])).name,
+                                 planet_component=settings.get("recover_component","full"),planet_view=planet_view)
         print(f"Replotted order {order}: {out}",flush=True)
 
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("folders",nargs="+",type=Path)
+    p.add_argument("--planet-view",choices=("absorption","transmission"),default="absorption",
+                   help="Absorption up (default) or transmission offset down; plotting only")
     a=p.parse_args(argv)
-    for folder in a.folders: replot(folder)
+    for folder in a.folders: replot(folder,a.planet_view)
     return 0
 
 
