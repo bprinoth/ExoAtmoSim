@@ -36,21 +36,44 @@ def native_row(d,wave,mask):
                 transit=bool(np.any(d["planet_delta"])),path=d["path"])
 
 
-def configure_continuum(rows,mode,constant_sigma=1.,shape_sigma=.3):
-    """C0: unit physical throughput (undo export's numerical scale).
+def configure_continuum(rows,mode,constant_sigma=1.,shape_sigma=.3,reference_star=None):
+    """C0: one fixed order-wide flux unit, no exposure-dependent throughput.
     C1: free log continuum with the original OOT Gaussian widths.
     Legacy: unpenalized continuum and linear-flux regularization.
     """
+    common_scale=1.
+    if mode=="fixed":
+        if reference_star is None:
+            raise ValueError("Fixed continuum requires OOT reference spectrum")
+        # Estimate a single numerical flux unit from OOT training pixels.
+        # This is not a fitted exposure-specific continuum and is identical
+        # at every trial amplitude. No simulated stellar truth is read.
+        ratios=[]
+        for row in rows:
+            if row["transit"]: continue
+            n=row["n"]
+            transmission=(row["factor"]/row["scale"])*np.exp(row["X"][:,:n]@row["q"][:n])
+            model=(row["S"]@reference_star)*transmission
+            valid=np.isfinite(model)&(model>0)&np.isfinite(row["y"])&(row["y"]>0)
+            if valid.any():
+                ratios.append(float(np.median(row["y"][valid]/model[valid])))
+        if not ratios: raise ValueError("No OOT flux scale estimates")
+        common_scale=float(np.median(ratios))
+        if not np.isfinite(common_scale) or common_scale<=0:
+            raise ValueError("Invalid common flux unit")
+        scales=np.array([row["scale"] for row in rows])
+        print(f"  C0 common flux unit={common_scale:.9g}; export scale min/median/max={scales.min():.9g}/{np.median(scales):.9g}/{scales.max():.9g}",flush=True)
     for row in rows:
         n=row["n"]
         if mode=="fixed":
-            row["factor"]=row["factor"]/row["scale"]
+            row["factor"]=row["factor"]/row["scale"]*common_scale
             for key in ("q","lo","hi"):
                 row[key]=row[key][:n].copy()
             row["X"]=row["X"][:,:n].copy()
         row["prior"]=np.zeros(len(row["q"]))
         if mode=="constrained":
             row["prior"][n:]=np.r_[1/constant_sigma,np.full(len(row["q"])-n-1,1/shape_sigma)]
+    return common_scale
 
 
 def nuisance(row,star,alpha):
@@ -340,6 +363,8 @@ def main(argv=None):
                       warm_start=a.warm_start,initial_from=str(a.initial_from.resolve()) if a.initial_from else None)
     if a.continuum_mode!="legacy":
         run_settings.update(continuum_mode=a.continuum_mode,continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
+    if a.continuum_mode=="fixed":
+        run_settings["fixed_flux_unit_version"]=2
     if a.resume:
         if json.loads((a.output/"run_settings.json").read_text())!=run_settings:
             p.error("Resume settings differ from saved run")
@@ -373,7 +398,7 @@ def main(argv=None):
                     synthetic_control(d,float(manifest["constant_snr"]),a.control,a.noise_seed,seed,order)
                 rows.append(native_row(d,wave,d["mask"])); n_transit+=1
         print(f"Order {order}: {n_oot} OOT + {n_transit} transit exposures, {len(wave)} stellar nodes",flush=True)
-        configure_continuum(rows,a.continuum_mode,a.continuum_constant_sigma,a.continuum_shape_sigma)
+        common_scale=configure_continuum(rows,a.continuum_mode,a.continuum_constant_sigma,a.continuum_shape_sigma,reference_star=initial)
         log_space=a.continuum_mode!="legacy"
         gauge=None; gauge_target=None
         if a.continuum_mode=="constrained":
@@ -447,7 +472,7 @@ def main(argv=None):
             results[j]=dict(alpha=alpha,objective=cost,history=hist,converged=ok,diagnostics=diagnostics)
             np.savez_compressed(a.output/f"{stem}.npz",wavelength_nm=wave,flux=star,alpha=alpha)
             print("order",order,"alpha",alpha,"objective",cost,"converged",ok,flush=True)
-            report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,profile=[results[k] for k in sorted(results)])
+            report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,common_flux_unit=common_scale,profile=[results[k] for k in sorted(results)])
             (a.output/"joint_profile.json").write_text(json.dumps(report,indent=2))
     report.update(continuum_mode=a.continuum_mode,stellar_regularizer="log_flux" if a.continuum_mode!="legacy" else "linear_flux",continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     total=np.sum([[r["objective"] for r in v["profile"]] for v in report["orders"].values()],axis=0)
