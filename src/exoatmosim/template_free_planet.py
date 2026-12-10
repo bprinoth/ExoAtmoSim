@@ -271,6 +271,7 @@ def main(argv=None):
     p.add_argument("--stellar-mode",choices=("fixed","truth","joint"),default="fixed")
     p.add_argument("--oot-noiseless",action="store_true")
     p.add_argument("--joint-curvature",action="store_true",help="Propagate stellar and exposure nuisance freedom through local joint curvature")
+    p.add_argument("--holdout-stride",type=int,default=0,help="Hold out every Nth transit exposure within each epoch; score separate pixel blocks")
     p.add_argument("--simultaneous",action="store_true")
     p.add_argument("--joint-tol",type=float,default=.0005)
     p.add_argument("--joint-iterations",type=int,default=6)
@@ -281,6 +282,7 @@ def main(argv=None):
     if not np.isfinite([a.dv,a.smooth_ppm,a.anchor_ppm,a.rv_offset]).all() or min(a.dv,a.smooth_ppm,a.anchor_ppm)<=0 or a.iterations<1: p.error("Invalid solver settings")
     if a.noisy and a.component=="observed": p.error("--noisy applies only to synthetic controls")
     if len(set(a.orders))!=len(a.orders) or len(set(a.seeds))!=len(a.seeds): p.error("Duplicate orders or seeds")
+    if a.holdout_stride and (a.holdout_stride<3 or a.stellar_mode!="joint" or a.component!="observed"): p.error("Holdout requires observed joint fit and stride >=3")
     if a.simultaneous and not a.joint_curvature: p.error("Simultaneous refinement requires --joint-curvature")
     if not np.isfinite(a.joint_tol) or a.joint_tol<=0 or a.joint_iterations<1: p.error("Invalid joint tolerance")
     if a.joint_curvature and a.stellar_mode!="joint": p.error("Joint curvature requires joint stellar mode")
@@ -321,6 +323,15 @@ def main(argv=None):
         hi=max(np.log(d["planet_rest"][d["mask"]].max()*(1+float(d["planet_rv"])/C)/(1+(float(d["planet_rv"])+a.rv_offset)/C)) for d in data)
         grid=np.exp(np.linspace(lo-1e-10,hi+1e-10,int(np.ceil((hi-lo)*C/a.dv))+1))
         rows=prepare_rows(data,wave,grid,a.rv_offset)
+        held=[]
+        if a.holdout_stride:
+            counts={}
+            train=[]
+            for row in rows:
+                k=counts.get(row["epoch"],0); counts[row["epoch"]]=k+1
+                (held if k%a.holdout_stride==0 else train).append(row)
+            rows=train
+            if not rows or not held: raise ValueError("Empty split")
         print(f"Order {order}: {len(rows)} exposures, {len(grid)} planet nodes",flush=True)
         out=a.output/f"order_{order}"; out.mkdir()
         if a.stellar_mode=="truth": star=read_stellar_truth(stellar_truth_paths,wave)
@@ -356,6 +367,11 @@ def main(argv=None):
             result.pop("augmented_noise_covariance",None)
             result.update(joint)
             result["joint_curvature_used"]=True
+        predictive=None
+        if held:
+            from .template_free_predict import score_heldout
+            predictive=score_heldout(held,star,result["depth"])
+            (out/"predictive.json").write_text(json.dumps(predictive,indent=2))
         truth=None
         if truths and a.rv_offset==0:
             curves=[]
@@ -379,7 +395,7 @@ def main(argv=None):
         report["orders"][str(order)]=dict(n_exposures=len(rows),n_nodes=len(grid),history=result["history"],alternating_history=result.get("alternating_history",[]),converged=result["converged"],
             rms_ppm=float(np.sqrt(np.mean(result["depth"]**2))),effective_dof=float(np.trace(result["response"])),
             median_curvature_sigma_ppm=float(np.median(np.sqrt(np.diag(result["covariance"])))),
-            simultaneous_history=result.get("simultaneous_history",[]),joint_curvature_used=a.joint_curvature,joint_predicted_decrease=result.get("joint_predicted_decrease"),
+            predictive=predictive,simultaneous_history=result.get("simultaneous_history",[]),joint_curvature_used=a.joint_curvature,joint_predicted_decrease=result.get("joint_predicted_decrease"),
             median_detector_sigma_ppm=float(np.median(np.sqrt(np.maximum(0,np.diag(result["detector_noise_covariance"]))))) if a.joint_curvature else None)
         (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     return 0 if all(v["converged"] for v in report["orders"].values()) else 1
