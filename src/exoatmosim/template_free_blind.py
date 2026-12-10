@@ -26,7 +26,8 @@ def prepare(a):
     for order in a.orders:
         src=a.root/f"order_{order}"; dst=data/f"order_{order}"; dst.mkdir()
         fit=src/"stellar_selected"
-        shutil.copytree(fit,dst/"stellar_selected")
+        (dst/"stellar_selected").mkdir()
+        for name in ("fit.json","stellar.npz"): shutil.copy2(fit/name,dst/"stellar_selected"/name)
         settings=json.loads((fit/"fit.json").read_text())["settings"]
         with np.load(fit/"stellar.npz",allow_pickle=False) as f:
             wave=f["wavelength_nm"]; star=f["flux"]; info=f["diagonal_information"]
@@ -40,6 +41,7 @@ def prepare(a):
             dest=dst/f"transit_{tag}"; dest.mkdir()
             meta=json.loads((source/"selection.json").read_text())
             # No source simulation path is necessary for the blind estimator.
+            if Path(meta["run"]).resolve()!=run.resolve() or int(meta["order"])!=order: raise ValueError("Source provenance mismatch")
             meta["run"]=str((data/tag).resolve())
             (dest/"selection.json").write_text(json.dumps(meta,indent=2))
             for d in ds:
@@ -49,7 +51,8 @@ def prepare(a):
                 arrays.update(y=d["y"],sigma=d["sigma"])
                 np.savez_compressed(dest/path.name,**arrays)
             oot=dst/f"oot_{tag}"
-            shutil.copytree(src/f"oot_{tag}",oot)
+            oot.mkdir(); shutil.copytree(src/f"oot_{tag}"/"train",oot/"train")
+            shutil.copy2(src/f"oot_{tag}"/"selection.json",oot/"selection.json")
             om=json.loads((oot/"selection.json").read_text()); om["run"]=str((data/tag).resolve())
             (oot/"selection.json").write_text(json.dumps(om,indent=2))
             if a.oot_noiseless:
@@ -73,6 +76,7 @@ def fit(a):
           "--stellar-mode","joint","--joint-curvature","--simultaneous",
           "--cycles","30","--star-iterations","50","--output",str(a.output),
           "--smooth-ppm",str(a.smooth_ppm),"--anchor-ppm",str(a.anchor_ppm)]
+    if getattr(a,"holdout_stride",0): args.extend(["--holdout-stride",str(a.holdout_stride)])
     return fit_main(args)
 
 
@@ -112,6 +116,7 @@ def main():
     q.add_argument("--noise-seed",type=int,default=2001)
     q=sub.add_parser("fit"); q.add_argument("--data",type=Path,required=True); q.add_argument("--output",type=Path,required=True)
     q.add_argument("--smooth-ppm",type=float,default=300.); q.add_argument("--anchor-ppm",type=float,default=1000.)
+    q.add_argument("--holdout-stride",type=int,default=0)
     q=sub.add_parser("score"); q.add_argument("--fit",type=Path,required=True); q.add_argument("--truth",type=Path,required=True)
     a=p.parse_args()
     return {"prepare":prepare,"fit":fit,"score":score}[a.command](a)
