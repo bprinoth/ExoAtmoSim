@@ -312,6 +312,7 @@ def main(argv=None):
             keep=(wave>=lo)&(wave<=hi)
             if keep.sum()<30: raise ValueError("Too few stellar nodes in window")
             wave,star,info,support=(v[keep].copy() for v in (wave,star,info,support))
+        if not support.any(): raise ValueError("No supported stellar nodes in window")
         initial_star=star.copy()
         data=[]; truths=[]; oot=[]; stellar_truth_paths=[]
         for seed in a.seeds:
@@ -391,6 +392,11 @@ def main(argv=None):
             result.pop("augmented_noise_covariance",None)
             result.update(joint)
             result["joint_curvature_used"]=True
+        if a.joint_curvature:
+            from .template_free_modes import mode_summary
+            eigenvalues,modes=mode_summary(result["information"])
+            result["information_eigenvalues"]=eigenvalues
+            (out/"information_modes.json").write_text(json.dumps(modes,indent=2))
         predictive=None
         if held:
             from .template_free_predict import score_heldout
