@@ -332,17 +332,13 @@ def load_oot(folder,wave):
     return rows
 
 
-def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged):
+def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged,support=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     label=f"Order {order}, alpha={alpha:g}, converged={converged}"
-    fig,ax=plt.subplots(figsize=(12,4),layout="constrained")
-    ax.plot(wave,initial,label="OOT initialization",alpha=.7)
-    ax.plot(wave,star,label="Joint stellar spectrum",lw=.8)
-    ax.set(xlabel="Stellar rest air wavelength (nm)",ylabel="Relative stellar flux",title=label)
-    ax.legend()
-    fig.savefig(out/f"order_{order}_stellar.png",dpi=160); plt.close(fig)
+    from .joint_pixel_plots import plot_stellar_pixels, plot_exposure_pixels
+    plot_stellar_pixels(out/f"order_{order}_stellar.png",wave,initial,star,support,label)
     # Choose middle exposure of each class, independent of residual quality.
     for transit in (False,True):
         indices=[i for i,d in enumerate(rows) if d["transit"]==transit]
@@ -354,25 +350,14 @@ def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged):
         cont=np.exp(X[:,n:]@q[n:])
         planet=1+alpha*d["delta"]
         pred=stellar*planet*d["factor"]*np.exp(X@q)
-        unit=float(np.median(d["y"]))
-        fig,ax=plt.subplots(5,1,figsize=(12,10),sharex=True,layout="constrained")
-        ax[0].plot(x,d["y"]/unit,label="Input",lw=.8)
-        ax[0].plot(x,pred/unit,label="Joint model",lw=.8)
-        ax[0].set_ylabel("Flux / median"); ax[0].legend()
-        ax[1].plot(x,stellar,lw=.8); ax[1].set_ylabel("Star")
-        ax[2].plot(x,tell,lw=.8); ax[2].set_ylabel("Telluric T")
-        ax[3].plot(x,1e6*(1-planet),lw=.8,label="Planet")
-        ax[3].set_ylabel("Planet (ppm)")
-        twin=ax[3].twinx(); twin.plot(x,cont,color="0.5",alpha=.6); twin.set_ylabel("Continuum")
-        ax[4].plot(x,(d["y"]-pred)/d["sigma"],lw=.7)
-        ax[4].axhline(0,color="0.5"); ax[4].set_ylabel("Residual / sigma")
-        ax[4].set_xlabel("Observer-frame air wavelength (nm)")
-        fig.suptitle(label+" | "+("transit" if transit else "OOT")+" | "+Path(d["path"]).name)
         tag="transit" if transit else "oot"
-        fig.savefig(out/f"order_{order}_{tag}_components.png",dpi=160); plt.close(fig)
-        np.savez_compressed(out/f"order_{order}_{tag}_components.npz",wavelength_nm=x,
-            stellar_rest_nm=d["rest"],input_flux=d["y"],sigma=d["sigma"],prediction=pred,
-            stellar=stellar,telluric=tell,continuum=cont,planet=planet,alpha=alpha,path=d["path"])
+        arrays=dict(wavelength_nm=x,stellar_rest_nm=d["rest"],input_flux=d["y"],
+            sigma=d["sigma"],prediction=pred,stellar=stellar,telluric=tell,
+            continuum=cont,planet=planet,alpha=alpha,path=d["path"])
+        plot_exposure_pixels(out/f"order_{order}_{tag}_components.png",arrays,
+            label+" | "+tag+" | "+Path(d["path"]).name)
+        np.savez_compressed(out/f"order_{order}_{tag}_components.npz",**arrays)
+
 
 
 def main(argv=None):
@@ -538,7 +523,7 @@ def main(argv=None):
             with np.load(a.output/f"order_{order}_alpha_{best:03d}_checkpoint.npz",allow_pickle=False) as f:
                 fitted=f["flux"]; packed=f["q"]; offsets=f["offsets"]
                 for i,d in enumerate(rows): d["q"]=packed[offsets[i]:offsets[i+1]].copy()
-            plot_diagnostics(a.output,order,wave,initial,fitted,rows,alphas[best],results[best]["converged"])
+            plot_diagnostics(a.output,order,wave,initial,fitted,rows,alphas[best],results[best]["converged"],support=support)
     report.update(inject_component=a.inject_component,recover_component=a.recover_component,continuum_mode=a.continuum_mode,stellar_regularizer="log_flux" if a.continuum_mode!="legacy" else "linear_flux",continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     total=np.sum([[r["objective"] for r in v["profile"]] for v in report["orders"].values()],axis=0)
     rel=total-total.min()
