@@ -86,7 +86,10 @@ def joint_curvature(oot,rows,star,depth,support,stellar_smooth,stellar_anchor,pl
     # Sensitivity to an injected stellar log-flux perturbation, rather than
     # assuming the stellar penalty is an independent noise source.
     stellar_leakage=cov@(U.T@Rs)
-    return dict(stellar_step=-us+U@step,planet_step=-step,information=eff,covariance=cov,response=response,
+    # Local profiled quadratic excluding only the planetary prior. Stellar
+    # and exposure nuisance regularization remain part of the profile.
+    profile_score=(eff+R)@depth-reduced
+    return dict(planet_profile_score=profile_score,stellar_step=-us+U@step,planet_step=-step,information=eff,covariance=cov,response=response,
                 detector_noise_covariance=(noise+noise.T)*.5,
                 stellar_leakage=stellar_leakage,
                 joint_predicted_decrease=decrease,
