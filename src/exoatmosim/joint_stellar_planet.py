@@ -170,6 +170,12 @@ def objective(rows,star,alpha,L,anchor,log_space=False):
     return sum(objective_parts(rows,star,alpha,L,anchor,log_space).values())
 
 
+def model_decrease(op,r,z):
+    """Stable quadratic decrease without subtracting two large norms."""
+    u=op@z
+    return float(-2*(r@u)-u@u)
+
+
 def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,checkpoint=None,log_space=False,gauge=None,gauge_target=None):
     """Optimize at fixed alpha; require absolute objective convergence.
 
@@ -193,7 +199,7 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,c
         hist[-1]=cost
     for k in range(iterations):
         oldq=[d["q"].copy() for d in rows]
-        accepted=False
+        accepted=False; stationary=False
         for attempt in range(12):
             for d,q in zip(rows,oldq): d["q"]=q.copy()
             print(f"  iteration {k+1}/{iterations}, damping={damping:.3g}, attempt={attempt+1}",flush=True)
@@ -218,29 +224,52 @@ def solve(rows,initial,alpha,smooth,anchor,iterations=20,tol=.005,*,state=None,c
                     damping*=10.
                     continue
             print(f"  LSMR iterations={sol[2]}, max physical flux increment={np.max(np.abs(trial-star)):.6g}",flush=True)
-            predicted=float(r@r-np.linalg.norm(r+op@sol[0])**2)
+            predicted=model_decrease(op,r,sol[0])
             v=objective(rows,trial,alpha,L,anchor,log_space)
             decrease=cost-v
             ratio=decrease/predicted if predicted>0 else -np.inf
             print(f"  objective={v:.9f}, decrease={decrease:.6g}, predicted={predicted:.6g}, ratio={ratio:.4g}",flush=True)
+            # A heavily damped increment cannot certify stationarity.
+            # Check the full undamped local model before interpreting a
+            # tiny reduction or a rounding-level rejection as convergence.
+            if predicted<tol and abs(decrease)<tol:
+                for d,q in zip(rows,oldq): d["q"]=q.copy()
+                op0,r0,unscale0=linearize(rows,star,alpha,L,anchor,False,
+                    damping=0.,log_space=log_space,gauge=gauge)
+                check=lsmr(op0,-r0,atol=1e-10,btol=1e-10,maxiter=max(2000,3*len(star)))
+                undamped=model_decrease(op0,r0,check[0])
+                print(f"  stationarity check: undamped decrease={undamped:.9g}, LSMR status={check[1]}, max increment={np.max(np.abs(unscale0(check[0]))):.6g}",flush=True)
+                if check[1] in (0,1,2,4,5) and 0<=undamped<tol:
+                    # Checkpoint the current point, not the rejected trial.
+                    v=objective(rows,star,alpha,L,anchor,log_space)
+                    if abs(cost-v)<tol:
+                        trial=star.copy(); step=np.zeros_like(star)
+                        decrease=cost-v; predicted=undamped; ratio=1.
+                        stationary=True; accepted=True
+                        break
+                # Restore the evaluated trial's nuisance optimum before
+                # accepting it under the usual trust-region rule.
+                v=objective(rows,trial,alpha,L,anchor,log_space)
+                decrease=cost-v
+                ratio=decrease/predicted if predicted>0 else -np.inf
             if decrease>=0 and ratio>.1:
                 accepted=True
                 break
             damping*=10.
         if not accepted:
             for d,q in zip(rows,oldq): d["q"]=q
-            raise RuntimeError("Damped joint step failed; profile not reliable")
+            raise RuntimeError(f"Damped joint step failed at alpha={alpha:g}, iteration={len(hist)}, objective={cost:.9f}, damping={damping:.3g}; inspect preceding diagnostics; checkpoint preserved")
         hist.append(v)
         star,cost=trial,v
         # Preserve the original convergence criterion.
-        converged=decrease<tol and predicted<tol and damping<=1e-6
+        converged=stationary
         if ratio>.75:
             damping=max(1e-10,damping/5.)
         elif ratio<.25:
             damping*=2.
         co=np.stack([d["q"][d["n"]:] for d in rows])
         diag=dict(iteration=len(hist)-1,objective=cost,decrease=decrease,
-                  predicted=predicted,ratio=ratio,damping=damping,
+                  predicted=predicted,ratio=ratio,damping=damping,stationarity_verified=stationary,
                   max_increment=float(np.max(np.abs(step))),
                   step_coordinates="log_flux" if log_space else "flux",
                   stellar_min=float(star.min()),stellar_median=float(np.median(star)),
