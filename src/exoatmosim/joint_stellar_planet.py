@@ -14,7 +14,7 @@ from scipy.linalg import solve_banded
 from scipy.optimize import least_squares
 from .empirical_stellar import C, interpolation_matrix, regularizer
 from .joint_planet_recovery import load_epoch
-from .planet_validation import synthetic_control
+from .planet_validation import synthetic_control, split_planet_delta, component_control
 
 
 def native_row(d,wave,mask):
@@ -33,7 +33,9 @@ def native_row(d,wave,mask):
     q=np.clip(np.r_[d["columns"][free],np.zeros(m)],lo+1e-8,hi-1e-8)
     return dict(S=S,X=X,factor=factor,y=d["y"][mask],sigma=d["sigma"][mask],
                 delta=d["planet_delta"][mask],q=q,lo=lo,hi=hi,n=n,scale=float(d["scale"]),
-                transit=bool(np.any(d["planet_delta"])),path=d["path"])
+                transit=bool(float(d.get("transit_weight",0.))>0 or np.any(d["planet_delta"])),path=d["path"],
+                observed=rest*(1+float(d.get("stellar_rv",0.))/C),rest=rest,
+                fixed_transmission=factor/float(d["scale"]))
 
 
 def configure_continuum(rows,mode,constant_sigma=1.,shape_sigma=.3,reference_star=None):
@@ -330,6 +332,49 @@ def load_oot(folder,wave):
     return rows
 
 
+def plot_diagnostics(out,order,wave,initial,star,rows,alpha,converged):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    label=f"Order {order}, alpha={alpha:g}, converged={converged}"
+    fig,ax=plt.subplots(figsize=(12,4),layout="constrained")
+    ax.plot(wave,initial,label="OOT initialization",alpha=.7)
+    ax.plot(wave,star,label="Joint stellar spectrum",lw=.8)
+    ax.set(xlabel="Stellar rest air wavelength (nm)",ylabel="Relative stellar flux",title=label)
+    ax.legend()
+    fig.savefig(out/f"order_{order}_stellar.png",dpi=160); plt.close(fig)
+    # Choose middle exposure of each class, independent of residual quality.
+    for transit in (False,True):
+        indices=[i for i,d in enumerate(rows) if d["transit"]==transit]
+        if not indices: continue
+        d=rows[indices[len(indices)//2]]
+        n=d["n"]; x=d["observed"]; q=d["q"]; X=d["X"]
+        stellar=d["S"]@star
+        tell=d["fixed_transmission"]*np.exp(X[:,:n]@q[:n])
+        cont=np.exp(X[:,n:]@q[n:])
+        planet=1+alpha*d["delta"]
+        pred=stellar*planet*d["factor"]*np.exp(X@q)
+        unit=float(np.median(d["y"]))
+        fig,ax=plt.subplots(5,1,figsize=(12,10),sharex=True,layout="constrained")
+        ax[0].plot(x,d["y"]/unit,label="Input",lw=.8)
+        ax[0].plot(x,pred/unit,label="Joint model",lw=.8)
+        ax[0].set_ylabel("Flux / median"); ax[0].legend()
+        ax[1].plot(x,stellar,lw=.8); ax[1].set_ylabel("Star")
+        ax[2].plot(x,tell,lw=.8); ax[2].set_ylabel("Telluric T")
+        ax[3].plot(x,1e6*(1-planet),lw=.8,label="Planet")
+        ax[3].set_ylabel("Planet (ppm)")
+        twin=ax[3].twinx(); twin.plot(x,cont,color="0.5",alpha=.6); twin.set_ylabel("Continuum")
+        ax[4].plot(x,(d["y"]-pred)/d["sigma"],lw=.7)
+        ax[4].axhline(0,color="0.5"); ax[4].set_ylabel("Residual / sigma")
+        ax[4].set_xlabel("Observer-frame air wavelength (nm)")
+        fig.suptitle(label+" | "+("transit" if transit else "OOT")+" | "+Path(d["path"]).name)
+        tag="transit" if transit else "oot"
+        fig.savefig(out/f"order_{order}_{tag}_components.png",dpi=160); plt.close(fig)
+        np.savez_compressed(out/f"order_{order}_{tag}_components.npz",wavelength_nm=x,
+            stellar_rest_nm=d["rest"],input_flux=d["y"],sigma=d["sigma"],prediction=pred,
+            stellar=stellar,telluric=tell,continuum=cont,planet=planet,alpha=alpha,path=d["path"])
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root",type=Path,required=True)
@@ -350,7 +395,14 @@ def main(argv=None):
     p.add_argument("--continuum-mode",choices=("legacy","fixed","constrained"),default="legacy")
     p.add_argument("--continuum-constant-sigma",type=float,default=1.)
     p.add_argument("--continuum-shape-sigma",type=float,default=.3)
+    p.add_argument("--inject-component",choices=("full","broadband","differential","null"))
+    p.add_argument("--recover-component",choices=("full","broadband","differential"),default="full")
+    p.add_argument("--diagnostic-plots",action="store_true")
     a=p.parse_args(argv)
+    if a.inject_component is not None and a.control not in ("noiseless","repeat"):
+        p.error("Component injection requires --control noiseless or repeat")
+    if a.inject_component is None and a.recover_component!="full":
+        p.error("Specify --inject-component for component experiments")
     if not np.isfinite([a.continuum_constant_sigma,a.continuum_shape_sigma]).all() or min(a.continuum_constant_sigma,a.continuum_shape_sigma)<=0:
         p.error("Continuum prior widths must be positive")
     alphas=sorted(set(a.alpha_grid))
@@ -365,6 +417,8 @@ def main(argv=None):
         run_settings.update(continuum_mode=a.continuum_mode,continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     if a.continuum_mode=="fixed":
         run_settings["fixed_flux_unit_version"]=2
+    if a.inject_component is not None:
+        run_settings.update(inject_component=a.inject_component,recover_component=a.recover_component,component_version=1)
     if a.resume:
         if json.loads((a.output/"run_settings.json").read_text())!=run_settings:
             p.error("Resume settings differ from saved run")
@@ -381,7 +435,7 @@ def main(argv=None):
             wave=f["wavelength_nm"]; initial=f["flux"]; info=f["diagonal_information"]
         support=info>float(settings["min_information_fraction"])*info.max()
         smooth=float(settings["smooth"]); anchor=float(settings.get("anchor",.3))
-        rows=[]; n_oot=0; n_transit=0
+        rows=[]; n_oot=0; n_transit=0; baselines={}
         for seed in a.seeds:
             run=a.sim/f"seed_{seed:04d}"; tag=f"seed_{seed:04d}"
             print(f"  loading OOT {tag}",flush=True)
@@ -390,12 +444,17 @@ def main(argv=None):
             meta=json.loads((transit/"selection.json").read_text())
             if Path(meta["run"]).resolve()!=run.resolve() or int(meta["order"])!=order or not meta["sigma_exact"]: raise ValueError("Transit provenance mismatch")
             print(f"  loading transit {tag}",flush=True)
-            ds,_,_=load_epoch(transit,run/f"{a.planet}.fits",wave,initial,wave,support)
+            ds,pw,pf=load_epoch(transit,run/f"{a.planet}.fits",wave,initial,wave,support)
             for d in ds:
                 if a.control!="observed":
                     manifest=json.loads((run/"run_manifest.json").read_text())
                     if manifest.get("noise_model")!="constant" or manifest.get("observer_frame_stellar_input") is not False: raise ValueError("Unsupported synthetic control")
-                    synthetic_control(d,float(manifest["constant_snr"]),a.control,a.noise_seed,seed,order)
+                    if a.inject_component is None:
+                        synthetic_control(d,float(manifest["constant_snr"]),a.control,a.noise_seed,seed,order)
+                    else:
+                        components,baseline=split_planet_delta(d,pw,pf,(wave[0],wave[-1]))
+                        baselines[str(seed)]=baseline
+                        component_control(d,float(manifest["constant_snr"]),components,a.inject_component,a.recover_component,a.control=="repeat",a.noise_seed,seed,order)
                 rows.append(native_row(d,wave,d["mask"])); n_transit+=1
         print(f"Order {order}: {n_oot} OOT + {n_transit} transit exposures, {len(wave)} stellar nodes",flush=True)
         common_scale=configure_continuum(rows,a.continuum_mode,a.continuum_constant_sigma,a.continuum_shape_sigma,reference_star=initial)
@@ -420,7 +479,7 @@ def main(argv=None):
             h.update(a.continuum_mode.encode())
             for d in rows: h.update(d["prior"].tobytes())
         fingerprint=h.hexdigest()
-        center=0. if a.control.startswith("null") else 1.
+        center=0. if a.control.startswith("null") or a.inject_component=="null" else 1.
         sequence=sorted(range(len(alphas)),key=lambda j:abs(alphas[j]-center)) if a.warm_start else list(range(len(alphas)))
         for j in sequence:
             alpha=alphas[j]
@@ -472,9 +531,15 @@ def main(argv=None):
             results[j]=dict(alpha=alpha,objective=cost,history=hist,converged=ok,diagnostics=diagnostics)
             np.savez_compressed(a.output/f"{stem}.npz",wavelength_nm=wave,flux=star,alpha=alpha)
             print("order",order,"alpha",alpha,"objective",cost,"converged",ok,flush=True)
-            report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,common_flux_unit=common_scale,profile=[results[k] for k in sorted(results)])
+            report["orders"][str(order)]=dict(n_oot=n_oot,n_transit=n_transit,n_pixels=sum(len(d["y"]) for d in rows),smooth=smooth,anchor=anchor,common_flux_unit=common_scale,planet_baseline_by_seed=baselines,profile=[results[k] for k in sorted(results)])
             (a.output/"joint_profile.json").write_text(json.dumps(report,indent=2))
-    report.update(continuum_mode=a.continuum_mode,stellar_regularizer="log_flux" if a.continuum_mode!="legacy" else "linear_flux",continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
+        if a.diagnostic_plots:
+            best=min(results,key=lambda j:results[j]["objective"])
+            with np.load(a.output/f"order_{order}_alpha_{best:03d}_checkpoint.npz",allow_pickle=False) as f:
+                fitted=f["flux"]; packed=f["q"]; offsets=f["offsets"]
+                for i,d in enumerate(rows): d["q"]=packed[offsets[i]:offsets[i+1]].copy()
+            plot_diagnostics(a.output,order,wave,initial,fitted,rows,alphas[best],results[best]["converged"])
+    report.update(inject_component=a.inject_component,recover_component=a.recover_component,continuum_mode=a.continuum_mode,stellar_regularizer="log_flux" if a.continuum_mode!="legacy" else "linear_flux",continuum_constant_sigma=a.continuum_constant_sigma,continuum_shape_sigma=a.continuum_shape_sigma)
     total=np.sum([[r["objective"] for r in v["profile"]] for v in report["orders"].values()],axis=0)
     rel=total-total.min()
     report["combined"]=dict(alpha_grid=alphas,objective=total.tolist(),delta_objective=rel.tolist(),grid_best=float(alphas[int(np.argmin(total))]),all_converged=all(r["converged"] for v in report["orders"].values() for r in v["profile"]))
@@ -484,7 +549,7 @@ def main(argv=None):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(layout="constrained")
-    ax.plot(alphas,rel,"o-"); ax.axvline(0 if a.control.startswith("null") else 1,ls="--",color="k")
+    ax.plot(alphas,rel,"o-"); ax.axvline(0 if a.control.startswith("null") or a.inject_component=="null" else 1,ls="--",color="k")
     ax.axhline(1,ls=":",color="gray"); ax.set(xlabel="Shared planetary amplitude",ylabel="Delta penalized objective")
     fig.savefig(a.output/"joint_profile.png",dpi=150); plt.close(fig)
     return 0
