@@ -53,3 +53,52 @@ def test_preconditioned_projection_parity():
     sol=lsmr(op,-r,atol=1e-12,btol=1e-12,maxiter=2000)
     actual=unscale(sol[0])
     np.testing.assert_allclose(actual,expected,rtol=1e-6,atol=1e-8)
+
+
+def test_fixed_continuum_uses_physical_flux():
+    from exoatmosim.joint_stellar_planet import configure_continuum, nuisance
+    rows,star=make_rows(1.)
+    for row in rows:
+        row["factor"]*=.7
+        row["scale"]=.7
+    configure_continuum(rows,"fixed")
+    for row in rows:
+        assert row["X"].shape[1]==0
+        np.testing.assert_allclose(nuisance(row,star,1.),0.,atol=1e-10)
+
+
+def test_log_gauge_prior_projection():
+    from scipy.sparse.linalg import lsmr
+    from exoatmosim.empirical_stellar import regularizer
+    from exoatmosim.joint_stellar_planet import configure_continuum,linearize,nuisance,objective_parts
+    rows,star=make_rows(1.)
+    configure_continuum(rows,"constrained",.5,.1)
+    n=len(star); L=regularizer(n,1.,.3)
+    gauge=np.ones(n)/n
+    op,r,unscale=linearize(rows,star,0.,L,.3,False,log_space=True,gauge=gauge)
+    rng=np.random.default_rng(42)
+    x=rng.normal(size=n); y=rng.normal(size=op.shape[0])
+    np.testing.assert_allclose(y@op.matvec(x),x@op.rmatvec(y),rtol=1e-10,atol=1e-10)
+    assert abs(gauge@unscale(x))<1e-10
+    # Compare against a dense constrained least-squares system in log flux.
+    from scipy.linalg import null_space
+    Z=null_space(gauge[None,:])
+    blocks=[]
+    for row in rows:
+        rr=nuisance(row,star,0.)
+        m=len(row["y"])
+        pred=rr[:m]+row["y"]/row["sigma"]
+        coeff=row["factor"]*np.exp(row["X"]@row["q"])/row["sigma"]
+        A=row["S"].toarray()*coeff[:,None]*star[None,:]
+        prior=row["prior"]; ix=prior>0
+        A=np.vstack((A,np.zeros((int(ix.sum()),n))))
+        J=np.vstack((pred[:,None]*row["X"],np.diag(prior)[ix]))
+        Q=np.linalg.svd(J,full_matrices=False)[0]
+        blocks.append(A-Q@(Q.T@A))
+    dense=np.vstack(blocks+[L.toarray()])
+    expected=Z@np.linalg.lstsq(dense@Z,-r,rcond=None)[0]
+    sol=lsmr(op,-r,atol=1e-12,btol=1e-12,maxiter=2000)
+    np.testing.assert_allclose(unscale(sol[0]),expected,rtol=1e-6,atol=1e-8)
+    parts=objective_parts(rows,star,0.,L,.3,True,refit=False)
+    assert parts["continuum_penalty"]>=0
+    assert parts["chi2_transit"]>0
