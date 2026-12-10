@@ -106,6 +106,9 @@ def fit(a):
           "--stellar-mode","joint","--joint-curvature","--simultaneous",
           "--cycles","30","--star-iterations","50","--output",str(a.output),
           "--smooth-ppm",str(a.smooth_ppm),"--anchor-ppm",str(a.anchor_ppm)]
+    if getattr(a,"stellar_window_nm",None) is not None: args.extend(["--stellar-window-nm",*map(str,a.stellar_window_nm)])
+    if getattr(a,"diagnostic_weight_scale",1.)!=1.: args.extend(["--diagnostic-weight-scale",str(a.diagnostic_weight_scale)])
+    if getattr(a,"direct_joint",False): args.extend(["--direct-joint","--joint-iterations","15"])
     if getattr(a,"dv",None) is not None: args.extend(["--dv",str(a.dv)])
     if getattr(a,"holdout_stride",0): args.extend(["--holdout-stride",str(a.holdout_stride)])
     return fit_main(args)
@@ -141,6 +144,7 @@ def score(a):
         assert before==digest(path)
         (folder/"blind_validation.json").write_text(json.dumps(dict(fit_sha256=before,
             rms_error_ppm=float(np.sqrt(np.mean((result["depth"]-expected)**2))),
+            raw_truth_error_ppm=float(np.sqrt(np.mean((result["depth"]-truth)**2))),
             truth_rms_ppm=float(np.sqrt(np.mean(truth**2)))),indent=2))
 
 
@@ -159,6 +163,9 @@ def main():
     q.add_argument("--smooth-ppm",type=float,default=300.); q.add_argument("--anchor-ppm",type=float,default=1000.)
     q.add_argument("--holdout-stride",type=int,default=0)
     q.add_argument("--dv",type=float,default=3.)
+    q.add_argument("--stellar-window-nm",type=float,nargs=2)
+    q.add_argument("--diagnostic-weight-scale",type=float,default=1.)
+    q.add_argument("--direct-joint",action="store_true")
     q=sub.add_parser("score"); q.add_argument("--fit",type=Path,required=True); q.add_argument("--truth",type=Path,required=True)
     a=p.parse_args()
     if getattr(a,"snr",None) is not None and (not np.isfinite(a.snr) or a.snr<=0): p.error("SNR must be positive")
