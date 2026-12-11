@@ -4,6 +4,10 @@ import json
 import subprocess
 import sys
 import hashlib
+import fcntl
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event
 from pathlib import Path
 import numpy as np
 from .native_extraction import load_segment
@@ -55,14 +59,32 @@ def main():
     for n in ("campaign","master","checkpoint","output"): p.add_argument("--"+n,type=Path,required=True)
     p.add_argument("--segments",type=int,nargs="+",default=list(range(21)))
     p.add_argument("--select-stellar",action="store_true")
+    p.add_argument("--workers",type=int,default=1)
+    p.add_argument("--archive-incomplete",action="store_true",help="Preserve interrupted directories before retrying; never overwrite certified fits")
     a=p.parse_args()
+    if a.workers<1: p.error("workers must be positive")
     settings=json.loads((a.checkpoint/"fit_settings.json").read_text())
     summary=json.loads((a.checkpoint/"summary.json").read_text())
     if summary["status"]!="stationarity_verified": raise ValueError("Reference settings must be certified")
     if len(set(a.segments))!=len(a.segments) or any(k not in range(21) for k in a.segments): raise ValueError("Invalid segments")
     a.output.mkdir(parents=True,exist_ok=True)
-    rows=[]
-    for k in a.segments:
+    lock=(a.output/".driver.lock").open("a")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    prior={}
+    if (a.output/"segments.json").exists():
+        prior={r["segment"]:r for r in json.loads((a.output/"segments.json").read_text())}
+    rows={k:r for k,r in prior.items() if k not in a.segments}
+    stop=Event()
+    def archive(root):
+        dest=a.output/"interrupted"
+        dest.mkdir(exist_ok=True)
+        target=dest/f"{root.name}_{time.time_ns()}"
+        root.rename(target)
+        log=a.output/f"{root.name}.log"
+        if log.exists(): log.rename(dest/f"{target.name}.log")
+        print(f"Preserved incomplete checkpoint: {target}",flush=True)
+    def run_segment(k):
+        if stop.is_set(): return dict(segment=k,status="interrupted")
         root=a.output/f"segment_{k:02d}"
         try:
             w,_,_,_,m=load_segment(a.campaign/f"seed_{settings['seeds'][0]:04d}",settings["variant"],k)
@@ -80,6 +102,10 @@ def main():
                     oversampling=settings["oversampling"],tolerance=settings["tolerance"],
                     penalties=[100,10,1,.1,.01,.001],iterations=80)
                 manifest=a.output/f"selection_{k:02d}_settings.json"
+                if sel.exists() and a.archive_incomplete and not root.exists():
+                    if json.loads(manifest.read_text())!=spec: raise ValueError("Existing selection settings mismatch")
+                    sr0=json.loads((sel/"selection.json").read_text()) if (sel/"selection.json").exists() else {}
+                    if "heldout_test" not in sr0: archive(sel)
                 if not sel.exists():
                     if root.exists(): raise ValueError("Extraction exists without its selection")
                     manifest.write_text(json.dumps(spec,indent=2))
@@ -112,6 +138,10 @@ def main():
                  "--planet-spacing",str(settings["planet_spacing_kms"]),"--planet-smooth",str(summary["planet_smooth"]),
                  "--planet-anchor",str(summary["planet_anchor"]),"--oversampling",str(settings["oversampling"]),
                  "--tol",str(settings["tolerance"]),"--iterations",str(settings["iterations"])]
+            if root.exists() and a.archive_incomplete and not (root/"summary.json").exists():
+                if (root/"measurement.npz").exists(): raise ValueError("Measurement exists without summary")
+                archive(root)
+            if stop.is_set(): return dict(segment=k,status="interrupted")
             if not root.exists():
                 with (a.output/f"segment_{k:02d}.log").open("w") as log:
                     subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -123,16 +153,43 @@ def main():
                     planet_anchor=summary["planet_anchor"],oversampling=settings["oversampling"],tolerance=settings["tolerance"],
                     iterations=settings["iterations"],single_prior_diagnostic=True).items():
                     if f[key]!=val: raise ValueError(f"Existing checkpoint setting mismatch: {key}")
-            rank=export(root)
+            saved=prior.get(k,{})
+            measurement=root/"measurement.npz"
+            if saved.get("status")=="certified" and measurement.exists():
+                if json.loads((root/"summary.json").read_text())["status"]!="stationarity_verified": raise ValueError("Existing fit not certified")
+                if saved.get("selection_sha256")!=selection_hash or saved.get("measurement_sha256")!=hashlib.sha256(measurement.read_bytes()).hexdigest(): raise ValueError("Existing certified product hash mismatch")
+                rank=saved["rank"]
+            else:
+                rank=export(root)
             rec=dict(segment=k,status="certified",rank=rank,window_nm=[lo,hi],
                 stellar_spacing_kms=spacing,stellar_penalty=penalty,selection_sha256=selection_hash,
                 measurement_sha256=hashlib.sha256((root/"measurement.npz").read_bytes()).hexdigest())
         except Exception as exc:
             rec=dict(segment=k,status="failed",error=str(exc))
-        rows.append(rec); print(json.dumps(rec),flush=True)
-        (a.output/"segments.json").write_text(json.dumps(rows,indent=2))
-    overview(a.output,rows)
-    if any(r["status"]!="certified" for r in rows): raise RuntimeError("Some segments failed; inspect logs before joint retrieval")
+        return rec
+    def record(rec):
+        rows[rec["segment"]]=rec
+        print(json.dumps(rec),flush=True)
+        tmp=a.output/"segments.json.tmp"
+        tmp.write_text(json.dumps([rows[k] for k in sorted(rows)],indent=2))
+        tmp.replace(a.output/"segments.json")
+    # Threads orchestrate independent Python subprocesses, not numerical work.
+    # Only the main thread writes the campaign summary or renders the atlas.
+    pool=ThreadPoolExecutor(max_workers=a.workers)
+    futures=[]
+    try:
+        futures=[pool.submit(run_segment,k) for k in a.segments]
+        for f in as_completed(futures): record(f.result())
+    except KeyboardInterrupt:
+        stop.set()
+        for f in futures: f.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True,cancel_futures=True)
+    ordered=[rows[k] for k in sorted(rows)]
+    overview(a.output,ordered)
+    if any(r["status"]!="certified" for r in ordered): raise RuntimeError("Some segments failed; inspect logs before joint retrieval")
+    lock.close()
 
 
 if __name__=="__main__": main()
