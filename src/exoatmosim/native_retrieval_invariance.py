@@ -20,7 +20,7 @@ def load(path):
         s,G,M=score_coordinates(d,E,P,N,A)
         return dict(path=str(path),d=d,E=E,P=P,N=N,A=A,s=s,G=G,knots=f["planet_knots"],
                     seed=f["exposure_seed"],exposure=f["source_exposure"],valid=f["valid"],
-                    stellar_knots=f["stellar_knots"],variant=meta["variant"],stellar_penalty=meta["stellar_penalty"])
+                    stellar_knots=f["stellar_knots"],variant=meta["variant"],stellar_penalty=meta["stellar_penalty"],smooth=meta["planet_smooth"],anchor=meta["planet_anchor"])
 
 
 def analyze(paths,out,truth_file=None):
@@ -81,16 +81,19 @@ def analyze(paths,out,truth_file=None):
                 amplitude=float(beta[1]),amplitude_sigma_common_metric=float(np.sqrt(cov[1,1])),
                 own_rank=own.rank,own_amplitude=float(own_beta[1]),own_amplitude_sigma=float(np.sqrt(own_cov[1,1])),
                 max_delta_chi2_difference=float(np.max(abs(curve-ref))),
+                smooth=r["smooth"],anchor=r["anchor"],
                 relative_information_difference=float(np.linalg.norm(r["E"]-base["E"])/np.linalg.norm(base["E"])),
                 relative_score_noise_difference=float(np.linalg.norm(r["G"]-base["G"])/np.linalg.norm(base["G"]))))
             if cutoff==1e-8: curves.append((Path(r["path"]).parent.name,curve))
-    (out/"summary.json").write_text(json.dumps(dict(results=report,inputs=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths],
+    (out/"summary.json").write_text(json.dumps(dict(results=report,inputs=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths],test_shape="analytic Gaussian lines" if truth_file is None else str(truth_file),
         limitations="Fixed local linear response, no stellar leakage correction, fixed orbit and stellar prior. Common baseline whitening for refit comparison is a diagnostic, not their individual likelihood. Frozen transport is algebraic, not independent validation. No display mask applied to coefficient likelihood. Generic or post-fit truth shape with free broadband offset; no physical retrieval."),indent=2))
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(3,1,figsize=(11,10),layout="constrained")
     for name,y in spectra: ax[0].plot(np.exp(x),y,label=name,lw=.8)
+    # Full spectrum retained; separate central feature diagnostic is not a likelihood mask.
+    ax[0].margins(y=.08)
     ax[0].set(xlabel="Rest vacuum wavelength [nm]",ylabel="Depth [ppm]",title="Different regularizations, same frozen score")
     ax[0].legend()
     for name,y in curves:
