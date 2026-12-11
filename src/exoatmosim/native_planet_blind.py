@@ -25,6 +25,8 @@ def main():
     p.add_argument("--window-nm",type=float,nargs=2,default=[2427,2433.5])
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--planet-spacing",type=float,default=1.5)
+    p.add_argument("--stellar-spacing",type=float,default=None,help="Explicit stellar spline spacing in km/s; default depends on noise variant")
+    p.add_argument("--stellar-penalty",type=float,default=None,help="Explicit stellar curvature penalty; default depends on noise variant")
     p.add_argument("--planet-smooth",type=float,default=1.)
     p.add_argument("--planet-anchor",type=float,default=.01)
     p.add_argument("--iterations",type=int,default=12)
@@ -36,8 +38,10 @@ def main():
     if min(a.planet_spacing,a.planet_smooth,a.planet_anchor)<=0: p.error("Positive prior settings required")
     variant=a.variant
     noisy=variant=="N5_noisy_planet"
-    spacing=1.5 if noisy else 1.
-    stellar_penalty=100. if noisy else 1e-10
+    spacing=(1.5 if noisy else 1.) if a.stellar_spacing is None else a.stellar_spacing
+    stellar_penalty=(100. if noisy else 1e-10) if a.stellar_penalty is None else a.stellar_penalty
+    if not np.isfinite([spacing,stellar_penalty]).all() or min(spacing,stellar_penalty)<=0:
+        p.error("Positive finite stellar spacing and penalty required")
     tol=a.tol if a.tol is not None else (.005 if noisy else 1e-12)
     if not np.isfinite(tol) or tol<=0: p.error("Positive finite tolerance required")
     centers=None; edges=None
@@ -73,6 +77,7 @@ def main():
     n=len(knots)-4; N=int(J.g.sum())
     D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
     a.output.mkdir(parents=True,exist_ok=False)
+    (a.output/"fit_settings.json").write_text(json.dumps(dict(stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,single_prior_diagnostic=a.single_prior,tolerance=tol,iterations=a.iterations,variant=variant,segment=a.segment,window_nm=a.window_nm,seeds=a.seeds),indent=2))
     c=np.ones(J.n); q=np.zeros((len(d["weight"]),2)); warm=[]
     sig=J.sig.copy(); weights=J.w.copy()
     for floor,lam in [(0.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)]:
@@ -146,13 +151,13 @@ def main():
     star=BSpline(J.knots,c,3)(rest)
     report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=len(centers),
         planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,
-        stellar_penalty=stellar_penalty,stellar_min=float(star.min()),stellar_max=float(star.max()),
+        stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,stellar_min=float(star.min()),stellar_max=float(star.max()),
         residual_rms_ppm=float(np.sqrt(np.mean(residual[J.g]**2))*1e6),
         chi2_per_valid=float(np.mean((residual[J.g]*J.w[J.g])**2)),
         planet_rms_ppm=float(np.sqrt(np.mean(spectrum**2))),planet_max_abs_ppm=float(np.max(np.abs(spectrum))),
         response_trace=float(np.trace(info["response"])),planet_coefficients=n,
         information_eigen_min=float(eigen.min()),information_eigen_max=float(eigen.max()),
-        limitations="Local Gauss Newton with predictive planet prior selection using transit holdouts. Full padded rest grid includes weakly supported edges. Covariance conditional on model and priors; not calibrated posterior. No truth or planetary template used. Noisy and noiseless stellar settings differ.")
+        limitations="Local Gauss Newton; planet prior is fixed for single-prior diagnostics, otherwise selected predictively using transit holdouts. Full padded rest grid includes weakly supported edges. Covariance conditional on model and priors; not calibrated posterior. No truth or planetary template used. Noisy and noiseless stellar settings differ.")
     np.savez_compressed(a.output/"planet_blind.npz",planet_knots=knots,planet_coefficients_ppm=depth*1000,
         planet_wavelength_nm=np.exp(grid),planet_depth_ppm=spectrum,local_sigma_ppm=se,detector_sigma_ppm=ne,
         stellar_knots=J.knots,stellar_coefficients=c,stellar_wavelength_nm=np.exp(rest),stellar_flux=star,
