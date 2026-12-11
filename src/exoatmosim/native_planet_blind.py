@@ -76,7 +76,7 @@ def main():
     sig=J.sig.copy(); weights=J.w.copy()
     for floor,lam in [(0.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)]:
         J.sig=np.maximum(sig,floor); J.w[J.g]=1/J.sig[J.g]
-        c,q,h=optimize_profile(J,oot,c,q,lam,40,"oot")
+        c,q,h=optimize_profile(J,oot,c,q,lam,80,"oot",tol=(tol if floor==1e-6 else .005))
         warm+=h
     J.sig=sig; J.w=weights
     (a.output/"oot_history.json").write_text(json.dumps(warm,indent=2))
