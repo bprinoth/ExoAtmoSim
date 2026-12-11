@@ -54,6 +54,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ("campaign","master","checkpoint","output"): p.add_argument("--"+n,type=Path,required=True)
     p.add_argument("--segments",type=int,nargs="+",default=list(range(21)))
+    p.add_argument("--select-stellar",action="store_true")
     a=p.parse_args()
     settings=json.loads((a.checkpoint/"fit_settings.json").read_text())
     summary=json.loads((a.checkpoint/"summary.json").read_text())
@@ -67,11 +68,47 @@ def main():
             w,_,_,_,m=load_segment(a.campaign/f"seed_{settings['seeds'][0]:04d}",settings["variant"],k)
             v=vacuum(w,m["wavelength_medium"])
             lo,hi=np.nextafter(v[0],-np.inf),np.nextafter(v[-1],np.inf)
+            spacing=settings["stellar_spacing_kms"]
+            penalty=settings["stellar_penalty"]
+            selection_hash=None
+            if a.select_stellar:
+                if settings["variant"]!="N5_noisy_planet":
+                    raise ValueError("Automatic selection currently supports N5 only")
+                sel=a.output/f"selection_{k:02d}"
+                spec=dict(campaign=str(a.campaign.resolve()),master=str(a.master.resolve()),
+                    seeds=settings["seeds"],segment=k,window_nm=[lo,hi],
+                    oversampling=settings["oversampling"],tolerance=settings["tolerance"],
+                    penalties=[100,10,1,.1,.01,.001],iterations=80)
+                manifest=a.output/f"selection_{k:02d}_settings.json"
+                if not sel.exists():
+                    if root.exists(): raise ValueError("Extraction exists without its selection")
+                    manifest.write_text(json.dumps(spec,indent=2))
+                    scmd=[sys.executable,"-u","-m","exoatmosim.native_stellar_selection",
+                          "--campaign",str(a.campaign),"--master",str(a.master),
+                          "--seeds",*map(str,settings["seeds"]),"--segment",str(k),
+                          "--window-nm",str(lo),str(hi),"--output",str(sel),
+                          "--oversampling",str(settings["oversampling"]),
+                          "--tol",str(settings["tolerance"]),"--iterations","80",
+                          "--penalties",*map(str,spec["penalties"])]
+                    with (a.output/f"selection_{k:02d}.log").open("w") as log:
+                        subprocess.run(scmd,stdout=log,stderr=subprocess.STDOUT,check=True)
+                if json.loads(manifest.read_text())!=spec:
+                    raise ValueError("Existing selection settings mismatch")
+                sr=json.loads((sel/"selection.json").read_text())
+                spacing=float(sr["selected_spacing_kms"])
+                penalty=float(sr["selected_penalty"])
+                if len(sr["candidates"])!=len(sr["spacings"])*len(sr["penalties"]) or "heldout_test" not in sr:
+                    raise ValueError("Incomplete stellar selection")
+                good=[z for z in sr["candidates"] if z["status"]=="stationarity_verified"]
+                winner=min(good,key=lambda z:z["validation"]["chi2_per_valid"])
+                if (spacing,penalty)!=(winner["spacing_kms"],winner["penalty"]):
+                    raise ValueError("Selection winner mismatch")
+                selection_hash=hashlib.sha256((sel/"selection.json").read_bytes()).hexdigest()
             cmd=[sys.executable,"-u","-m","exoatmosim.native_planet_blind",
                  "--campaign",str(a.campaign),"--master",str(a.master),"--variant",settings["variant"],
                  "--seeds",*map(str,settings["seeds"]),"--segment",str(k),
                  "--window-nm",str(lo),str(hi),"--output",str(root),"--single-prior",
-                 "--stellar-spacing",str(settings["stellar_spacing_kms"]),"--stellar-penalty",str(settings["stellar_penalty"]),
+                 "--stellar-spacing",str(spacing),"--stellar-penalty",str(penalty),
                  "--planet-spacing",str(settings["planet_spacing_kms"]),"--planet-smooth",str(summary["planet_smooth"]),
                  "--planet-anchor",str(summary["planet_anchor"]),"--oversampling",str(settings["oversampling"]),
                  "--tol",str(settings["tolerance"]),"--iterations",str(settings["iterations"])]
@@ -81,13 +118,14 @@ def main():
             else:
                 f=json.loads((root/"fit_settings.json").read_text())
                 for key,val in dict(segment=k,window_nm=[lo,hi],seeds=settings["seeds"],variant=settings["variant"],
-                    stellar_spacing_kms=settings["stellar_spacing_kms"],stellar_penalty=settings["stellar_penalty"],
+                    stellar_spacing_kms=spacing,stellar_penalty=penalty,
                     planet_spacing_kms=settings["planet_spacing_kms"],planet_smooth=summary["planet_smooth"],
                     planet_anchor=summary["planet_anchor"],oversampling=settings["oversampling"],tolerance=settings["tolerance"],
                     iterations=settings["iterations"],single_prior_diagnostic=True).items():
                     if f[key]!=val: raise ValueError(f"Existing checkpoint setting mismatch: {key}")
             rank=export(root)
             rec=dict(segment=k,status="certified",rank=rank,window_nm=[lo,hi],
+                stellar_spacing_kms=spacing,stellar_penalty=penalty,selection_sha256=selection_hash,
                 measurement_sha256=hashlib.sha256((root/"measurement.npz").read_bytes()).hexdigest())
         except Exception as exc:
             rec=dict(segment=k,status="failed",error=str(exc))
