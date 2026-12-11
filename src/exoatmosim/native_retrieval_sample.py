@@ -146,6 +146,13 @@ def main():
         np.savez_compressed(a.output/"combined_coefficients.npz",coefficients=C,parameters=points,names=labels,planet_knots=M.k)
         print("Combined models",labels,flush=True)
         return
+    # A finite preflight catches unsupported atmospheric corners before entering
+    # a native callback. It is not a proof of validity throughout the prior.
+    from itertools import product
+    for theta in product(*bounds):
+        val=M.loglike(M.project(F(np.array(theta))))
+        if not np.isfinite(val):
+            raise RuntimeError(f"Nonfinite prior-corner likelihood: {theta}")
     import pymultinest
     base=str(a.output/"chains-")
     if list(a.output.glob("chains-*")): raise RuntimeError("Use fresh output directory for nested sampling")
@@ -163,7 +170,44 @@ def main():
     np.save(a.output/"posterior_equal_weight.npy",post)
     stats=analyzer.get_stats()
     (a.output/"posterior_summary.json").write_text(json.dumps(stats,indent=2,default=lambda x:np.asarray(x).tolist()))
-    print("Posterior quantiles",np.quantile(post[:,:3],[.16,.5,.84],axis=0),flush=True)
+    if post.ndim!=2 or post.shape[1]!=4 or not np.isfinite(post).all():
+        raise RuntimeError("Unexpected equal-weighted posterior")
+    samples=post[:,:3]
+    quant=np.quantile(samples,[.16,.5,.84],axis=0)
+    fraction=(samples-bounds[:,0])/(bounds[:,1]-bounds[:,0])
+    diagnostic=dict(parameters=["temperature_K","delta_log_CO","delta_log_H2O"],
+        quantiles_16_50_84=quant.tolist(),equal_weighted_samples=len(samples),
+        fraction_lower_5_percent=np.mean(fraction<.05,axis=0).tolist(),
+        fraction_upper_5_percent=np.mean(fraction>.95,axis=0).tolist(),
+        correlation=np.corrcoef(samples.T).tolist())
+    (a.output/"posterior_diagnostics.json").write_text(json.dumps(diagnostic,indent=2))
+    print("Posterior quantiles",quant,flush=True)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    labels=["Temperature [K]","Delta log CO [dex]","Delta log H2O [dex]"]
+    fig,ax=plt.subplots(3,3,figsize=(10,10),layout="constrained")
+    for i in range(3):
+        for j in range(3):
+            q=ax[i,j]
+            if j>i:
+                q.axis("off")
+                continue
+            if i==j:
+                q.hist(samples[:,i],bins=35,density=True,histtype="step")
+                q.axvline(origin[i],ls="--",color=".4")
+                for v0 in quant[:,i]: q.axvline(v0,alpha=.5)
+                q.set_yticks([])
+            else:
+                q.scatter(samples[:,j],samples[:,i],s=2,alpha=.15,rasterized=True)
+                q.axvline(origin[j],ls="--",color=".4")
+                q.axhline(origin[i],ls="--",color=".4")
+                q.set_ylim(bounds[i])
+            q.set_xlim(bounds[j])
+            if i==2: q.set_xlabel(labels[j])
+            if j==0 and i: q.set_ylabel(labels[i])
+    fig.savefig(a.output/"posterior_corner.png",dpi=180)
+    plt.close(fig)
 
 if __name__=="__main__":
     main()
