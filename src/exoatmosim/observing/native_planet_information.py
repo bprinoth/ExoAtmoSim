@@ -107,28 +107,61 @@ def information(H,R,noise,ns):
 
 
 def refine(J,c,d,q,basis,weight,R,iterations=12,tol=.005,ids=None):
+    """Adaptive diagonal damping; certify and report undamped information."""
     u=np.log(c); ns=len(u); history=[]; status="iteration_limit"
+    damping=0.
     for j in range(iterations+1):
         cost,q,H,g,noise=assemble(J,u,d,q,basis,weight,ids=ids)
         z=np.r_[u,d]; cost+=float(z@R@z); grad=g+R@z
         M=H+R
-        step=-cho_solve(cho_factor(M),grad)
+        scale=np.sqrt(np.maximum(np.diag(M),1e-12))
+        scaled=M/scale[:,None]/scale[None,:]
+        gg=grad/scale
+        step=-cho_solve(cho_factor(scaled),gg)/scale
         decrease=float(-grad@step)
-        rec=dict(iteration=j,objective=cost,undamped_decrease=decrease)
+        rec=dict(iteration=j,objective=cost,undamped_decrease=decrease,
+            stellar_min=float(np.exp(u).min()),stellar_max=float(np.exp(u).max()),
+            planet_max_abs=float(np.max(np.abs(d))),
+            undamped_stellar_step=float(np.max(np.abs(step[:ns]))),
+            undamped_planet_step=float(np.max(np.abs(step[ns:]))),
+            rejected_attempts=[])
         history.append(rec); print(rec,flush=True)
         if 0<=decrease<tol:
             status="stationarity_verified"; break
         if j==iterations: break
-        for k in range(20):
-            a=2.**(-k); v=z+a*step
-            if np.max(np.abs(a*step[:ns]))>1 or v[:ns].min()<np.log(1e-4) or v[:ns].max()>np.log(20): continue
-            if np.max(np.abs(v[ns:]))>100: continue
-            trial,qn,_,_,_=assemble(J,v[:ns],v[ns:],q,basis,weight,False,ids=ids)
-            trial+=float(v@R@v)
-            if trial<cost and cost-trial>.01*(2*a-a*a)*decrease:
-                u,d,q=v[:ns],v[ns:],qn
-                rec.update(accepted_scale=a,actual_decrease=cost-trial)
-                break
+        for k in range(24):
+            try:
+                step=-cho_solve(cho_factor(scaled+damping*np.eye(len(z))),gg)/scale
+            except np.linalg.LinAlgError:
+                damping=max(1e-8,damping*10); continue
+            v=z+step
+            predicted=float(-2*grad@step-step@M@step)
+            reason=None
+            if np.max(np.abs(step[:ns]))>1 or v[:ns].min()<np.log(1e-4) or v[:ns].max()>np.log(20):
+                reason="stellar_step_or_bounds"
+            elif np.max(np.abs(v[ns:]))>100:
+                reason="planet_bounds"
+            elif not np.isfinite(predicted) or predicted<=0:
+                reason="invalid_prediction"
+            else:
+                trial,qn,_,_,_=assemble(J,v[:ns],v[ns:],q,basis,weight,False,ids=ids)
+                trial+=float(v@R@v)
+                actual=cost-trial
+                ratio=actual/predicted
+                if actual>0 and ratio>.1:
+                    u,d,q=v[:ns],v[ns:],qn
+                    rec.update(accepted_damping=damping,actual_decrease=actual,
+                        predicted_decrease=predicted,ratio=ratio)
+                    if ratio>.75: damping/=5
+                    elif ratio<.25: damping*=2
+                    if damping<1e-12: damping=0.
+                    print(rec,flush=True)
+                    break
+                reason="objective_ratio"
+            rec["rejected_attempts"].append(dict(reason=reason,damping=damping,
+                stellar_step=float(np.max(np.abs(step[:ns]))),
+                planet_trial_max=float(np.max(np.abs(v[ns:])))))
+            damping=max(1e-8,damping*10)
         else:
-            status="no_descent_step"; break
+            status="no_descent_step"; print(rec,flush=True); break
     return np.exp(u),d,q,information(H,R,noise,ns),history,status
