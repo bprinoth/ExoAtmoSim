@@ -17,7 +17,7 @@ from .retrieval_information import score_coordinates, ScoreLikelihood
 
 
 def settings(a):
-    if a.kp_grid is not None or a.orbital_checkpoints is not None or a.noise_realization is not None or a.retrieval_truth is None:
+    if a.kp_grid is not None or a.orbital_checkpoints is not None or a.noise_realization is not None or ((a.retrieval_truth is None)==(getattr(a,"retrieval_physical",None) is None)):
         raise ValueError("Require fixed-orbit checkpoint and post-fit test shape")
     root=a.retrieval_checkpoint
     m=json.loads((root/"summary.json").read_text())
@@ -103,6 +103,8 @@ def compare(J,d,knots,basis,a):
     # a distinct quadratic approximation to the penalized detector profile.
     gp=g[ns:]-U.T@(g[:ns]+Rs@u)
     score_profile=E@depth-gp
+    if getattr(a,"retrieval_physical",None) is not None:
+        return compare_physical(J,d,knots,basis,a,u,q,Rs,E,G,s,score_profile)
     x=np.linspace(knots[3],knots[-4],max(12000,len(depth)*20))
     B=BSpline.design_matrix(x,knots,3).tocsr()
     with np.load(a.retrieval_truth,allow_pickle=False) as f:
@@ -153,3 +155,58 @@ def compare(J,d,knots,basis,a):
     ax.set(xlabel="Atmospheric structure amplitude",ylabel="Difference from grid minimum"); ax.legend()
     fig.savefig(a.output/"detector_comparison.png",dpi=180); plt.close(fig)
     print(json.dumps(report,indent=2))
+
+
+def compare_physical(J,d,knots,basis,a,u,q,Rs,E,G,s,sp):
+    """Compare fixed physical spectra in the common spline representation."""
+    from .native_retrieval_physical import axes
+    with np.load(a.retrieval_physical,allow_pickle=False) as f:
+        np.testing.assert_array_equal(f["planet_knots"],knots)
+        C=f["coefficients"]; params=f["parameters"]; names=f["names"]
+    expected=list(axes())
+    if list(names)!=[r[0] for r in expected]:
+        raise ValueError("Expected complete RET05cd axis library")
+    np.testing.assert_array_equal(params,np.asarray([r[1:] for r in expected]))
+    if C.shape!=(len(knots)-4,len(names)) or not np.isfinite(C).all():
+        raise ValueError("Invalid physical coefficient library")
+    one=np.ones(len(s)); like=ScoreLikelihood(G,1e-8)
+    A=like.W@E; z=like.W@s; v=A@one
+    b=v@(z[:,None]-A@C)/(v@v)
+    r=z[:,None]-A@C-v[:,None]*b
+    h=r[:,[0]]-r
+    ds=np.sum(h*h,axis=0)-2*r[:,0]@h
+    bp=one@(sp[:,None]-E@C)/(one@E@one)
+    D=C+one[:,None]*bp
+    diff=D-D[:,[0]]
+    dp=np.sum(diff*(E@diff),axis=0)+2*(E@D[:,0]-sp)@diff
+    rows=[]
+    for i,name in enumerate(names):
+        rec=constrained_profile(J,u.copy(),q.copy(),basis,d["weight"],Rs,C[:,i],1.,bp[i],
+                                tol=a.tol,iterations=a.iterations)
+        rec.update(name=str(name),parameters=params[i].tolist(),
+                   sampling_delta_vs_reference=float(ds[i]),
+                   local_delta_vs_reference=float(dp[i]))
+        rows.append(rec)
+        if rows[0]["status"]=="stationarity_verified" and rec["status"]=="stationarity_verified":
+            rec["direct_delta_vs_reference"]=rec["objective"]-rows[0]["objective"]
+        report=dict(trials=rows,certified=sum(r["status"]=="stationarity_verified" for r in rows),
+                    expected=len(names),source=str(a.retrieval_physical),
+                    source_sha256=hashlib.sha256(a.retrieval_physical.read_bytes()).hexdigest(),
+                    limitations="Fixed generating orbit, physical spectra projected onto common spline basis; stellar penalty retained, no planetary penalty, free broadband offset. Axis-only validation, not a posterior or exact intrinsic-spectrum detector test.")
+        (a.output/"physical_detector.json").write_text(json.dumps(report,indent=2))
+        print(json.dumps(rec),flush=True)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig,ax=plt.subplots(1,3,figsize=(13,4),layout="constrained")
+    for j,label in enumerate(("Temperature [K]","log CO [dex]","log H2O [dex]")):
+        ids=np.r_[0,np.arange(1+4*j,5+4*j)]
+        ids=ids[np.argsort(params[ids,j])]
+        for key,label2 in (("sampling_delta_vs_reference","Sampling"),("local_delta_vs_reference","Local detector"),("direct_delta_vs_reference","Nonlinear detector")):
+            ax[j].plot(params[ids,j],[rows[i].get(key,np.nan) for i in ids],"o-",label=label2)
+        ax[j].set(xlabel=label,ylabel="Objective difference vs reference")
+        ax[j].legend()
+    fig.savefig(a.output/"physical_detector.png",dpi=180)
+    plt.close(fig)
+    if report["certified"]!=len(names):
+        raise RuntimeError("Not all physical detector fits certified; inspect physical_detector.json")
