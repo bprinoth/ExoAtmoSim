@@ -163,10 +163,8 @@ def compare_physical(J,d,knots,basis,a,u,q,Rs,E,G,s,sp):
     with np.load(a.retrieval_physical,allow_pickle=False) as f:
         np.testing.assert_array_equal(f["planet_knots"],knots)
         C=f["coefficients"]; params=f["parameters"]; names=f["names"]
-    expected=list(axes())
-    if list(names)!=[r[0] for r in expected]:
-        raise ValueError("Expected complete RET05cd axis library")
-    np.testing.assert_array_equal(params,np.asarray([r[1:] for r in expected]))
+    if len(names)<2 or names[0]!="reference" or len(set(names))!=len(names) or params.shape!=(len(names),3) or not np.isfinite(params).all() or np.any(params[0]!=0):
+        raise ValueError("Expected physical library with reference first and unique labels")
     if C.shape!=(len(knots)-4,len(names)) or not np.isfinite(C).all():
         raise ValueError("Invalid physical coefficient library")
     one=np.ones(len(s)); like=ScoreLikelihood(G,1e-8)
@@ -192,7 +190,7 @@ def compare_physical(J,d,knots,basis,a,u,q,Rs,E,G,s,sp):
         report=dict(trials=rows,certified=sum(r["status"]=="stationarity_verified" for r in rows),
                     expected=len(names),source=str(a.retrieval_physical),
                     source_sha256=hashlib.sha256(a.retrieval_physical.read_bytes()).hexdigest(),
-                    limitations="Fixed generating orbit, physical spectra projected onto common spline basis; stellar penalty retained, no planetary penalty, free broadband offset. Axis-only validation, not a posterior or exact intrinsic-spectrum detector test.")
+                    limitations="Fixed generating orbit, physical spectra projected onto common spline basis; stellar penalty retained, no planetary penalty, free broadband offset. Finite-library validation, not a posterior or exact intrinsic-spectrum detector test.")
         (a.output/"physical_detector.json").write_text(json.dumps(report,indent=2))
         print(json.dumps(rec),flush=True)
     import matplotlib
@@ -200,7 +198,7 @@ def compare_physical(J,d,knots,basis,a,u,q,Rs,E,G,s,sp):
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(1,3,figsize=(13,4),layout="constrained")
     for j,label in enumerate(("Temperature [K]","log CO [dex]","log H2O [dex]")):
-        ids=np.r_[0,np.arange(1+4*j,5+4*j)]
+        ids=np.arange(len(names))
         ids=ids[np.argsort(params[ids,j])]
         for key,label2 in (("sampling_delta_vs_reference","Sampling"),("local_delta_vs_reference","Local detector"),("direct_delta_vs_reference","Nonlinear detector")):
             ax[j].plot(params[ids,j],[rows[i].get(key,np.nan) for i in ids],"o-",label=label2)
