@@ -1,4 +1,4 @@
-"""Blind native planet extraction from N4/N5 only. No truth input."""
+"""Blind native planet extraction and explicit null controls. No atmospheric truth input."""
 import argparse
 import json
 from pathlib import Path
@@ -39,6 +39,7 @@ def main():
     p.add_argument("--retrieval-physical",type=Path,help="Post-fit physical coefficient library for detector validation")
     p.add_argument("--retrieval-truth",type=Path,help="Post-fit test spectral shape only")
     p.add_argument("--kp-grid",type=float,nargs="+",help="Circular orbit profile diagnostic; fixed prior, common basis, full detector likelihood")
+    p.add_argument("--fixed-orbit-null",action="store_true",help="Explicit null control using saved planetary RV trajectory and transit weights; no atmospheric truth")
     p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
     p.add_argument("--segment",type=int,default=18)
@@ -59,7 +60,9 @@ def main():
     orbital=a.kp_grid is not None
     if a.noise_realization is not None and (a.noise_realization<0 or not orbital or checkpoint is not None or variant not in ("N3_noisy_null","N5_noisy_planet")):
         p.error("Noise redraw requires nonnegative realization ID and noisy orbital variant")
-    if not orbital and variant in ("N2_joint_null","N3_noisy_null"): p.error("Null variants require --kp-grid")
+    null=variant in ("N2_joint_null","N3_noisy_null")
+    if a.fixed_orbit_null and (orbital or not null): p.error("--fixed-orbit-null requires a null variant without --kp-grid")
+    if not orbital and null and not a.fixed_orbit_null: p.error("Null variants require --kp-grid or explicit --fixed-orbit-null")
     if orbital and (not a.single_prior or len(a.kp_grid)<2 or not np.isfinite(a.kp_grid).all() or min(a.kp_grid)<=0 or len(set(a.kp_grid))!=len(a.kp_grid)):
         p.error("Use --single-prior and at least two distinct positive trial Kp values")
     noisy=variant in ("N3_noisy_null","N5_noisy_planet")
@@ -129,7 +132,7 @@ def main():
     n=len(knots)-4; N=int(J.g.sum())
     D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
     a.output.mkdir(parents=True,exist_ok=False)
-    (a.output/"fit_settings.json").write_text(json.dumps(dict(stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,single_prior_diagnostic=a.single_prior,tolerance=tol,iterations=a.iterations,variant=variant,segment=a.segment,window_nm=a.window_nm,seeds=a.seeds,oversampling=a.oversampling,noise_realization=a.noise_realization),indent=2))
+    (a.output/"fit_settings.json").write_text(json.dumps(dict(stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,single_prior_diagnostic=a.single_prior,tolerance=tol,iterations=a.iterations,variant=variant,segment=a.segment,window_nm=a.window_nm,seeds=a.seeds,oversampling=a.oversampling,noise_realization=a.noise_realization,fixed_orbit_null=a.fixed_orbit_null),indent=2))
     if checkpoint is not None:
         from .native_orbit_uncertainty import evaluate_checkpoints
         evaluate_checkpoints(J,d,knots,D,stellar_penalty,a,checkpoint)
