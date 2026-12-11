@@ -10,7 +10,9 @@ from .native_extraction import load_segment
 from .native_campaign import digest
 from .observing.conditions import read_observing_conditions
 from .observing.native_orders import vacuum
-from .observing.native_pixel_forward import pixel_edges
+from .observing.native_pixel_forward import pixel_edges, C
+from .observing.native_linear import stellar_knots
+from .config import Config
 from .observing.native_profile import penalty
 from .observing.native_planet_information import planet_basis,refine,row,conditional_planet_start
 from .observing.native_profile import optimize_profile
@@ -20,7 +22,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--campaign",type=Path,required=True)
     p.add_argument("--master",type=Path,required=True)
-    p.add_argument("--variant",choices=["N4_planet","N5_noisy_planet"],required=True)
+    p.add_argument("--variant",choices=["N2_joint_null","N3_noisy_null","N4_planet","N5_noisy_planet"],required=True)
     p.add_argument("--seeds",type=int,nargs="+",default=[4,5])
     p.add_argument("--window-nm",type=float,nargs=2,default=[2427,2433.5])
     p.add_argument("--output",type=Path,required=True)
@@ -30,6 +32,7 @@ def main():
     p.add_argument("--planet-smooth",type=float,default=1.)
     p.add_argument("--planet-anchor",type=float,default=.01)
     p.add_argument("--iterations",type=int,default=12)
+    p.add_argument("--kp-grid",type=float,nargs="+",help="Circular orbit profile diagnostic; fixed prior, common basis, full detector likelihood")
     p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
     p.add_argument("--segment",type=int,default=18)
@@ -37,7 +40,11 @@ def main():
     a=p.parse_args()
     if min(a.planet_spacing,a.planet_smooth,a.planet_anchor)<=0: p.error("Positive prior settings required")
     variant=a.variant
-    noisy=variant=="N5_noisy_planet"
+    orbital=a.kp_grid is not None
+    if not orbital and variant in ("N2_joint_null","N3_noisy_null"): p.error("Null variants require --kp-grid")
+    if orbital and (not a.single_prior or len(a.kp_grid)<2 or not np.isfinite(a.kp_grid).all() or min(a.kp_grid)<=0 or len(set(a.kp_grid))!=len(a.kp_grid)):
+        p.error("Use --single-prior and at least two distinct positive trial Kp values")
+    noisy=variant in ("N3_noisy_null","N5_noisy_planet")
     spacing=(1.5 if noisy else 1.) if a.stellar_spacing is None else a.stellar_spacing
     stellar_penalty=(100. if noisy else 1e-10) if a.stellar_penalty is None else a.stellar_penalty
     if not np.isfinite([spacing,stellar_penalty]).all() or min(spacing,stellar_penalty)<=0:
@@ -45,13 +52,28 @@ def main():
     tol=a.tol if a.tol is not None else (.005 if noisy else 1e-12)
     if not np.isfinite(tol) or tol<=0: p.error("Positive finite tolerance required")
     centers=None; edges=None
-    arrays={k:[] for k in ("y","sigma","valid","rv","vp","weight","am","seed","exposure")}
+    arrays={k:[] for k in ("y","sigma","valid","rv","vp","weight","am","seed","exposure","phase_sin","offset")}
     master_hash=digest(a.master); R=None
     for seed in sorted(a.seeds):
         root=a.campaign/f"seed_{seed:04d}"
         w,y,s,g,m=load_segment(root,variant,a.segment)
         if m["master_sha256"]!=master_hash: raise ValueError("Master mismatch")
-        rv=np.atleast_1d(np.genfromtxt(root/"rv_kms.csv",names=True,delimiter=","))
+        cols=["source_exposure","mid_jd_utc","rvstar_observer_kms","transit_weight","berv_kms","vsys_kms"]
+        if not orbital: cols.append("rvplanet_observer_kms")
+        rv=np.atleast_1d(np.genfromtxt(root/"rv_kms.csv",names=True,delimiter=",",usecols=cols))
+        if orbital:
+            cfg=Config.from_file(root/"source_config")
+            if cfg.get_float("ecc")!=0: raise ValueError("Circular pilot only")
+            # This controlled campaign has complete, symmetric transit weights.
+            # Photometric centroid estimates the epoch independently of RV truth.
+            t=rv["mid_jd_utc"]; wphot=rv["transit_weight"]
+            if not np.any(wphot>0) or wphot[0]!=0 or wphot[-1]!=0: raise ValueError("Need complete transit and OOT on both sides")
+            tc=float(np.average(t,weights=wphot))
+            phase_sin=np.sin(2*np.pi*(t-tc)/cfg.get_float("P"))
+            offset=rv["vsys_kms"]-rv["berv_kms"]
+            vp=np.zeros(len(t)) # never read generating planet velocities
+        else:
+            vp=rv["rvplanet_observer_kms"]; phase_sin=np.zeros(len(rv)); offset=np.zeros(len(rv))
         cond=read_observing_conditions(root/"observing_conditions.ecsv")
         if not np.array_equal(rv["source_exposure"],m["source_exposures"]) or len(cond)!=len(y) or not np.allclose(rv["mid_jd_utc"],cond["midpoint_jd_utc"],rtol=0,atol=1e-8): raise ValueError("Geometry mismatch")
         vac=vacuum(w,m["wavelength_medium"])
@@ -61,7 +83,7 @@ def main():
         if R is None:
             R=float(m["resolution"]); centers=vac[ix]; edges=e
         elif R!=float(m["resolution"]) or not np.array_equal(vac[ix],centers) or not np.array_equal(e,edges): raise ValueError("Detector mismatch")
-        for k,v in dict(y=y[:,ix],sigma=s[:,ix],valid=g[:,ix],rv=rv["rvstar_observer_kms"],vp=rv["rvplanet_observer_kms"],weight=rv["transit_weight"],am=np.asarray(cond["airmass"]),seed=np.full(len(y),seed),exposure=rv["source_exposure"]).items(): arrays[k].append(v)
+        for k,v in dict(y=y[:,ix],sigma=s[:,ix],valid=g[:,ix],rv=rv["rvstar_observer_kms"],vp=vp,phase_sin=phase_sin,offset=offset,weight=rv["transit_weight"],am=np.asarray(cond["airmass"]),seed=np.full(len(y),seed),exposure=rv["source_exposure"]).items(): arrays[k].append(v)
     d={k:np.concatenate(v) for k,v in arrays.items()}
     oot=np.flatnonzero(d["weight"]==0)
     if not len(oot): raise ValueError("Need OOT observations")
@@ -73,7 +95,12 @@ def main():
     J.raw_sigma=d["sigma"]/norm
     J.sig=np.maximum(J.raw_sigma,1e-6)
     J.w=np.zeros_like(J.y); J.w[J.g]=1/J.sig[J.g]
-    knots,basis=planet_basis(J,d["vp"],d["weight"],a.planet_spacing)
+    if orbital:
+        inside=d["weight"]>0
+        extremes=np.concatenate([d["offset"][inside]+k*d["phase_sin"][inside] for k in (min(a.kp_grid),max(a.kp_grid))])
+        knots=stellar_knots(J.x,extremes,a.planet_spacing)
+    else:
+        knots,basis=planet_basis(J,d["vp"],d["weight"],a.planet_spacing)
     n=len(knots)-4; N=int(J.g.sum())
     D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
     a.output.mkdir(parents=True,exist_ok=False)
@@ -87,6 +114,47 @@ def main():
     J.sig=sig; J.w=weights
     (a.output/"oot_history.json").write_text(json.dumps(warm,indent=2))
     if warm[-1]["status"]!="stationarity_verified": raise RuntimeError("OOT initialization not certified")
+    if orbital:
+        # All exposures and detector masks fixed; each trial starts from the
+        # same OOT fit and zero planet. No post-fit truth module imported.
+        from .observing.native_planet_information import assemble
+        L=penalty(J,stellar_penalty,N)
+        Rp=a.planet_smooth*(D.T@D)+a.planet_anchor*sparse.eye(n)
+        Rjoint=sparse.block_diag((L.T@L,Rp)).toarray()
+        trials=[]
+        np.savez_compressed(a.output/"orbital_geometry.npz",phase_sin=d["phase_sin"],offset_kms=d["offset"],transit_weight=d["weight"],seed=d["seed"],exposure=d["exposure"],planet_knots=knots)
+        for kp in sorted(a.kp_grid):
+            vp=d["offset"]+kp*d["phase_sin"]
+            def basis(i):
+                if d["weight"][i]==0: return sparse.csr_matrix((len(J.x),n))
+                return sparse.csr_matrix(BSpline.design_matrix(J.x-np.log1p(vp[i]/C),knots,3,extrapolate=False))
+            rec=dict(kp_kms=kp)
+            try:
+                di,qi,start=conditional_planet_start(J,c,np.zeros(n),q.copy(),basis,d["weight"],Rjoint)
+                ci,di,qi,info,h,status=refine(J,c.copy(),di,qi,basis,d["weight"],Rjoint,a.iterations,tol=tol)
+                chi,qi,_,_,_=assemble(J,np.log(ci),di,qi,basis,d["weight"],False)
+                z=np.r_[np.log(ci),di]
+                prior=float(z@Rjoint@z)
+                rec.update(status=status,chi2=float(chi),penalty=prior,objective=float(chi+prior),history=h,start_history=start)
+                np.savez_compressed(a.output/f"trial_{kp:g}.npz",planet_knots=knots,planet_coefficients_ppm=di*1000,stellar_coefficients=ci,log_columns=qi)
+            except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
+                rec.update(status="failed",error=str(exc))
+            trials.append(rec)
+            (a.output/"orbital_profile.json").write_text(json.dumps(dict(trials=trials,variant=variant,segment=a.segment,window_nm=a.window_nm,valid=N,stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,limitations="Conditional circular orbit, fixed photometric centroid, systemic and stellar velocities; fixed prior and common basis. Penalized profile is not a calibrated posterior. Generating planet velocities and atmosphere not read."),indent=2))
+            print(json.dumps({k:v for k,v in rec.items() if k not in ("history","start_history")}),flush=True)
+        good=[v for v in trials if v["status"]=="stationarity_verified"]
+        if good:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            fig,ax=plt.subplots(figsize=(8,4),layout="constrained")
+            k=[v["kp_kms"] for v in trials]
+            for field,label in (("objective","Penalized objective"),("chi2","Detector chi-square")):
+                minimum=min(v[field] for v in good)
+                ax.plot(k,[v[field]-minimum if v["status"]=="stationarity_verified" else np.nan for v in trials],"o-",label=label)
+            ax.set(xlabel="Trial Kp [km/s]",ylabel="Difference from grid minimum",title="Certified trials only — diagnostic profile")
+            ax.legend(); fig.savefig(a.output/"orbital_profile.png",dpi=180); plt.close(fig)
+        return
     train=list(oot); val=[]; test=[]
     for seed in sorted(a.seeds):
         ids=np.flatnonzero((d["seed"]==seed)&(d["weight"]>0))
