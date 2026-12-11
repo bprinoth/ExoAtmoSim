@@ -33,6 +33,7 @@ def main():
     p.add_argument("--planet-anchor",type=float,default=.01)
     p.add_argument("--iterations",type=int,default=12)
     p.add_argument("--orbital-checkpoints",type=Path,help="Reassemble information at saved certified orbital solutions; no spectral refit")
+    p.add_argument("--noise-realization",type=int,help="Independent Gaussian redraw from native noiseless detector data, calibration only")
     p.add_argument("--kp-grid",type=float,nargs="+",help="Circular orbit profile diagnostic; fixed prior, common basis, full detector likelihood")
     p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
@@ -45,7 +46,10 @@ def main():
     if checkpoint is not None:
         from .native_orbit_uncertainty import load_profile_settings
         a=load_profile_settings(a,checkpoint)
+    variant=a.variant
     orbital=a.kp_grid is not None
+    if a.noise_realization is not None and (a.noise_realization<0 or not orbital or checkpoint is not None or variant not in ("N3_noisy_null","N5_noisy_planet")):
+        p.error("Noise redraw requires nonnegative realization ID and noisy orbital variant")
     if not orbital and variant in ("N2_joint_null","N3_noisy_null"): p.error("Null variants require --kp-grid")
     if orbital and (not a.single_prior or len(a.kp_grid)<2 or not np.isfinite(a.kp_grid).all() or min(a.kp_grid)<=0 or len(set(a.kp_grid))!=len(a.kp_grid)):
         p.error("Use --single-prior and at least two distinct positive trial Kp values")
@@ -61,7 +65,14 @@ def main():
     master_hash=digest(a.master); R=None
     for seed in sorted(a.seeds):
         root=a.campaign/f"seed_{seed:04d}"
-        w,y,s,g,m=load_segment(root,variant,a.segment)
+        if a.noise_realization is None:
+            w,y,s,g,m=load_segment(root,variant,a.segment)
+        else:
+            from .native_orbit_calibration import redraw
+            source="N2_joint_null" if variant=="N3_noisy_null" else "N4_planet"
+            w,y,s,g,m=load_segment(root,source,a.segment)
+            if m.get("noise_drawn") is not False: raise ValueError("Expected noiseless source")
+            y=redraw(y,s,g,a.noise_realization,seed,a.segment,variant)
         if m["master_sha256"]!=master_hash: raise ValueError("Master mismatch")
         cols=["source_exposure","mid_jd_utc","rvstar_observer_kms","transit_weight","berv_kms","vsys_kms"]
         if not orbital: cols.append("rvplanet_observer_kms")
@@ -109,7 +120,7 @@ def main():
     n=len(knots)-4; N=int(J.g.sum())
     D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
     a.output.mkdir(parents=True,exist_ok=False)
-    (a.output/"fit_settings.json").write_text(json.dumps(dict(stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,single_prior_diagnostic=a.single_prior,tolerance=tol,iterations=a.iterations,variant=variant,segment=a.segment,window_nm=a.window_nm,seeds=a.seeds),indent=2))
+    (a.output/"fit_settings.json").write_text(json.dumps(dict(stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,single_prior_diagnostic=a.single_prior,tolerance=tol,iterations=a.iterations,variant=variant,segment=a.segment,window_nm=a.window_nm,seeds=a.seeds,oversampling=a.oversampling,noise_realization=a.noise_realization),indent=2))
     if checkpoint is not None:
         from .native_orbit_uncertainty import evaluate_checkpoints
         evaluate_checkpoints(J,d,knots,D,stellar_penalty,a,checkpoint)
@@ -151,6 +162,11 @@ def main():
             trials.append(rec)
             (a.output/"orbital_profile.json").write_text(json.dumps(dict(trials=trials,variant=variant,segment=a.segment,window_nm=a.window_nm,valid=N,stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,limitations="Conditional circular orbit, fixed photometric centroid, systemic and stellar velocities; fixed prior and common basis. Penalized profile is not a calibrated posterior. Generating planet velocities and atmosphere not read."),indent=2))
             print(json.dumps({k:v for k,v in rec.items() if k not in ("history","start_history")}),flush=True)
+        if a.noise_realization is not None:
+            from .native_orbit_calibration import summarize_profile
+            result=summarize_profile(trials)
+            result.update(realization=a.noise_realization,variant=variant)
+            (a.output/"calibration.json").write_text(json.dumps(result,indent=2))
         good=[v for v in trials if v["status"]=="stationarity_verified"]
         if good:
             import matplotlib
