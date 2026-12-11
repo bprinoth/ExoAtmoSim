@@ -41,3 +41,33 @@ def test_native_planet_derivative_and_oot(monkeypatch):
             k=len(d)//2
             expected=-1e-3*weight[i]*(J.K@(J.transmission(i,qi)*B(i)[:,k].toarray().ravel()))*J.w[i]
             np.testing.assert_allclose(A[:,J.n+k].toarray().ravel(),expected,atol=1e-12)
+
+
+def test_block_damping_floor():
+    import numpy as np
+    from exoatmosim.observing.native_planet_information import damping_scale
+    M=np.diag([1e-12,100.,100.,1e-12,2.,2.])
+    np.testing.assert_allclose(damping_scale(M,3)**2,
+                               [0.01,100.,100.,0.0002,2.,2.])
+    np.testing.assert_array_equal(np.diag(M),[1e-12,100.,100.,1e-12,2.,2.])
+
+
+def test_conditional_start_uses_same_objective(monkeypatch):
+    import numpy as np
+    from exoatmosim.observing import native_planet_information as mod
+    # Exact quadratic with a fixed stellar coordinate and one planet coordinate.
+    def assemble(J,u,d,q,basis,weight,design=True,ids=None):
+        assert np.allclose(u,0.)
+        assert ids is not None
+        r=d[0]-4.
+        if not design:
+            return r*r,q,None,None,None
+        H=np.diag([1.,1.])
+        return r*r,q,H,np.array([0.,r]),H
+    monkeypatch.setattr(mod,"assemble",assemble)
+    c=np.ones(1)
+    d,q,h=mod.conditional_planet_start(None,c,np.zeros(1),np.zeros((1,2)),
+        None,np.ones(1),np.diag([0.1,0.25]),ids=np.array([0]))
+    np.testing.assert_allclose(d,[3.2])
+    np.testing.assert_array_equal(c,[1.])
+    assert h[0]["actual_decrease"]>0
