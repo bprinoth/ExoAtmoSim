@@ -157,6 +157,33 @@ def main():
     except Exception as exc:
         (a.output/"contribution_error.txt").write_text(repr(exc))
         print("Contribution diagnostic failed:",repr(exc),flush=True)
+    # Remove only molecular line cross sections, keeping atmospheric structure
+    # and continuum fixed. No chemistry or hydrostatic recomputation here.
+    knockout={}
+    try:
+        x=perturb(F.ab.mixing_ratios,F.ab.bulk_species,best[1],best[2])
+        atm=F.make(F.planet,F.model,F.p,F.pref,F.radius,T_input=np.full(len(F.p),best[0]),X_input=np.stack([x[k][::-1] for k in F.order]))
+        active=list(F.model["active_species"])
+        sigma=F.op["sigma_stored"]
+        if sigma.ndim!=4 or sigma.shape[0]!=len(active) or sigma.shape[-1]!=len(union):
+            raise ValueError("Unexpected opacity array axes")
+        for species in ("CO","H2O"):
+            i=active.index(species)
+            original_sigma=sigma[i].copy()
+            try:
+                sigma[i]=0
+                yy=1-np.asarray(F.compute(F.planet,F.star,F.model,atm,F.op,F.wl,spectrum_type="transmission",save_spectrum=False)).squeeze()
+                if yy.shape!=ybest.shape or not np.isfinite(yy).all(): raise ValueError("Invalid knockout spectrum")
+                knockout[species]=yy
+            finally:
+                sigma[i]=original_sigma
+        np.testing.assert_allclose(F(best),ybest,atol=1e-10,rtol=0)
+        np.savez_compressed(a.output/"line_opacity_knockouts.npz",wavelength_nm=w[union],full_depth_ppm=(1-ybest)*1e6,
+            **{species+"_removed_depth_ppm":(1-y)*1e6 for species,y in knockout.items()})
+    except Exception as exc:
+        knockout={}
+        (a.output/"knockout_error.txt").write_text(repr(exc))
+        print("Knockout diagnostic failed:",repr(exc),flush=True)
     fig,atlas=plt.subplots(7,3,figsize=(19,22),layout="constrained")
     fig2,intr=plt.subplots(7,3,figsize=(19,22),layout="constrained")
     quality=[]
@@ -196,6 +223,24 @@ def main():
             dep=(1-y[ix])*1e6; resp=B@(A@M.project(y[ix]))*1000
             axs[2].plot(w[union[ix]],dep,label=f"{species} isolated opacity")
             axs[3].plot(wave,np.where(mask,resp-np.median(resp[mask]) if mask.any() else resp,np.nan),label=species)
+        if knockout:
+            g,zz=plt.subplots(2,1,figsize=(13,6),layout="constrained")
+            for species,y in knockout.items():
+                diff=(y[ix]-ybest[ix])*1e6
+                resp=B@(A@(cbest[j]-M.project(y[ix])))*1000
+                zz[0].plot(w[union[ix]],diff,label=species)
+                zz[1].plot(wave,np.where(mask,resp,np.nan),label=species)
+            for z,label in zip(zz,("Intrinsic full minus knockout [ppm]","Response full minus knockout [ppm]")):
+                z.set(xlabel="Vacuum wavelength [nm]",ylabel=label); z.legend()
+                z.axhline(0,color=".5",lw=.6)
+            g.suptitle(f"Segment {j}: molecular line opacity removed at fixed structure")
+            g.savefig(a.output/f"segment_{j:02d}_knockouts.png",dpi=150); plt.close(g)
+        g,zz=plt.subplots(1,2,figsize=(10,4),layout="constrained")
+        zz[0].hist(white,bins=35,density=True,histtype="step")
+        xx=np.linspace(-4,4,200); zz[0].plot(xx,np.exp(-xx**2/2)/np.sqrt(2*np.pi),ls="--")
+        zz[0].set(xlabel="Whitened score residual",ylabel="Density")
+        zz[1].plot(np.arange(len(white)),white,".",ms=2); zz[1].set(xlabel="Whitened eigenmode index (not wavelength)",ylabel="Residual")
+        g.savefig(a.output/f"segment_{j:02d}_whitened.png",dpi=150); plt.close(g)
         axs[0].set_ylabel("Extracted depth [ppm]"); axs[1].set_ylabel("Best-model residual [ppm]")
         axs[2].set_ylabel("Intrinsic depth [ppm]"); axs[3].set_ylabel("Isolated response structure [ppm]")
         for z in axs: z.set_xlabel("Vacuum wavelength [nm]")
