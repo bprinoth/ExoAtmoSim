@@ -34,6 +34,8 @@ def main():
     p.add_argument("--iterations",type=int,default=12)
     p.add_argument("--orbital-checkpoints",type=Path,help="Reassemble information at saved certified orbital solutions; no spectral refit")
     p.add_argument("--noise-realization",type=int,help="Independent Gaussian redraw from native noiseless detector data, calibration only")
+    p.add_argument("--retrieval-checkpoint",type=Path,help="Post-fit detector likelihood diagnostic from certified fixed-orbit fit")
+    p.add_argument("--retrieval-truth",type=Path,help="Post-fit test spectral shape only")
     p.add_argument("--kp-grid",type=float,nargs="+",help="Circular orbit profile diagnostic; fixed prior, common basis, full detector likelihood")
     p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
@@ -43,6 +45,11 @@ def main():
     if min(a.planet_spacing,a.planet_smooth,a.planet_anchor)<=0: p.error("Positive prior settings required")
     variant=a.variant
     checkpoint=a.orbital_checkpoints
+    if a.retrieval_checkpoint is not None:
+        from .native_retrieval_detector import settings
+        a=settings(a)
+    elif a.retrieval_truth is not None:
+        p.error("--retrieval-truth requires --retrieval-checkpoint")
     if checkpoint is not None:
         from .native_orbit_uncertainty import load_profile_settings
         a=load_profile_settings(a,checkpoint)
@@ -124,6 +131,10 @@ def main():
     if checkpoint is not None:
         from .native_orbit_uncertainty import evaluate_checkpoints
         evaluate_checkpoints(J,d,knots,D,stellar_penalty,a,checkpoint)
+        return
+    if a.retrieval_checkpoint is not None:
+        from .native_retrieval_detector import compare
+        compare(J,d,knots,basis,a)
         return
     c=np.ones(J.n); q=np.zeros((len(d["weight"]),2)); warm=[]
     sig=J.sig.copy(); weights=J.w.copy()
