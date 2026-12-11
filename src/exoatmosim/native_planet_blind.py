@@ -176,6 +176,10 @@ def main():
     ax[2].legend(); ax[2].set(xlabel="Planet rest vacuum nm",ylabel="Uncertainty [ppm]")
     fig.savefig(a.output/"planet_blind.png",dpi=150)
     plt.close(fig)
+    if status=="stationarity_verified":
+        from .native_spectral_quality import export_quality
+        with np.load(a.output/"planet_blind.npz",allow_pickle=False) as saved:
+            export_quality(saved,a.output)
 
 
 if __name__=="__main__": main()
