@@ -32,6 +32,7 @@ def main():
     p.add_argument("--planet-smooth",type=float,default=1.)
     p.add_argument("--planet-anchor",type=float,default=.01)
     p.add_argument("--iterations",type=int,default=12)
+    p.add_argument("--orbital-checkpoints",type=Path,help="Reassemble information at saved certified orbital solutions; no spectral refit")
     p.add_argument("--kp-grid",type=float,nargs="+",help="Circular orbit profile diagnostic; fixed prior, common basis, full detector likelihood")
     p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
@@ -40,6 +41,10 @@ def main():
     a=p.parse_args()
     if min(a.planet_spacing,a.planet_smooth,a.planet_anchor)<=0: p.error("Positive prior settings required")
     variant=a.variant
+    checkpoint=a.orbital_checkpoints
+    if checkpoint is not None:
+        from .native_orbit_uncertainty import load_profile_settings
+        a=load_profile_settings(a,checkpoint)
     orbital=a.kp_grid is not None
     if not orbital and variant in ("N2_joint_null","N3_noisy_null"): p.error("Null variants require --kp-grid")
     if orbital and (not a.single_prior or len(a.kp_grid)<2 or not np.isfinite(a.kp_grid).all() or min(a.kp_grid)<=0 or len(set(a.kp_grid))!=len(a.kp_grid)):
@@ -105,6 +110,10 @@ def main():
     D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
     a.output.mkdir(parents=True,exist_ok=False)
     (a.output/"fit_settings.json").write_text(json.dumps(dict(stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,single_prior_diagnostic=a.single_prior,tolerance=tol,iterations=a.iterations,variant=variant,segment=a.segment,window_nm=a.window_nm,seeds=a.seeds),indent=2))
+    if checkpoint is not None:
+        from .native_orbit_uncertainty import evaluate_checkpoints
+        evaluate_checkpoints(J,d,knots,D,stellar_penalty,a,checkpoint)
+        return
     c=np.ones(J.n); q=np.zeros((len(d["weight"]),2)); warm=[]
     sig=J.sig.copy(); weights=J.w.copy()
     for floor,lam in [(0.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)]:
