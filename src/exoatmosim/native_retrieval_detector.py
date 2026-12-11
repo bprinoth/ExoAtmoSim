@@ -20,8 +20,18 @@ def settings(a):
     if a.kp_grid is not None or a.orbital_checkpoints is not None or a.noise_realization is not None or a.retrieval_truth is None:
         raise ValueError("Require fixed-orbit checkpoint and post-fit test shape")
     root=a.retrieval_checkpoint
-    f=json.loads((root/"fit_settings.json").read_text())
     m=json.loads((root/"summary.json").read_text())
+    if (root/"fit_settings.json").exists():
+        f=json.loads((root/"fit_settings.json").read_text())
+    else:
+        if not a.retrieval_legacy_settings:
+            raise ValueError("Legacy checkpoint: supply --retrieval-legacy-settings with original --segment, --window-nm, --oversampling and --seeds, or use a newer checkpoint")
+        with np.load(root/"planet_blind.npz",allow_pickle=False) as saved:
+            np.testing.assert_array_equal(np.unique(saved["exposure_seed"]),sorted(a.seeds))
+        f=dict(variant=m["variant"],segment=a.segment,window_nm=a.window_nm,seeds=a.seeds,
+               stellar_spacing_kms=m["stellar_spacing_kms"],stellar_penalty=m["stellar_penalty"],
+               planet_spacing_kms=m["planet_spacing_kms"],tolerance=m["tolerance"],oversampling=a.oversampling)
+        print("Legacy settings supplied by caller; detector reconstruction checks required",flush=True)
     if m["status"]!="stationarity_verified" or m["variant"] not in ("N4_planet","N5_noisy_planet"):
         raise ValueError("Require certified planet-present fit")
     for key in ("variant","segment","window_nm","seeds"):
@@ -129,6 +139,7 @@ def compare(J,d,knots,basis,a):
         local_profile_amplitude=float(profile_beta[1]),local_profile_sigma=float(np.sqrt(profile_cov[1,1])),
         certified=len(good),total=len(results),trials=results,source=str(path),
         source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        legacy_settings=not (a.retrieval_checkpoint/"fit_settings.json").exists(),
         limitations="Fixed generating orbit, fixed stellar regularization, spline-projected truth shape only after extraction. Direct penalized profile is not marginalized likelihood; sampling score covariance is distinct from profile curvature. No stellar leakage correction or orbital uncertainty. Portable product is provisional.")
     (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     import matplotlib
