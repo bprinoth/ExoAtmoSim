@@ -36,6 +36,7 @@ def main():
     p.add_argument("--noise-realization",type=int,help="Independent Gaussian redraw from native noiseless detector data, calibration only")
     p.add_argument("--retrieval-checkpoint",type=Path,help="Post-fit detector likelihood diagnostic from certified fixed-orbit fit")
     p.add_argument("--retrieval-legacy-settings",action="store_true",help="Allow missing fit_settings.json using original explicitly supplied geometry and summary settings")
+    p.add_argument("--retrieval-physical",type=Path,help="Post-fit physical coefficient library for detector validation")
     p.add_argument("--retrieval-truth",type=Path,help="Post-fit test spectral shape only")
     p.add_argument("--kp-grid",type=float,nargs="+",help="Circular orbit profile diagnostic; fixed prior, common basis, full detector likelihood")
     p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
@@ -49,7 +50,7 @@ def main():
     if a.retrieval_checkpoint is not None:
         from .native_retrieval_detector import settings
         a=settings(a)
-    elif a.retrieval_truth is not None:
+    elif a.retrieval_truth is not None or a.retrieval_physical is not None:
         p.error("--retrieval-truth requires --retrieval-checkpoint")
     if checkpoint is not None:
         from .native_orbit_uncertainty import load_profile_settings
