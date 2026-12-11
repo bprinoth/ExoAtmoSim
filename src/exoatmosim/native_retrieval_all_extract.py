@@ -1,0 +1,100 @@
+"""All native detector segments, blind extraction and portable score products."""
+import argparse
+import json
+import subprocess
+import sys
+import hashlib
+from pathlib import Path
+import numpy as np
+from .native_extraction import load_segment
+from .observing.native_orders import vacuum
+from .retrieval_information import score_coordinates, ScoreLikelihood
+
+
+def export(root):
+    summary=json.loads((root/"summary.json").read_text())
+    if summary["status"]!="stationarity_verified":
+        raise RuntimeError("Uncertified extraction")
+    with np.load(root/"planet_blind.npz",allow_pickle=False) as f:
+        d=f["planet_coefficients_ppm"]/1000
+        E,P,N,A=[f[k] for k in ("information","planet_precision","detector_noise_covariance","response")]
+        s,G,_=score_coordinates(d,E,P,N,A)
+        np.savez_compressed(root/"measurement.npz",planet_knots=f["planet_knots"],
+            score=s,score_covariance=G,information=E,planet_precision=P,response=A,
+            detector_noise_covariance=N,empirical_coefficients=d,
+            coefficient_unit="1000 ppm",wavelength_coordinate="log vacuum nm",schema_version=1)
+        rank=ScoreLikelihood(G).rank
+    return rank
+
+
+def overview(out,rows):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig,ax=plt.subplots(7,3,figsize=(18,21),layout="constrained")
+    for k,a in enumerate(ax.flat):
+        root=out/f"segment_{k:02d}"
+        a.set_title(f"Segment {k}")
+        if not (root/"measurement.npz").exists():
+            a.text(.5,.5,"Not certified / not run",ha="center",transform=a.transAxes)
+            continue
+        with np.load(root/"planet_blind.npz") as f, np.load(root/"spectral_quality.npz") as q:
+            w=f["planet_wavelength_nm"]; m=q["spectral_mask"]; y=f["planet_depth_ppm"]; e=f["detector_sigma_ppm"]
+            if m.any():
+                y=y-np.median(y[m])
+                a.plot(w,np.where(m,y,np.nan),lw=.7)
+                a.fill_between(w,np.where(m,y-e,np.nan),np.where(m,y+e,np.nan),alpha=.2)
+            else: a.text(.5,.5,"No display support",ha="center",transform=a.transAxes)
+        a.set(xlabel="Vacuum nm",ylabel="Relative depth [ppm]")
+    fig.savefig(out/"empirical_atlas.png",dpi=150); plt.close(fig)
+    (out/"segments.json").write_text(json.dumps(rows,indent=2))
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    for n in ("campaign","master","checkpoint","output"): p.add_argument("--"+n,type=Path,required=True)
+    p.add_argument("--segments",type=int,nargs="+",default=list(range(21)))
+    a=p.parse_args()
+    settings=json.loads((a.checkpoint/"fit_settings.json").read_text())
+    summary=json.loads((a.checkpoint/"summary.json").read_text())
+    if summary["status"]!="stationarity_verified": raise ValueError("Reference settings must be certified")
+    if len(set(a.segments))!=len(a.segments) or any(k not in range(21) for k in a.segments): raise ValueError("Invalid segments")
+    a.output.mkdir(parents=True,exist_ok=True)
+    rows=[]
+    for k in a.segments:
+        root=a.output/f"segment_{k:02d}"
+        try:
+            w,_,_,_,m=load_segment(a.campaign/f"seed_{settings['seeds'][0]:04d}",settings["variant"],k)
+            v=vacuum(w,m["wavelength_medium"])
+            lo,hi=np.nextafter(v[0],-np.inf),np.nextafter(v[-1],np.inf)
+            cmd=[sys.executable,"-u","-m","exoatmosim.native_planet_blind",
+                 "--campaign",str(a.campaign),"--master",str(a.master),"--variant",settings["variant"],
+                 "--seeds",*map(str,settings["seeds"]),"--segment",str(k),
+                 "--window-nm",str(lo),str(hi),"--output",str(root),"--single-prior",
+                 "--stellar-spacing",str(settings["stellar_spacing_kms"]),"--stellar-penalty",str(settings["stellar_penalty"]),
+                 "--planet-spacing",str(settings["planet_spacing_kms"]),"--planet-smooth",str(summary["planet_smooth"]),
+                 "--planet-anchor",str(summary["planet_anchor"]),"--oversampling",str(settings["oversampling"]),
+                 "--tol",str(settings["tolerance"]),"--iterations",str(settings["iterations"])]
+            if not root.exists():
+                with (a.output/f"segment_{k:02d}.log").open("w") as log:
+                    subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
+            else:
+                f=json.loads((root/"fit_settings.json").read_text())
+                for key,val in dict(segment=k,window_nm=[lo,hi],seeds=settings["seeds"],variant=settings["variant"],
+                    stellar_spacing_kms=settings["stellar_spacing_kms"],stellar_penalty=settings["stellar_penalty"],
+                    planet_spacing_kms=settings["planet_spacing_kms"],planet_smooth=summary["planet_smooth"],
+                    planet_anchor=summary["planet_anchor"],oversampling=settings["oversampling"],tolerance=settings["tolerance"],
+                    iterations=settings["iterations"],single_prior_diagnostic=True).items():
+                    if f[key]!=val: raise ValueError(f"Existing checkpoint setting mismatch: {key}")
+            rank=export(root)
+            rec=dict(segment=k,status="certified",rank=rank,window_nm=[lo,hi],
+                measurement_sha256=hashlib.sha256((root/"measurement.npz").read_bytes()).hexdigest())
+        except Exception as exc:
+            rec=dict(segment=k,status="failed",error=str(exc))
+        rows.append(rec); print(json.dumps(rec),flush=True)
+        (a.output/"segments.json").write_text(json.dumps(rows,indent=2))
+    overview(a.output,rows)
+    if any(r["status"]!="certified" for r in rows): raise RuntimeError("Some segments failed; inspect logs before joint retrieval")
+
+
+if __name__=="__main__": main()
