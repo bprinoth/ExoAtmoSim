@@ -44,7 +44,9 @@ def main():
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
     p.add_argument("--segment",type=int,default=18)
     p.add_argument("--oversampling",type=float,default=80.)
+    p.add_argument("--stellar-warm-start",type=Path,help="Certified OOT selection directory; initialization only")
     a=p.parse_args()
+    if a.stellar_warm_start is not None and (a.variant!="N5_noisy_planet" or a.kp_grid is not None or a.orbital_checkpoints is not None or a.retrieval_checkpoint is not None or a.noise_realization is not None): p.error("Warm start supports ordinary N5 fixed-orbit extraction only")
     if min(a.planet_spacing,a.planet_smooth,a.planet_anchor)<=0: p.error("Positive prior settings required")
     variant=a.variant
     checkpoint=a.orbital_checkpoints
@@ -143,7 +145,13 @@ def main():
         return
     c=np.ones(J.n); q=np.zeros((len(d["weight"]),2)); warm=[]
     sig=J.sig.copy(); weights=J.w.copy()
-    for floor,lam in [(0.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)]:
+    stages=[(0.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)]
+    if a.stellar_warm_start is not None:
+        from .native_stellar_warm import initialize
+        c,q,transfer=initialize(J,d,oot,a.stellar_warm_start,spacing,stellar_penalty)
+        (a.output/"warm_transfer.json").write_text(json.dumps(transfer,indent=2))
+        stages=[(1e-6,stellar_penalty)]
+    for floor,lam in stages:
         J.sig=np.maximum(sig,floor); J.w[J.g]=1/J.sig[J.g]
         c,q,h=optimize_profile(J,oot,c,q,lam,80,"oot",tol=(tol if floor==1e-6 else .005))
         warm+=h
