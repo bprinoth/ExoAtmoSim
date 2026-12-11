@@ -12,7 +12,7 @@ from .observing.conditions import read_observing_conditions
 from .observing.native_orders import vacuum
 from .observing.native_pixel_forward import pixel_edges
 from .observing.native_profile import penalty
-from .observing.native_planet_information import planet_basis,refine,row
+from .observing.native_planet_information import planet_basis,refine,row,conditional_planet_start
 from .observing.native_profile import optimize_profile
 
 
@@ -28,6 +28,7 @@ def main():
     p.add_argument("--planet-smooth",type=float,default=1.)
     p.add_argument("--planet-anchor",type=float,default=.01)
     p.add_argument("--iterations",type=int,default=12)
+    p.add_argument("--single-prior",action="store_true",help="Diagnostic only: skip predictive prior selection")
     p.add_argument("--tol",type=float,default=None,help="Absolute predicted chi-square decrease tolerance")
     p.add_argument("--segment",type=int,default=18)
     p.add_argument("--oversampling",type=float,default=80.)
@@ -109,13 +110,17 @@ def main():
         L=penalty(J,stellar_penalty,int(J.g[ids].sum()))
         Rp=sm*(D.T@D)+an*sparse.eye(n)
         return sparse.block_diag((L.T@L,Rp)).toarray(),Rp
-    candidates=[(1.,.01),(.01,.01),(.001,.001),(.0001,.0001)]
+    candidates=[(a.planet_smooth,a.planet_anchor)] if a.single_prior else [(1.,.01),(.01,.01),(.001,.001),(.0001,.0001)]
+    np.savez_compressed(a.output/"oot_initialization.npz",stellar_knots=J.knots,stellar_coefficients=c,log_columns=q,planet_knots=knots)
     trials=[]; best=None
     for sm,an in candidates:
         Rjoint,Rp=precision(train,sm,an)
-        ci,di,qi,_,h,status=refine(J,c.copy(),np.zeros(n),q.copy(),basis,d["weight"],Rjoint,a.iterations,tol=tol,ids=train)
+        di0,qi0,start_history=conditional_planet_start(J,c,np.zeros(n),q.copy(),basis,d["weight"],Rjoint,ids=train)
+        np.savez_compressed(a.output/f"start_{sm}_{an}.npz",planet_coefficients_ppm=di0*1000,log_columns=qi0)
+        ci,di,qi,_,h,status=refine(J,c.copy(),di0,qi0,basis,d["weight"],Rjoint,a.iterations,tol=tol,ids=train)
+        np.savez_compressed(a.output/f"terminal_{sm}_{an}.npz",stellar_coefficients=ci,planet_coefficients_ppm=di*1000,log_columns=qi)
         v=score(val,ci,di,qi)
-        rec=dict(smooth=sm,anchor=an,validation=v,status=status,history=h)
+        rec=dict(smooth=sm,anchor=an,validation=v,status=status,history=h,start_history=start_history)
         trials.append(rec)
         (a.output/"candidate_diagnostics.json").write_text(json.dumps(trials,indent=2))
         if status=="stationarity_verified" and (best is None or v["chi2_per_valid"]<best[0]):
@@ -123,7 +128,7 @@ def main():
     if best is None: raise RuntimeError("No certified candidate")
     _,sm,an,c,depth,q=best
     test_result=score(test,c,depth,q)
-    selection=dict(selected_smooth=sm,selected_anchor=an,test=test_result,candidates=trials,train=train.tolist(),validation=val.tolist(),test_ids=test.tolist())
+    selection=dict(single_prior_diagnostic=a.single_prior,selected_smooth=sm,selected_anchor=an,test=test_result,candidates=trials,train=train.tolist(),validation=val.tolist(),test_ids=test.tolist())
     (a.output/"selection.json").write_text(json.dumps(selection,indent=2))
     a.planet_smooth=sm; a.planet_anchor=an
     Rjoint,Rp=precision(np.arange(len(q)),sm,an)
