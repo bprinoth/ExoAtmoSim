@@ -294,7 +294,8 @@ class PoseidonTransmissionModel:
     def compute_transmission(self, *, name: str, config: Config, atmosphere: Atmosphere,
                              composition: Composition, bulk_species: str | tuple[str, ...],
                              opacity_species: str | None = None,
-                             template_species: tuple[str, ...] | None = None):
+                             template_species: tuple[str, ...] | None = None,
+                             wavelength_um: np.ndarray | None = None):
         """Run legacy POSEIDON transmission calculation (expensive; unverified backend integration)."""
         star = Star.from_config(config)
         planet = Planet.from_config(config)
@@ -327,7 +328,12 @@ class PoseidonTransmissionModel:
         poseidon_atmosphere = make_atmosphere(poseidon_planet, model, p,
                                               p_ref, planet.radius_jupiter * R_J,
                                               T_input=t, X_input=x)
-        wl = wl_grid_constant_R(self.wavelength_min_um, self.wavelength_max_um, self.resolution)
+        if wavelength_um is None:
+            wl = wl_grid_constant_R(self.wavelength_min_um, self.wavelength_max_um, self.resolution)
+        else:
+            wl = np.array(wavelength_um, dtype=float, copy=True)
+            if wl.ndim != 1 or len(wl) < 2 or not np.isfinite(wl).all() or np.any(wl <= 0) or np.any(np.diff(wl) <= 0):
+                raise ValueError('Explicit POSEIDON wavelength grid must be finite, positive, increasing in microns')
         # Keep the sampling policy from the legacy script, including the
         # configured opacity grid bounds. Review against installed POSEIDON version.
         t_min = max(float(np.min(t)) - 100.0, 0.0)
