@@ -1,7 +1,7 @@
 """Generate controlled native-pixel datasets using saved observing geometry.
 
 The production synthesize operator is used unchanged. No old flux is read.
-Campaign is currently CRIRES+ constant fractional SNR, not a generic ETC CLI.
+Campaign uses bundled native wavelength resources and constant fractional SNR.
 N3 and N5 reuse the same standard-normal draws for paired diagnostics;
 independent noise seeds must be used for independent recovery validation.
 """
@@ -14,7 +14,7 @@ import numpy as np
 from .config import Config
 from .objects import Star
 from .stellar_spectra import PhoenixSpectrumProvider
-from .instruments import instrument_resource
+from .instruments import instrument_resource, load_instrument_orders, canonical_instrument
 from .observing.conditions import read_observing_conditions
 from .observing.native_orders import synthesize,vacuum
 from .observing.native_atmosphere import atmosphere_factory
@@ -32,6 +32,9 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--sim",type=Path,required=True)
     p.add_argument("--master",type=Path,required=True)
+    p.add_argument("--instrument",default="CRIRES_K")
+    p.add_argument("--planet-file",default="HD_1397_b.fits",help="Intrinsic transmission-factor FITS filename within each source seed")
+    p.add_argument("--audit-only",action="store_true",help="Check geometry, wavelength coverage and source metadata without generating flux")
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--seeds",type=int,nargs="+",default=[4,5])
     p.add_argument("--detector-medium",choices=("air","vacuum"),required=True)
@@ -45,22 +48,23 @@ def main(argv=None):
     from astropy.io import fits
     if a.exposures<0 or (0<a.exposures<3) or not np.isfinite([a.oversampling,a.snr]).all() or a.oversampling<2 or a.snr<=0:
         p.error("Invalid exposure count, oversampling or SNR")
-    resource=instrument_resource("CRIRES_K")
-    native=np.load(resource,allow_pickle=False)
-    if native.shape!=(21,2048) or not np.isfinite(native).all() or np.any(native<=0) or np.any(np.diff(native,axis=1)<=0):
+    instrument=canonical_instrument(a.instrument)
+    resource=instrument_resource(instrument)
+    native=load_instrument_orders(instrument)
+    if instrument=="CRIRES_K" and (len(native)!=21 or any(len(w)!=2048 for w in native)):
         raise ValueError("Expected corrected CRIRES+ detector resource")
-    segments=list(range(21)) if a.segments is None else a.segments
-    if len(set(segments))!=len(segments) or min(segments)<0 or max(segments)>=21:
-        p.error("Invalid segment selection")
+    segments=list(range(len(native))) if a.segments is None else a.segments
+    if len(set(segments))!=len(segments) or min(segments)<0 or max(segments)>=len(native):
+        raise ValueError("Invalid segment selection")
     master_hash=digest(a.master); resource_hash=digest(resource)
-    a.output.mkdir(parents=True,exist_ok=False)
+    if not a.audit_only: a.output.mkdir(parents=True,exist_ok=False)
     summary=[]
     for seed in a.seeds:
         run=a.sim/f"seed_{seed:04d}"; cfg=Config.from_file(run/"config")
         manifest=json.loads((run/"run_manifest.json").read_text())
         if digest(run/"config")!=manifest["config_sha256"]: raise ValueError("Config hash mismatch")
-        if str(cfg.get("instrument")).upper()!="CRIRES_K" or not cfg.get_bool("tellurics",False):
-            raise ValueError("Expected CRIRES K config with tellurics enabled")
+        if canonical_instrument(cfg["instrument"])!=instrument or not cfg.get_bool("tellurics",False):
+            raise ValueError("Expected matching instrument config with tellurics enabled")
         if cfg.get_bool("air",True)!=(a.planet_medium=="air"):
             raise ValueError("Planet wavelength convention disagrees with saved config")
         rvpath=run/"diagnostics"/"rv_kms.csv"
@@ -76,7 +80,7 @@ def main(argv=None):
             ids=np.unique(np.r_[required,np.linspace(0,len(rv)-1,a.exposures,dtype=int)])
         vs=rv["rvstar_observer_kms"][ids]; vp=rv["rvplanet_observer_kms"][ids]; weights=weight[ids]
         R=cfg.get_float("resolution"); vsini=cfg.get_float("vsini",0.)
-        pfpath=run/"HD_1397_b.fits"
+        pfpath=run/a.planet_file
         with fits.open(pfpath) as h:
             pw=np.asarray(h[1].data,float); pf=np.asarray(h[2].data,float)
             declared=h[1].header.get("WAVEMED",h[0].header.get("WAVEMED"))
@@ -90,7 +94,10 @@ def main(argv=None):
             hi=e[-1]*np.exp(pad)/np.min(1+vp[weights>0]/C)
             if lo<p_vac[0] or hi>p_vac[-1]:
                 raise ValueError(f"Planet FITS coverage insufficient at segment {k}: need {lo:.6f}--{hi:.6f} vacuum nm, have {p_vac[0]:.6f}--{p_vac[-1]:.6f}; regenerate intrinsic model with margins")
-        allvac=vacuum(native[segments],a.detector_medium)
+        allvac=vacuum(np.concatenate([native[k] for k in segments]),a.detector_medium)
+        if a.audit_only:
+            entry=dict(seed=seed,instrument=instrument,segments=segments,exposures=len(ids),oot=int(np.sum(weights==0)),in_transit=int(np.sum(weights>0)),resolution=R,vsini_kms=vsini,planet_file=str(pfpath),planet_medium=a.planet_medium,detector_medium=a.detector_medium,detector_range_vacuum_nm=[float(allvac.min()),float(allvac.max())],planet_range_vacuum_nm=[float(p_vac.min()),float(p_vac.max())],planet_rv_range_kms=[float(vp[weights>0].min()),float(vp[weights>0].max())])
+            print(json.dumps(entry),flush=True); summary.append(entry); continue
         margin=max(2.,float(allvac.max())*(np.max(np.abs(vs))+vsini+15*C/R)/C+.5)
         spec=PhoenixSpectrumProvider((allvac.min()-margin)/1000,(allvac.max()+margin)/1000,vacuum=True).get_spectrum(Star.from_config(cfg))
         sw=spec.wavelength_nm; sf=spec.flux_erg_s_cm2_nm
@@ -121,7 +128,7 @@ def main(argv=None):
             z=np.random.default_rng(np.random.SeedSequence([seed,k,3])).normal(size=f2.shape)
             z5=np.random.default_rng(np.random.SeedSequence([seed,k,5])).normal(size=f4.shape) if a.independent_noise else z
             for label,f,s,draw in zip(variants,(f1,f2,f2,f4,f4),(s1,s2,s2,s4,s4),(f1,f2,f2+s2*z,f4,f4+s4*z5)):
-                hdr=fits.Header(dict(WAVEMED=a.detector_medium.upper(),WAVEFRAM="TOPOCENT",INSTRUME="CRIRES_K",SEGMENT=k))
+                hdr=fits.Header(dict(WAVEMED=a.detector_medium.upper(),WAVEFRAM="TOPOCENT",INSTRUME=instrument,SEGMENT=k))
                 for kind,data in (("wave",wave),("order",draw),("noise",s)):
                     if kind=="wave": hdr["BUNIT"]="nm"
                     elif "BUNIT" in hdr: del hdr["BUNIT"]
@@ -131,7 +138,7 @@ def main(argv=None):
                 planet_rms_ppm=float(np.sqrt(np.mean(((f4-f2)/norm)**2))*1e6),
                 min_flux=float(np.min(f4)),max_flux=float(np.max(f4)))
             summary.append(entry); print(json.dumps(entry),flush=True)
-        meta=dict(backend="NATIVE_PIXEL_V1",instrument="CRIRES_K",sampling="integrated",
+        meta=dict(backend="NATIVE_PIXEL_V1",instrument=instrument,sampling="integrated",
             wavelength_medium=a.detector_medium,internal_medium="vacuum",frame_assumed="topocentric",
             planet_medium=a.planet_medium,source_config_sha256=digest(run/"config"),
             source_rv_sha256=digest(rvpath),master_sha256=master_hash,master_path=str(a.master),
@@ -142,7 +149,7 @@ def main(argv=None):
         for label in variants:
             (root/label/"run_manifest.json").write_text(json.dumps(dict(meta,variant=label,noise_drawn=label in ("N3_noisy_null","N5_noisy_planet")),indent=2))
         (root/"campaign_manifest.json").write_text(json.dumps(meta,indent=2))
-    (a.output/"summary.json").write_text(json.dumps(summary,indent=2))
+    if not a.audit_only: (a.output/"summary.json").write_text(json.dumps(summary,indent=2))
 
 
 if __name__=="__main__": main()
