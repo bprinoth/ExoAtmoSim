@@ -61,7 +61,9 @@ def main():
     p.add_argument("--select-stellar",action="store_true")
     p.add_argument("--workers",type=int,default=1)
     p.add_argument("--archive-incomplete",action="store_true",help="Preserve interrupted directories before retrying; never overwrite certified fits")
+    p.add_argument("--optimized-stellar",action="store_true",help="Six-candidate selection for new segments, warm initialization with cold fallback")
     a=p.parse_args()
+    if a.optimized_stellar and not a.select_stellar: p.error("--optimized-stellar requires --select-stellar")
     if a.workers<1: p.error("workers must be positive")
     settings=json.loads((a.checkpoint/"fit_settings.json").read_text())
     summary=json.loads((a.checkpoint/"summary.json").read_text())
@@ -82,6 +84,8 @@ def main():
         root.rename(target)
         log=a.output/f"{root.name}.log"
         if log.exists(): log.rename(dest/f"{target.name}.log")
+        manifest=a.output/f"{root.name}_settings.json"
+        if manifest.exists(): manifest.rename(dest/f"{target.name}_settings.json")
         print(f"Preserved incomplete checkpoint: {target}",flush=True)
     def run_segment(k):
         if stop.is_set(): return dict(segment=k,status="interrupted")
@@ -93,6 +97,7 @@ def main():
             spacing=settings["stellar_spacing_kms"]
             penalty=settings["stellar_penalty"]
             selection_hash=None
+            selection_penalties=None
             if a.select_stellar:
                 if settings["variant"]!="N5_noisy_planet":
                     raise ValueError("Automatic selection currently supports N5 only")
@@ -102,10 +107,16 @@ def main():
                     oversampling=settings["oversampling"],tolerance=settings["tolerance"],
                     penalties=[100,10,1,.1,.01,.001],iterations=80)
                 manifest=a.output/f"selection_{k:02d}_settings.json"
-                if sel.exists() and a.archive_incomplete and not root.exists():
-                    if json.loads(manifest.read_text())!=spec: raise ValueError("Existing selection settings mismatch")
-                    sr0=json.loads((sel/"selection.json").read_text()) if (sel/"selection.json").exists() else {}
-                    if "heldout_test" not in sr0: archive(sel)
+                if sel.exists():
+                    old_spec=json.loads(manifest.read_text())
+                    old_penalties=old_spec.get("penalties")
+                    if old_penalties not in ([100,10,1,.1,.01,.001],[100,10,1]): raise ValueError("Unknown selection grid")
+                    if old_spec!=dict(spec,penalties=old_penalties): raise ValueError("Existing selection settings mismatch")
+                    spec["penalties"]=old_penalties
+                    if a.archive_incomplete and not root.exists():
+                        sr0=json.loads((sel/"selection.json").read_text()) if (sel/"selection.json").exists() else {}
+                        if "heldout_test" not in sr0: archive(sel)
+                if not sel.exists() and a.optimized_stellar: spec["penalties"]=[100,10,1]
                 if not sel.exists():
                     if root.exists(): raise ValueError("Extraction exists without its selection")
                     manifest.write_text(json.dumps(spec,indent=2))
@@ -121,6 +132,8 @@ def main():
                 if json.loads(manifest.read_text())!=spec:
                     raise ValueError("Existing selection settings mismatch")
                 sr=json.loads((sel/"selection.json").read_text())
+                selection_penalties=spec["penalties"]
+                if sr["penalties"]!=selection_penalties: raise ValueError("Selection grid mismatch")
                 spacing=float(sr["selected_spacing_kms"])
                 penalty=float(sr["selected_penalty"])
                 if len(sr["candidates"])!=len(sr["spacings"])*len(sr["penalties"]) or "heldout_test" not in sr:
@@ -143,8 +156,25 @@ def main():
                 archive(root)
             if stop.is_set(): return dict(segment=k,status="interrupted")
             if not root.exists():
-                with (a.output/f"segment_{k:02d}.log").open("w") as log:
-                    subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
+                logpath=a.output/f"segment_{k:02d}.log"
+                if a.optimized_stellar:
+                    with logpath.open("w") as log:
+                        attempt=subprocess.run(cmd+["--stellar-warm-start",str(sel)],stdout=log,stderr=subprocess.STDOUT)
+                    certified=attempt.returncode==0 and (root/"summary.json").exists() and json.loads((root/"summary.json").read_text())["status"]=="stationarity_verified"
+                    if not certified:
+                        if stop.is_set() or attempt.returncode<0: raise RuntimeError("Warm fit interrupted; inspect checkpoint")
+                        if root.exists():
+                            if (root/"summary.json").exists() and json.loads((root/"summary.json").read_text())["status"]=="stationarity_verified": raise RuntimeError("Certified warm fit has incomplete diagnostics; inspect manually")
+                            archive(root)
+                        elif logpath.exists():
+                            dest=a.output/"interrupted"; dest.mkdir(exist_ok=True)
+                            logpath.rename(dest/f"{root.name}_warm_{time.time_ns()}.log")
+                        print(f"Segment {k}: warm fit failed; retrying original initialization",flush=True)
+                        with logpath.open("w") as log:
+                            subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
+                else:
+                    with logpath.open("w") as log:
+                        subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
             else:
                 f=json.loads((root/"fit_settings.json").read_text())
                 for key,val in dict(segment=k,window_nm=[lo,hi],seeds=settings["seeds"],variant=settings["variant"],
@@ -163,6 +193,7 @@ def main():
                 rank=export(root)
             rec=dict(segment=k,status="certified",rank=rank,window_nm=[lo,hi],
                 stellar_spacing_kms=spacing,stellar_penalty=penalty,selection_sha256=selection_hash,
+                selection_penalties=selection_penalties,initialization="warm" if (root/"warm_transfer.json").exists() else "original",
                 measurement_sha256=hashlib.sha256((root/"measurement.npz").read_bytes()).hexdigest())
         except Exception as exc:
             rec=dict(segment=k,status="failed",error=str(exc))
