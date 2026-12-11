@@ -115,7 +115,7 @@ def stationarity(As,Qs,rs,L,u,tol=.005):
     return ok,diag
 
 
-def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False):
+def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False,tol=.005):
     u=np.log(np.maximum(c,1e-8))
     N=int(J.g[ids].sum())
     L=penalty(J,lam,N)
@@ -138,8 +138,8 @@ def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False):
             v=op@sol[0]
             predicted=float(-2*(r@v)-v@v)
             # If tiny decrease, certify using undamped projected system.
-            if predicted<.005:
-                ok,certificate=stationarity(As,Qs,rs,L,u)
+            if predicted<tol:
+                ok,certificate=stationarity(As,Qs,rs,L,u,tol=tol)
                 if ok:
                     status="stationarity_verified"; break
             new,qn,_,_,_=profile(J,ids,trial,q,L,known,False)
@@ -159,12 +159,12 @@ def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False):
             damping*=10
         if status=="stationarity_verified": break
         if not accepted:
-            ok,certificate=stationarity(As,Qs,rs,L,u)
+            ok,certificate=stationarity(As,Qs,rs,L,u,tol=tol)
             status="stationarity_verified" if ok else "no_descent_step"
             break
     # Recheck at the final accepted point, including iteration-limit exits.
     cost,q,As,Qs,rs=profile(J,ids,u,q,L,known)
-    ok,certificate=stationarity(As,Qs,rs,L,u)
+    ok,certificate=stationarity(As,Qs,rs,L,u,tol=tol)
     if ok: status="stationarity_verified"
     elif status=="stationarity_verified": status="stationarity_recheck_failed"
     terminal=dict(stage=stage,status=status,objective=cost,
