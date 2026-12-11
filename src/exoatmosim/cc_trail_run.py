@@ -58,8 +58,12 @@ def run(a):
     for root in datasets.values():
         if {f"{n}/{p.stem}" for n in a.night for p in (root/n/"poseidon_raw").glob("order_*.h5")}!=available:
             raise ValueError("Dataset order sets differ")
+    if a.telluric_audit is not None:
+        audit=json.loads((a.telluric_audit/"audit.json").read_text())
+        if audit["config_sha256"]!=digest(config) or not set(a.night)<=set(audit["nights"]):
+            raise ValueError("Telluric audit provenance mismatch")
     a.output.mkdir(parents=True,exist_ok=False)
-    (a.output/"settings.json").write_text(json.dumps(dict(config_sha256=digest(config),template_sha256=digest(template),kp=kp,systemic=systemic,planet_offset=offset,injection=a.injection,mask=mask,pixel_intervals=intervals,oot_mask_threshold=a.oot_mask_threshold,continuum_method="weighted exposure constant in none mode; legacy temporal projection otherwise",sysrem=a.sysrem,nights=a.night,step=a.step,rv_limit=a.rv_limit,rest_limit=a.rest_limit,limitations="OOT reference treated as fixed; diagonal noise; descriptive phase CCF is not SYSREM model filtered; exact scan conditional on fitted basis; no RM/CLV correction or calibrated significance"),indent=2))
+    (a.output/"settings.json").write_text(json.dumps(dict(config_sha256=digest(config),template_sha256=digest(template),kp=kp,systemic=systemic,planet_offset=offset,injection=a.injection,mask=mask,pixel_intervals=intervals,telluric_audit=str(a.telluric_audit) if a.telluric_audit else None,min_transmission=a.min_transmission,oot_mask_threshold=a.oot_mask_threshold,continuum_method="weighted exposure constant in none mode; legacy temporal projection otherwise",sysrem=a.sysrem,nights=a.night,step=a.step,rv_limit=a.rv_limit,rest_limit=a.rest_limit,limitations="OOT reference treated as fixed; diagonal noise; descriptive phase CCF is not SYSREM model filtered; exact scan conditional on fitted basis; no RM/CLV correction or calibrated significance"),indent=2))
     combined={}
     quality_masks={}
     def plot_map(ax,x,t,Z,track,star,inside,title):
@@ -142,6 +146,14 @@ def run(a):
                         keep=pixel_keep(wl,intervals)
                         if a.oot_mask_threshold is not None:
                             keep &= ratio<=a.oot_mask_threshold
+                        if a.telluric_audit is not None:
+                            with np.load(a.telluric_audit/night/(path.stem+".npz"),allow_pickle=False) as q:
+                                if str(q["raw_sha256"])!=digest(original/night/"poseidon_raw"/path.name) or not np.allclose(q["wavelength_um"],wl,rtol=0,atol=1e-12):
+                                    raise ValueError("Telluric audit order provenance mismatch")
+                                transmission=q["min_transmission"]
+                                if transmission.shape!=wl.shape or not np.isfinite(transmission).all():
+                                    raise ValueError("Invalid audit transmission")
+                                keep &= transmission>=a.min_transmission
                         quality_masks[key]=(keep,wl.copy(),scatter,ratio,center)
                     keep,qwl,scatter,ratio,center=quality_masks[key]
                     quality.append((path.stem,qwl,scatter,ratio,center,keep))

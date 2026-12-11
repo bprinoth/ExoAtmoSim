@@ -78,6 +78,8 @@ def main(argv=None):
     p.add_argument("--order-mask",type=Path)
     p.add_argument("--pixel-mask",type=Path,help="JSON list of static [lo,hi] vacuum micron intervals")
     p.add_argument("--oot-mask-threshold",type=float,help="Optional robust OOT variability threshold relative to measured sigma; derive mask only from original data")
+    p.add_argument("--telluric-audit",type=Path,help="Directory from cc_telluric_audit")
+    p.add_argument("--min-transmission",type=float,help="Minimum transmission across all exposures")
     p.add_argument("--rv-limit",type=float,default=100.)
     p.add_argument("--rest-limit",type=float,default=30.)
     p.add_argument("--step",type=float,default=.5)
@@ -98,6 +100,10 @@ def main(argv=None):
         p.error("--compare-original requires --injection")
     if a.oot_mask_threshold is not None and (not np.isfinite(a.oot_mask_threshold) or a.oot_mask_threshold<=0):
         p.error('Invalid OOT mask threshold')
+    if (a.telluric_audit is None)!=(a.min_transmission is None):
+        p.error("Supply --telluric-audit and --min-transmission together")
+    if a.min_transmission is not None and (not np.isfinite(a.min_transmission) or not 0<a.min_transmission<=1):
+        p.error("Invalid minimum transmission")
     from .cc_trail_run import run
     return run(a)
 
