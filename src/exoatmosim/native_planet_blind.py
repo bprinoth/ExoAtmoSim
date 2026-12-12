@@ -299,4 +299,147 @@ def main():
             export_quality(saved,a.output)
 
 
+def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,selection,segment):
+    """Reuse the certified native numerical solver with observation-only arrays."""
+    from types import SimpleNamespace
+    from .observational_extract import make_joint
+    from .native_stellar_warm import initialize
+    a=SimpleNamespace(output=output,seeds=np.unique(d["seed"]).tolist(),planet_spacing=cfg["planet_spacing_kms"],
+        planet_smooth=cfg["planet_smooth"],planet_anchor=cfg["planet_anchor"],single_prior=True,iterations=cfg["iterations"])
+    tol=.005; variant="observations"; oot=np.flatnonzero(d["weight"]==0)
+    norm=float(np.median(d["y"][oot][d["valid"][oot]]))
+    if not np.isfinite(norm) or norm<=0: raise ValueError("Invalid normalization")
+    J=make_joint(edges,d,cfg,master,spacing,np.arange(len(d["weight"])),norm)
+    centers=(edges[:-1]+edges[1:])/2
+    knots,basis=planet_basis(J,d["vp"],d["weight"],a.planet_spacing)
+    n=len(knots)-4
+    D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
+    output.mkdir()
+    (output/"fit_settings.json").write_text(json.dumps(dict(segment=segment,variant=variant,stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,oversampling=cfg["oversampling"],tolerance=tol,iterations=a.iterations,orbit="fixed",normalization=norm),indent=2))
+    sig=J.sig.copy(); weights=J.w.copy()
+    try:
+        c,q,transfer=initialize(J,d,oot,selection,spacing,stellar_penalty)
+        c,q,warm=optimize_profile(J,oot,c,q,stellar_penalty,80,"oot",tol=tol)
+        if warm[-1]["status"]!="stationarity_verified": raise RuntimeError("Warm fit not certified")
+        (output/"warm_transfer.json").write_text(json.dumps(transfer,indent=2))
+    except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
+        print("Warm initialization fallback",repr(exc),flush=True)
+        c=np.ones(J.n); q=np.zeros((len(d["weight"]),2)); warm=[]
+        for floor,lam in ((.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)):
+            J.sig=np.maximum(sig,floor); J.w=np.where(J.g,1/J.sig,0)
+            c,q,h=optimize_profile(J,oot,c,q,lam,80,"oot",tol=tol)
+            warm+=h
+    J.sig=sig; J.w=weights
+    (output/"oot_history.json").write_text(json.dumps(warm,indent=2))
+    if warm[-1]["status"]!="stationarity_verified": raise RuntimeError("OOT fit not certified")
+    train=list(oot); val=[]; test=[]
+    for seed in sorted(a.seeds):
+        ids=np.flatnonzero((d["seed"]==seed)&(d["weight"]>0))
+        ids=ids[np.argsort(d["exposure"][ids])]
+        role=np.arange(len(ids))%5
+        train.extend(ids[(role!=0)&(role!=2)]); val.extend(ids[role==2]); test.extend(ids[role==0])
+    train=np.array(sorted(train)); val=np.array(val); test=np.array(test)
+    if not len(val) or not len(test): raise ValueError("Need transit holdouts")
+    def score(ids,c,depth,q):
+        chi=0.; sq=0.; count=0
+        for i in ids:
+            g=J.g[i].copy(); w=J.w[i].copy()
+            mask=(np.arange(J.y.shape[1])//3+d["exposure"][i])%4==0
+            cal=g&~mask; hold=g&mask
+            if min(cal.sum(),hold.sum())<10: raise ValueError("Insufficient holdout pixels")
+            try:
+                J.g[i]=cal; J.w[i]=np.where(cal,w,0.)
+                qi,_,_,_=row(J,i,np.log(c),depth,q[i],basis(i),d["weight"][i],False)
+            finally:
+                J.g[i]=g; J.w[i]=w
+            pred=J.K@((J.B[i]@c)*J.transmission(i,qi)*(1-1e-3*d["weight"][i]*(basis(i)@depth)))
+            r=(pred-J.y[i])[hold]
+            chi+=float(np.sum((r*w[hold])**2)); sq+=float(r@r); count+=len(r)
+        return dict(chi2_per_valid=chi/count,rms_ppm=float(np.sqrt(sq/count)*1e6),valid=count)
+    def precision(ids,sm,an):
+        L=penalty(J,stellar_penalty,int(J.g[ids].sum()))
+        Rp=sm*(D.T@D)+an*sparse.eye(n)
+        return sparse.block_diag((L.T@L,Rp)).toarray(),Rp
+    candidates=[(a.planet_smooth,a.planet_anchor)] if a.single_prior else [(1.,.01),(.01,.01),(.001,.001),(.0001,.0001)]
+    np.savez_compressed(a.output/"oot_initialization.npz",stellar_knots=J.knots,stellar_coefficients=c,log_columns=q,planet_knots=knots)
+    trials=[]; best=None
+    for sm,an in candidates:
+        Rjoint,Rp=precision(train,sm,an)
+        di0,qi0,start_history=conditional_planet_start(J,c,np.zeros(n),q.copy(),basis,d["weight"],Rjoint,ids=train)
+        np.savez_compressed(a.output/f"start_{sm}_{an}.npz",planet_coefficients_ppm=di0*1000,log_columns=qi0)
+        ci,di,qi,_,h,status=refine(J,c.copy(),di0,qi0,basis,d["weight"],Rjoint,a.iterations,tol=tol,ids=train)
+        np.savez_compressed(a.output/f"terminal_{sm}_{an}.npz",stellar_coefficients=ci,planet_coefficients_ppm=di*1000,log_columns=qi)
+        v=score(val,ci,di,qi)
+        rec=dict(smooth=sm,anchor=an,validation=v,status=status,history=h,start_history=start_history)
+        trials.append(rec)
+        (a.output/"candidate_diagnostics.json").write_text(json.dumps(trials,indent=2))
+        if status=="stationarity_verified" and (best is None or v["chi2_per_valid"]<best[0]):
+            best=(v["chi2_per_valid"],sm,an,ci,di,qi)
+    if best is None: raise RuntimeError("No certified candidate")
+    _,sm,an,c,depth,q=best
+    test_result=score(test,c,depth,q)
+    selection=dict(single_prior_diagnostic=a.single_prior,selected_smooth=sm,selected_anchor=an,test=test_result,candidates=trials,train=train.tolist(),validation=val.tolist(),test_ids=test.tolist())
+    (a.output/"selection.json").write_text(json.dumps(selection,indent=2))
+    a.planet_smooth=sm; a.planet_anchor=an
+    Rjoint,Rp=precision(np.arange(len(q)),sm,an)
+    c,depth,q,info,h,status=refine(J,c,depth,q,basis,d["weight"],Rjoint,a.iterations,tol=tol)
+    pred=np.stack([J.K@((J.B[i]@c)*J.transmission(i,q[i])*(1-1e-3*d["weight"][i]*(basis(i)@depth))) for i in range(len(q))])
+    residual=pred-J.y
+    grid=np.linspace(knots[3],knots[-4],3*n)
+    B=BSpline.design_matrix(grid,knots,3).toarray()
+    spectrum=B@depth*1000
+    var=np.einsum("ij,jk,ik->i",B,info["covariance"],B)*1e6
+    noisevar=np.einsum("ij,jk,ik->i",B,info["detector_noise_covariance"],B)*1e6
+    eigen=np.linalg.eigvalsh(info["information"])
+    se=np.sqrt(np.maximum(var,0)); ne=np.sqrt(np.maximum(noisevar,0))
+    rest=np.linspace(J.knots[3],J.knots[-4],3*J.n)
+    star=BSpline(J.knots,c,3)(rest)
+    report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=len(centers),
+        planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,
+        stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,stellar_min=float(star.min()),stellar_max=float(star.max()),
+        residual_rms_ppm=float(np.sqrt(np.mean(residual[J.g]**2))*1e6),
+        chi2_per_valid=float(np.mean((residual[J.g]*J.w[J.g])**2)),
+        planet_rms_ppm=float(np.sqrt(np.mean(spectrum**2))),planet_max_abs_ppm=float(np.max(np.abs(spectrum))),
+        response_trace=float(np.trace(info["response"])),planet_coefficients=n,
+        information_eigen_min=float(eigen.min()),information_eigen_max=float(eigen.max()),
+        limitations="Local Gauss Newton; planet prior is fixed for single-prior diagnostics, otherwise selected predictively using transit holdouts. Full padded rest grid includes weakly supported edges. Covariance conditional on model and priors; not calibrated posterior. No truth or planetary template used. Observational fixed orbit; independent detector noise.")
+    np.savez_compressed(a.output/"planet_blind.npz",planet_knots=knots,planet_coefficients_ppm=depth*1000,
+        planet_wavelength_nm=np.exp(grid),planet_depth_ppm=spectrum,local_sigma_ppm=se,detector_sigma_ppm=ne,
+        stellar_knots=J.knots,stellar_coefficients=c,stellar_wavelength_nm=np.exp(rest),stellar_flux=star,
+        log_columns=q,residual_ppm=residual*1e6,valid=J.g,transit_weight=d["weight"],exposure_seed=d["seed"],
+        source_exposure=d["exposure"],planet_precision=Rp.toarray(),**info)
+    (a.output/"summary.json").write_text(json.dumps(report,indent=2))
+    print(json.dumps(report),flush=True)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig,ax=plt.subplots(3,1,figsize=(12,9),layout="constrained")
+    ax[0].plot(np.exp(rest),star); ax[0].set_ylabel("Stellar flux")
+    ax[1].plot(np.exp(grid),spectrum); ax[1].fill_between(np.exp(grid),spectrum-se,spectrum+se,alpha=.2)
+    ax[1].axhline(0,color="k",lw=.6); ax[1].set_ylabel("Planet depth [ppm]")
+    ax[2].plot(np.exp(grid),se,label="Local curvature"); ax[2].plot(np.exp(grid),ne,label="Detector noise")
+    ax[2].legend(); ax[2].set(xlabel="Planet rest vacuum nm",ylabel="Uncertainty [ppm]")
+    fig.savefig(a.output/"planet_blind.png",dpi=150)
+    plt.close(fig)
+    if status=="stationarity_verified":
+        from .native_spectral_quality import export_quality
+        with np.load(a.output/"planet_blind.npz",allow_pickle=False) as saved:
+            export_quality(saved,a.output)
+
+    if status!="stationarity_verified": raise RuntimeError("Uncertified joint fit")
+    z=np.where(J.g,residual*J.w,np.nan)
+    def lag(z,k,axis):
+        a,b=(z[:,:-k],z[:,k:]) if axis==1 else (z[:-k],z[k:])
+        good=np.isfinite(a)&np.isfinite(b)
+        if good.sum()<2: return None
+        a,b=a[good],b[good]
+        return float(np.corrcoef(a,b)[0,1]) if min(a.std(),b.std())>0 else None
+    noise=dict(floored_valid_fraction=float(np.mean(J.raw_sigma[J.g]<1e-6)),nights=[])
+    for night in a.seeds:
+        ix=(d["seed"]==night)&(d["weight"]==0); zz=z[ix]
+        noise["nights"].append(dict(night=night,oot_standardized_power=float(np.nanmean(zz**2)),wavelength_lag_correlation=[lag(zz,k,1) for k in (1,2,4,8)],temporal_lag_correlation=[lag(zz,k,0) for k in (1,2,4,8)]))
+    noise["limitations"]="In-sample OOT residual diagnostics only; not a calibrated detector covariance. Temporal lag counts OOT rows, not equal time intervals."
+    (output/"noise_diagnostics.json").write_text(json.dumps(noise,indent=2))
+
+
 if __name__=="__main__": main()
