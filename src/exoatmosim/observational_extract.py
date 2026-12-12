@@ -97,7 +97,18 @@ def metadata(root,cfg):
     if not np.isfinite([t,am,b]).all() or np.any(np.diff(t)<=0) or np.any(am<1): raise ValueError("Invalid observing metadata")
     scale=cfg.get('transit_epoch_scale')
     if scale!='BJD_TDB': raise ValueError('Explicit BJD_TDB transit epoch required')
-    vs,vp,w=geometry(barycentric_times(t,cfg),b,cfg)
+    override=cfg.get("transit_times",{}).get(str(root.resolve()))
+    if override is None:
+        vs,vp,w=geometry(barycentric_times(t,cfg),b,cfg)
+    else:
+        epoch=override["epoch_jd"]
+        if not np.isfinite(epoch): raise ValueError("Nonfinite transit epoch")
+        local=dict(cfg,transit_epoch_jd=epoch)
+        if override["scale"]=="legacy_synthetic_jd_utc":
+            vs,vp,w=geometry(t,b,local)
+        elif override["scale"]=="BJD_TDB":
+            vs,vp,w=geometry(barycentric_times(t,cfg),b,local)
+        else: raise ValueError("Unsupported transit timing scale")
     return t,am,vs,vp,w
 
 def load(roots,cfg,k):
@@ -188,6 +199,7 @@ def main(argv=None):
     p.add_argument("--orbit",choices=["fixed","constrained","free"],default="fixed")
     p.add_argument("--config",type=Path,required=True); p.add_argument("--master",type=Path,required=True); p.add_argument("--output",type=Path,required=True)
     p.add_argument("--workers",type=int,default=4); p.add_argument("--resume",action="store_true"); p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--transit-times",type=Path,help="Explicit per-observation transit epochs (JSON); legacy synthetic UTC is opt-in only")
     a=p.parse_args(argv)
     if a.orbit!="fixed": p.error("Only fixed orbit implemented")
     if a.workers<1: p.error("Invalid workers")
@@ -198,11 +210,22 @@ def main(argv=None):
     root=a.data_root/a.planet.replace(" ","_")
     roots=[x.resolve() for x in (a.observations or [root/"observations"/x for x in a.dates])]
     if len(set(roots))!=len(roots): raise ValueError("Repeated observations")
+    if a.transit_times is not None:
+        times=json.loads(a.transit_times.read_text())
+        if not isinstance(times,dict): raise ValueError("Expected mapping of observation directories to epochs")
+        times={str(Path(k).resolve()):v for k,v in times.items()}
+        if set(times)!=set(map(str,roots)): raise ValueError("Transit timing paths must match all observation directories")
+        for value in times.values():
+            if set(value)!={"epoch_jd","scale"} or value["scale"] not in ("legacy_synthetic_jd_utc","BJD_TDB") or not np.isfinite(value["epoch_jd"]): raise ValueError("Invalid transit timing entry")
+            if value["scale"]=="legacy_synthetic_jd_utc" and a.dates: raise ValueError("Legacy synthetic timing requires explicit observation directories")
+        cfg["transit_times"]=times
     out=(a.output if a.output.is_absolute() else root/"extractions"/a.output).resolve()
     files={}
     for r in roots:
         for n in ["observing_conditions.ecsv" if (r/"observing_conditions.ecsv").is_file() else "obs_times"]+[f"{s}_{k}.fits" for k in range(21) for s in ("order","sigma","wave")]:
             files[str(r/n)]=sha(r/n)
+    files[str(a.config.resolve())]=sha(a.config)
+    if a.transit_times is not None: files[str(a.transit_times.resolve())]=sha(a.transit_times)
     plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
     diagnostics=[]
     for r in roots:
