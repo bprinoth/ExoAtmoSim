@@ -70,7 +70,11 @@ def main(argv=None):
     observe.add_argument('--overwrite', action='store_true')
     tellcorr = sub.add_parser('tellcorr', add_help=False, help='Correct real extracted CRIRES+ observations')
     sub.add_parser('retrieve', add_help=False, help='Retrieve absolute atmospheric abundances from certified extraction products')
+    sub.add_parser('extract', add_help=False, help='Extract shared empirical transmission from observation-only native spectra')
     args, remaining = parser.parse_known_args(argv)
+    if args.command == 'extract':
+        from .observational_extract import main as extract_main
+        return extract_main(remaining)
     if args.command == 'retrieve':
         from .observational_retrieve import main as retrieve_main
         return retrieve_main(remaining)
