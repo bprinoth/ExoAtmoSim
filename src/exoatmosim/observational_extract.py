@@ -1,0 +1,213 @@
+"""Observation-only fixed-orbit extraction for common native detector grids.
+
+No simulation adapters, truth, or precomputed planetary velocity inputs.
+"""
+import argparse,json,os,sys,hashlib,subprocess,time,fcntl
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor,as_completed
+import numpy as np
+from astropy.io import fits
+from astropy.table import Table
+from .observing.native_orders import vacuum
+from .observing.native_pixel_forward import C,pixel_edges
+from .native_joint import Joint
+from .observing.native_predictive import partitions,heldout
+from .observing.native_profile import optimize_profile
+from .native_retrieval_all_extract import export,overview
+
+def sha(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda:f.read(1048576),b""): h.update(b)
+    return h.hexdigest()
+
+def geometry(t,berv,cfg):
+    """Infer conjunction by minimizing projected separation near inferior conjunction.
+    Epoch must be a midpoint transit ephemeris in the same time scale as t.
+    Uniform stellar disk: weight is occulted fraction of full planet disk.
+    """
+    from scipy.optimize import minimize_scalar
+    e=cfg["eccentricity"]; omega=np.deg2rad(cfg["omega_deg"]); inc=np.deg2rad(cfg["inclination_deg"])
+    if not 0<=e<1 or not 0<inc<=np.pi/2: raise ValueError("Invalid orbit")
+    a=cfg["a_over_stellar_radius"]; p=cfg["period_days"]; rp=cfg["radius_ratio"]
+    if min(a,p,rp,cfg["kp_kms"])<=0 or rp>=1: raise ValueError("Invalid geometry")
+    def sep(f):
+        u=f+omega
+        return a*(1-e*e)/(1+e*np.cos(f))*np.sqrt(np.cos(u)**2+np.cos(inc)**2*np.sin(u)**2)
+    f0=minimize_scalar(sep,bounds=(.01-omega,np.pi-.01-omega),method="bounded",options={"xatol":1e-13}).x
+    E0=2*np.arctan2(np.sqrt(1-e)*np.sin(f0/2),np.sqrt(1+e)*np.cos(f0/2))
+    M0=E0-e*np.sin(E0)
+    M=(M0+2*np.pi*(t-cfg["transit_epoch_jd"])/p+np.pi)%(2*np.pi)-np.pi
+    E=M.copy()
+    for _ in range(80):
+        delta=(E-e*np.sin(E)-M)/(1-e*np.cos(E)); E-=delta
+        if np.max(abs(delta))<1e-13: break
+    if np.max(abs(E-e*np.sin(E)-M))>1e-10: raise RuntimeError("Kepler solver failed")
+    f=2*np.arctan2(np.sqrt(1+e)*np.sin(E/2),np.sqrt(1-e)*np.cos(E/2))
+    z=sep(f); front=np.sin(f+omega)>0
+    weight=np.zeros_like(z); weight[front&(z<=1-rp)]=1
+    m=front&(z>1-rp)&(z<1+rp); d=z[m]
+    weight[m]=(rp**2*np.arccos(np.clip((d*d+rp*rp-1)/(2*d*rp),-1,1))+np.arccos(np.clip((d*d+1-rp*rp)/(2*d),-1,1))-.5*np.sqrt(np.maximum(0,(-d+rp+1)*(d+rp-1)*(d-rp+1)*(d+rp+1))))/(np.pi*rp**2)
+    # Planet positive-receding convention; BERV added to observed RV to barycentric.
+    vp=cfg["vsys_kms"]-berv-cfg["kp_kms"]*(np.cos(f+omega)+e*np.cos(omega))
+    vs=cfg["vsys_kms"]-berv
+    return vs,vp,np.clip(weight,0,1)
+
+def metadata(root,cfg):
+    if (root/"observing_conditions.ecsv").is_file():
+        q=Table.read(root/"observing_conditions.ecsv",format="ascii.ecsv")
+        t=np.asarray(q["midpoint_jd_utc"],float); am=np.asarray(q["airmass"],float); b=np.asarray(q["berv_kms"],float)
+    else:
+        if cfg.get("obs_times_convention")!="midpoint_utc_berv_add_kms": raise ValueError("Explicit confirmed obs_times convention required")
+        q=np.loadtxt(root/"obs_times",dtype=str,ndmin=2)
+        if q.shape[1]!=5: raise ValueError("Expected five obs_times columns")
+        t=q[:,0].astype(float)+2400000.5; am=q[:,3].astype(float); b=q[:,4].astype(float)
+    if not np.isfinite([t,am,b]).all() or np.any(np.diff(t)<=0) or np.any(am<1): raise ValueError("Invalid observing metadata")
+    vs,vp,w=geometry(t,b,cfg)
+    return t,am,vs,vp,w
+
+def load(roots,cfg,k):
+    blocks=[]; edges=None
+    for night,root in enumerate(roots):
+        t,am,vs,vp,weight=metadata(root,cfg)
+        y=fits.getdata(root/f"order_{k}.fits").astype(float)
+        s=fits.getdata(root/f"sigma_{k}.fits").astype(float)
+        w,h=fits.getdata(root/f"wave_{k}.fits",header=True)
+        if y.ndim!=2 or s.shape!=y.shape or len(y)!=len(t): raise ValueError("Invalid flux or sigma shape")
+        if w.ndim==2:
+            if w.shape!=y.shape or not np.all(w==w[0]): raise ValueError("Different exposure grids not implemented; no resampling allowed")
+            w=w[0]
+        if w.shape!=(y.shape[1],) or not np.isfinite(w).all() or np.any(w<=0) or np.any(np.diff(w)<=0): raise ValueError("Invalid wavelength grid")
+        if str(h.get("WAVEFRAM",cfg.get("wavelength_frame",""))).upper() not in ("TOPOCENT","TOPOCENTRIC"): raise ValueError("Require confirmed topocentric wavelengths")
+        medium=str(h.get("WAVEMED",cfg.get("wavelength_medium",""))).lower()
+        if medium not in ("air","vacuum") or h.get("BUNIT",cfg.get("wavelength_unit"))!="nm": raise ValueError("Require confirmed wavelength medium and nm units")
+        e=vacuum(pixel_edges(w),medium)
+        if edges is None: edges=e
+        elif not np.array_equal(edges,e): raise ValueError("Different night grids not implemented; no resampling allowed")
+        if np.any(np.isfinite(s)&(s<0)): raise ValueError("Negative sigma")
+        g=np.isfinite(y)&np.isfinite(s)&(s>0)
+        if not np.all(g.any(axis=1)): raise ValueError("Exposure without valid pixels")
+        blocks.append(dict(y=y,sigma=s,valid=g,rv=vs,vp=vp,weight=weight,am=am,seed=np.full(len(t),night),exposure=np.arange(len(t))))
+    return edges,{k:np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
+
+def make_joint(edges,d,cfg,master,spacing,ids,norm):
+    J=Joint(edges,cfg["resolution"],d["rv"][ids],d["y"][ids],d["sigma"][ids],d["valid"][ids].copy(),d["am"][ids],master,spacing,cfg["oversampling"],1e-6)
+    J.norm=norm; J.y=np.where(J.g,d["y"][ids]/norm,0)
+    J.raw_sigma=np.where(J.g,d["sigma"][ids]/norm,1.)
+    J.sig=np.maximum(J.raw_sigma,1e-6); J.w=np.where(J.g,1/J.sig,0)
+    return J
+
+def select(edges,d,cfg,master,out):
+    oot=np.flatnonzero(d["weight"]==0)
+    train,val,test,score=partitions(d["seed"][oot],d["exposure"][oot],d["weight"][oot],d["y"].shape[1])
+    norm=float(np.median(d["y"][oot[train]][d["valid"][oot[train]]]))
+    if not np.isfinite(norm) or norm<=0: raise ValueError("Invalid OOT normalization")
+    inst=C/cfg["resolution"]
+    spacings=sorted(set([round(inst/3,2),round(inst/2,2),round(min(inst,max(inst/2,cfg["vsini_kms"]/4)),2)]))
+    rows=[]; best=None
+    for spacing in spacings:
+        J=make_joint(edges,d,cfg,master,spacing,oot,norm)
+        sig=J.sig.copy(); weights=J.w.copy(); c=np.ones(J.n); q=np.zeros((len(oot),2)); parent=None
+        for lam in cfg["stellar_penalties"]:
+            ci=c.copy(); qi=q.copy(); rec=dict(spacing_kms=spacing,penalty=lam)
+            try:
+                stages=[(.01,100),(.001,100),(1e-6,100)] if parent is None else []
+                if not stages or stages[-1][1]!=lam: stages.append((1e-6,lam))
+                for floor,pen in stages:
+                    J.sig=np.maximum(sig,floor); J.w=np.where(J.g,1/J.sig,0)
+                    ci,qi,h=optimize_profile(J,train,ci,qi,pen,80,"selection",tol=.005)
+                    if h[-1]["status"]!="stationarity_verified": raise RuntimeError("Uncertified stage")
+                J.sig=sig; J.w=weights
+                if ci.min()<=1.01e-4 or ci.max()>=19.99: raise RuntimeError("Coefficient boundary")
+                c,q,parent=ci.copy(),qi.copy(),lam
+                v,_=heldout(J,val,ci,qi,score); rec.update(status="stationarity_verified",validation=v)
+                if best is None or v["chi2_per_valid"]<best[0]: best=(v["chi2_per_valid"],spacing,lam,ci.copy(),qi.copy(),J.knots.copy())
+            except (RuntimeError,ValueError,np.linalg.LinAlgError) as exc: rec.update(status="failed",error=str(exc))
+            finally: J.sig=sig; J.w=weights
+            rows.append(rec); print(json.dumps(rec),flush=True)
+        del J
+    if best is None: raise RuntimeError("No certified stellar candidate")
+    _,spacing,lam,c,q,k=best
+    J=make_joint(edges,d,cfg,master,spacing,oot,norm)
+    v,_=heldout(J,test,c,q,score)
+    report=dict(selected_spacing_kms=spacing,selected_penalty=lam,candidates=rows,heldout_test=v,train_ids=train.tolist(),validation_ids=val.tolist(),test_ids=test.tolist(),exposure_seed=d["seed"][oot].tolist(),source_exposure=d["exposure"][oot].tolist())
+    out.mkdir()
+    (out/"selection.json").write_text(json.dumps(report,indent=2))
+    np.savez_compressed(out/"selected_training.npz",stellar_knots=k,stellar_coefficients=c,log_columns=q,normalization=norm,spacing=spacing,penalty=lam)
+    return spacing,lam
+
+def worker(plan,k):
+    from .native_planet_blind import fit_observation_arrays
+    cfg=plan["config"]; out=Path(plan["output"]); master=Path(plan["master"])
+    edges,d=load([Path(x) for x in plan["observations"]],cfg,k)
+    sel=out/f"selection_{k:02d}"
+    spacing,lam=select(edges,d,cfg,master,sel)
+    root=out/f"segment_{k:02d}"
+    fit_observation_arrays(edges,d,cfg,master,root,spacing,lam,sel,k)
+    rank=export(root)
+    return dict(segment=k,status="certified",rank=rank,measurement_sha256=sha(root/"measurement.npz"),stellar_spacing_kms=spacing,stellar_penalty=lam)
+
+def main(argv=None):
+    p=argparse.ArgumentParser(prog="exoatmosim extract",description=__doc__)
+    p.add_argument("--planet",required=True); p.add_argument("--data-root","--data-dir",type=Path,default=Path(os.environ.get("EXOATMOSIM_DATA_ROOT","data")))
+    g=p.add_mutually_exclusive_group(required=True); g.add_argument("--dates",nargs="+"); g.add_argument("--observations",nargs="+",type=Path)
+    p.add_argument("--orbit",choices=["fixed","constrained","free"],default="fixed")
+    p.add_argument("--config",type=Path,required=True); p.add_argument("--master",type=Path,required=True); p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--workers",type=int,default=4); p.add_argument("--resume",action="store_true"); p.add_argument("--dry-run",action="store_true")
+    a=p.parse_args(argv)
+    if a.orbit!="fixed": p.error("Only fixed orbit implemented")
+    if a.workers<1: p.error("Invalid workers")
+    cfg=json.loads(a.config.read_text())
+    if cfg["planet"]!=a.planet: raise ValueError("Planet mismatch")
+    if cfg["time_convention"]!="midpoint_jd_utc" or cfg["berv_convention"]!="add_to_observed": raise ValueError("Unsupported time or BERV convention")
+    if cfg["stellar_penalties"]!=sorted(set(cfg["stellar_penalties"]),reverse=True) or min(cfg["stellar_penalties"])<=0: raise ValueError("Invalid penalty grid")
+    root=a.data_root/a.planet.replace(" ","_")
+    roots=[x.resolve() for x in (a.observations or [root/"observations"/x for x in a.dates])]
+    if len(set(roots))!=len(roots): raise ValueError("Repeated observations")
+    out=(a.output if a.output.is_absolute() else root/"extractions"/a.output).resolve()
+    files={}
+    for r in roots:
+        for n in ["observing_conditions.ecsv" if (r/"observing_conditions.ecsv").is_file() else "obs_times"]+[f"{s}_{k}.fits" for k in range(21) for s in ("order","sigma","wave")]:
+            files[str(r/n)]=sha(r/n)
+    plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
+    for k in range(21):
+        _,d=load(roots,cfg,k)
+        if not np.any(d["weight"]>0): raise ValueError("No in-transit data")
+        for night in range(len(roots)):
+            if np.sum((d["seed"]==night)&(d["weight"]==0))<10: raise ValueError("Insufficient OOT data per night")
+    if a.dry_run:
+        print(json.dumps({k:v for k,v in plan.items() if k!="input_sha256"},indent=2)); return
+    out.mkdir(parents=True,exist_ok=a.resume)
+    lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    manifest=out/"extraction_manifest.json"
+    if manifest.exists():
+        if json.loads(manifest.read_text())!=plan: raise ValueError("Resume manifest mismatch")
+    else: manifest.write_text(json.dumps(plan,indent=2))
+    rows={r["segment"]:r for r in json.loads((out/"segments.json").read_text())} if (out/"segments.json").exists() else {}
+    def run(k):
+        old=rows.get(k,{})
+        if old.get("status")=="certified":
+            if sha(out/f"segment_{k:02d}"/"measurement.npz")!=old["measurement_sha256"]: raise ValueError("Certified hash mismatch")
+            return old
+        for path in (out/f"segment_{k:02d}",out/f"selection_{k:02d}",out/f"segment_{k:02d}.log"):
+            if path.exists(): path.rename(path.with_name(path.name+f".interrupted_{time.time_ns()}"))
+        with (out/f"segment_{k:02d}.log").open("w") as log:
+            subprocess.run([sys.executable,"-u","-m","exoatmosim.observational_extract","--worker",str(manifest),str(k)],stdout=log,stderr=subprocess.STDOUT,check=True)
+        return json.loads((out/f"segment_{k:02d}"/"certificate.json").read_text())
+    with ThreadPoolExecutor(max_workers=a.workers) as pool:
+        futures={pool.submit(run,k):k for k in range(21)}
+        for f in as_completed(futures):
+            k=futures[f]
+            try: rec=f.result()
+            except Exception as exc: rec=dict(segment=k,status="failed",error=str(exc))
+            rows[k]=rec; tmp=out/"segments.tmp"; tmp.write_text(json.dumps([rows[i] for i in sorted(rows)],indent=2)); tmp.replace(out/"segments.json")
+            print(json.dumps(rec),flush=True)
+    overview(out,[rows[i] for i in sorted(rows)])
+    if any(r["status"]!="certified" for r in rows.values()): raise RuntimeError("Incomplete extraction; inspect logs")
+    lock.close()
+
+if __name__=="__main__":
+    if len(sys.argv)==4 and sys.argv[1]=="--worker":
+        plan=json.loads(Path(sys.argv[2]).read_text()); k=int(sys.argv[3]); rec=worker(plan,k)
+        (Path(plan["output"])/f"segment_{k:02d}"/"certificate.json").write_text(json.dumps(rec,indent=2))
+    else: main()
