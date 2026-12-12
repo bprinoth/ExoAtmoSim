@@ -21,6 +21,38 @@ def sha(p):
         for b in iter(lambda:f.read(1048576),b""): h.update(b)
     return h.hexdigest()
 
+def system_config(path,planet):
+    from .config import Config
+    c=Config.from_file(path)
+    if c.get("Tc_scale")!="BJD_TDB":
+        raise ValueError("Existing config must explicitly declare Tc_scale BJD_TDB")
+    p=c.get_float("P"); e=c.get_float("ecc"); inc=c.get_float("inclination")
+    # Relative semi-major axis converted to planet barycentric semi-major axis.
+    from astropy.constants import M_jup,M_sun,au
+    ratio=c.get_float("Mp")*M_jup.value/(c.get_float("Ms")*M_sun.value)
+    kp=2*np.pi*c.get_float("a")*au.value/1000/(1+ratio)/(p*86400)*np.sin(np.deg2rad(inc))/np.sqrt(1-e*e)
+    return dict(planet=planet,period_days=p,eccentricity=e,inclination_deg=inc,
+        omega_deg=c.get_float("omega"),a_over_stellar_radius=c.get_float("aRstar"),
+        radius_ratio=c.get_float("RpRstar"),transit_epoch_jd=c.get_float("Tc"),
+        transit_epoch_scale="BJD_TDB",kp_kms=float(kp),vsys_kms=c.get_float("vsys"),
+        vsini_kms=c.get_float("vsini"),resolution=c.get_float("resolution"),
+        ra=c["RA"],dec=c["DEC"],latitude_deg=c.get_float("lat"),
+        longitude_deg=c.get_float("long"),elevation_m=c.get_float("elev"),
+        time_convention="midpoint_jd_utc",berv_convention="add_to_observed",
+        oversampling=80,stellar_penalties=[100,10,1],planet_spacing_kms=1.5,
+        planet_smooth=.01,planet_anchor=.01,iterations=40)
+
+def barycentric_times(t,cfg):
+    from astropy.time import Time
+    from astropy.coordinates import SkyCoord,EarthLocation
+    from astropy import units as u
+    from astropy.utils import iers
+    location=EarthLocation.from_geodetic(cfg["longitude_deg"]*u.deg,cfg["latitude_deg"]*u.deg,cfg["elevation_m"]*u.m)
+    target=SkyCoord(cfg["ra"],cfg["dec"],unit=(u.hourangle,u.deg),frame="icrs")
+    with iers.conf.set_temp("auto_download",False):
+        times=Time(t,format="jd",scale="utc",location=location)
+        return (times.tdb+times.light_travel_time(target,kind="barycentric")).jd
+
 def geometry(t,berv,cfg):
     """Infer conjunction by minimizing projected separation near inferior conjunction.
     Epoch must be a midpoint transit ephemeris in the same time scale as t.
@@ -63,7 +95,9 @@ def metadata(root,cfg):
         if q.shape[1]!=5: raise ValueError("Expected five obs_times columns")
         t=q[:,0].astype(float)+2400000.5; am=q[:,3].astype(float); b=q[:,4].astype(float)
     if not np.isfinite([t,am,b]).all() or np.any(np.diff(t)<=0) or np.any(am<1): raise ValueError("Invalid observing metadata")
-    vs,vp,w=geometry(t,b,cfg)
+    scale=cfg.get('transit_epoch_scale')
+    if scale!='BJD_TDB': raise ValueError('Explicit BJD_TDB transit epoch required')
+    vs,vp,w=geometry(barycentric_times(t,cfg),b,cfg)
     return t,am,vs,vp,w
 
 def load(roots,cfg,k):
@@ -157,7 +191,7 @@ def main(argv=None):
     a=p.parse_args(argv)
     if a.orbit!="fixed": p.error("Only fixed orbit implemented")
     if a.workers<1: p.error("Invalid workers")
-    cfg=json.loads(a.config.read_text())
+    cfg=json.loads(a.config.read_text()) if a.config.suffix.lower()==".json" else system_config(a.config,a.planet)
     if cfg["planet"]!=a.planet: raise ValueError("Planet mismatch")
     if cfg["time_convention"]!="midpoint_jd_utc" or cfg["berv_convention"]!="add_to_observed": raise ValueError("Unsupported time or BERV convention")
     if cfg["stellar_penalties"]!=sorted(set(cfg["stellar_penalties"]),reverse=True) or min(cfg["stellar_penalties"])<=0: raise ValueError("Invalid penalty grid")
@@ -170,6 +204,12 @@ def main(argv=None):
         for n in ["observing_conditions.ecsv" if (r/"observing_conditions.ecsv").is_file() else "obs_times"]+[f"{s}_{k}.fits" for k in range(21) for s in ("order","sigma","wave")]:
             files[str(r/n)]=sha(r/n)
     plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
+    diagnostics=[]
+    for r in roots:
+        t,am,vs,vp,w=metadata(r,cfg)
+        inside=w>0
+        diagnostics.append(dict(path=str(r),exposures=len(t),oot=int((~inside).sum()),in_transit=int(inside.sum()),jd_utc_range=[float(t.min()),float(t.max())],planet_observer_rv_range_kms=[float(vp[inside].min()),float(vp[inside].max())] if inside.any() else None,weight_sum=float(w.sum())))
+    plan["geometry_diagnostics"]=diagnostics
     for k in range(21):
         _,d=load(roots,cfg,k)
         if not np.any(d["weight"]>0): raise ValueError("No in-transit data")
