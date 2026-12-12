@@ -69,7 +69,11 @@ def main(argv=None):
     observe.add_argument('--stellar-npz', type=Path)
     observe.add_argument('--overwrite', action='store_true')
     tellcorr = sub.add_parser('tellcorr', add_help=False, help='Correct real extracted CRIRES+ observations')
+    sub.add_parser('retrieve', add_help=False, help='Retrieve absolute atmospheric abundances from certified extraction products')
     args, remaining = parser.parse_known_args(argv)
+    if args.command == 'retrieve':
+        from .observational_retrieve import main as retrieve_main
+        return retrieve_main(remaining)
     if args.command == 'simulate':
         from .full_crires import main as full_main
         return full_main(remaining)
