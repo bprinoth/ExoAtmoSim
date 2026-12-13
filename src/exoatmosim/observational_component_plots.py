@@ -12,7 +12,9 @@ def save_components(J,c,q,d,out,*,ids,status,planet=None,pred=None):
     if pred is None:
         pred=np.stack([J.predict(i,c,q[i]) for i in ids])
     else:
-        pred=np.asarray(pred)[ids]
+        pred=np.asarray(pred)
+        if len(pred)==len(q): pred=pred[ids]
+        elif len(pred)!=len(ids): raise ValueError("Prediction rows do not match selected exposures")
     valid=J.g[ids]
     residual=np.where(valid,(J.y[ids]-pred)*J.w[ids],np.nan)
     star_x=np.linspace(J.knots[3],J.knots[-4],3*J.n)
@@ -44,11 +46,11 @@ def save_components(J,c,q,d,out,*,ids,status,planet=None,pred=None):
         ax[2].text(.5,.5,"OOT stage: planet not fitted",ha="center",va="center",transform=ax[2].transAxes)
     else:
         pw,p,se=planet
-        offset=float(np.median(p)) if J.fit_throughput else 0.
-        ax[2].plot(pw,p-offset,lw=.8)
-        ax[2].fill_between(pw,p-offset-se,p-offset+se,alpha=.2,label="Local conditional uncertainty")
-        ax[2].legend()
-        ax[2].set(xlabel="Planet rest-frame vacuum nm",ylabel="Depth relative to median [ppm]" if J.fit_throughput else "Depth [ppm]")
+        ax[2].plot(pw,p,lw=.8)
+        if se is not None:
+            ax[2].fill_between(pw,p-se,p+se,alpha=.2,label="Local conditional uncertainty")
+            ax[2].legend()
+        ax[2].set(xlabel="Planet rest-frame vacuum nm",ylabel="Depth relative to mean [ppm]" if J.fit_throughput else "Depth [ppm]")
     ax[3].set(xlabel="Exposure index within night",ylabel="Scalar throughput")
     ax[3].legend()
     fig.savefig(out/"components.png",dpi=150)
@@ -64,4 +66,4 @@ def save_components(J,c,q,d,out,*,ids,status,planet=None,pred=None):
     np.savez_compressed(out/"component_diagnostics.npz",stellar_knots=J.knots,stellar_coefficients=c,
         log_columns=q[:,:2],log_throughput=q[:,2] if J.fit_throughput else np.zeros(len(q)),
         selected_ids=ids,exposure_seed=d["seed"],source_exposure=d["exposure"],
-        detector_edges_nm=J.edges,valid=valid,predicted=pred,observed=J.y[ids],standardized_residual=residual,status=status)
+        detector_edges_nm=J.edges if J.edges.ndim==1 else J.edges[ids],valid=valid,predicted=pred,observed=J.y[ids],standardized_residual=residual,status=status)
