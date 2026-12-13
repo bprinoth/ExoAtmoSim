@@ -35,12 +35,18 @@ def row(J,i,u,d,q,B,w,design=True):
         return (K@(base*J.transmission(i,v))-y)*wt
     def jac(v):
         h=1e-5
-        return np.column_stack([(K@(base*(J.transmission(i,v+h*z)-J.transmission(i,v-h*z))/(2*h)))*wt for z in np.eye(len(v))])
+        cols=[]
+        for k,z in enumerate(np.eye(len(v))):
+            t=J.transmission(i,v) if k==2 else (J.transmission(i,v+h*z)-J.transmission(i,v-h*z))/(2*h)
+            cols.append((K@(base*t))*wt)
+        return np.column_stack(cols)
     lo,hi=J.nuisance_bounds
     ans=least_squares(residual,q,jac=jac,bounds=(lo,hi),x_scale="jac",
         ftol=1e-10,xtol=1e-10,gtol=1e-8,max_nfev=100)
     if not ans.success: raise RuntimeError(f"Atmosphere {i}: {ans.message}")
     q=ans.x; r=ans.fun
+    if J.fit_throughput and min(q[2]-lo[2],hi[2]-q[2])<1e-7:
+        raise RuntimeError("Scalar throughput at numerical bound")
     if not design: return q,r,None,None
     T=J.transmission(i,q)
     As=(K@J.B[i].multiply((T*factor)[:,None]).tocsr()).multiply(c[None,:])
