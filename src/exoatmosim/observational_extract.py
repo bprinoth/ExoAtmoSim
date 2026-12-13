@@ -132,8 +132,18 @@ def load(roots,cfg,k):
         g=np.isfinite(y)&np.isfinite(s)&(s>0)
         if not np.all(g.any(axis=1)): raise ValueError("Exposure without valid pixels")
         blocks.append(dict(y=y,sigma=s,valid=g,rv=vs,vp=vp,weight=weight,am=am,seed=np.full(len(t),night),exposure=np.arange(len(t))))
-    if len({b['y'].shape[1] for b in blocks})!=1: raise ValueError('Different pixel counts not yet implemented')
-    edges=grids[0] if all(np.array_equal(e,grids[0]) for e in grids) else np.concatenate([np.broadcast_to(e,(len(b['y']),len(e))) for e,b in zip(grids,blocks)])
+    width=max(b["y"].shape[1] for b in blocks)
+    for b in blocks:
+        count=b["y"].shape[1]
+        b["native_pixel_count"]=np.full(len(b["y"]),count,dtype=int)
+        pad=width-count
+        if pad:
+            b["y"]=np.pad(b["y"],((0,0),(0,pad)),constant_values=0.)
+            b["sigma"]=np.pad(b["sigma"],((0,0),(0,pad)),constant_values=1.)
+            b["valid"]=np.pad(b["valid"],((0,0),(0,pad)),constant_values=False)
+    edges=grids[0] if all(np.array_equal(e,grids[0]) for e in grids) else np.concatenate([
+        np.broadcast_to(np.pad(e,(0,width+1-len(e)),constant_values=np.nan),(len(b["y"]),width+1))
+        for e,b in zip(grids,blocks)])
     return edges,{k:np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
 
 def make_joint(edges,d,cfg,master,spacing,ids,norm):
@@ -250,8 +260,8 @@ def main(argv=None):
     for k in segments:
         edges,d=load(roots,cfg,k)
         if edges.ndim==2:
-            plan['limitations']=plan['limitations'].replace('Common native detector grid only','Night-specific native detector grids; equal pixel count and common grid within each night')
-        print(json.dumps(dict(segment=k,grid_shape=list(edges.shape),nights=[dict(night=str(r),exposures=int(np.sum(d['seed']==j)),oot=int(np.sum((d['seed']==j)&(d['weight']==0))),in_transit=int(np.sum((d['seed']==j)&(d['weight']>0)))) for j,r in enumerate(roots)])),flush=True)
+            plan['limitations']=plan['limitations'].replace('Common native detector grid only','Night-specific native detector grids; unequal pixel counts masked in storage; common grid within each night')
+        print(json.dumps(dict(segment=k,grid_shape=list(edges.shape),nights=[dict(night=str(r),exposures=int(np.sum(d['seed']==j)),native_pixels=int(d['native_pixel_count'][d['seed']==j][0]),valid_pixels=int(d['valid'][d['seed']==j].sum()),oot=int(np.sum((d['seed']==j)&(d['weight']==0))),in_transit=int(np.sum((d['seed']==j)&(d['weight']>0)))) for j,r in enumerate(roots)])),flush=True)
         if not np.any(d["weight"]>0): raise ValueError("No in-transit data")
         for night in range(len(roots)):
             if np.sum((d["seed"]==night)&(d["weight"]==0))<10: raise ValueError("Insufficient OOT data per night")
