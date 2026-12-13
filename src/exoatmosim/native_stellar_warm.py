@@ -17,7 +17,7 @@ def initialize(J,d,oot,root,spacing,penalty):
         if (float(f["spacing"]),float(f["penalty"]))!=(spacing,penalty): raise ValueError("Saved hyperparameters mismatch")
     np.testing.assert_array_equal(report["exposure_seed"],d["seed"][oot])
     np.testing.assert_array_equal(report["source_exposure"],d["exposure"][oot])
-    if q0.shape!=(len(oot),2) or not np.isfinite(q0).all() or not np.isfinite(c0).all() or not np.isfinite(norm) or norm<=0 or J.norm<=0:
+    if q0.shape!=(len(oot),J.nuisance_size) or not np.isfinite(q0).all() or not np.isfinite(c0).all() or not np.isfinite(norm) or norm<=0 or J.norm<=0:
         raise ValueError("Invalid training solution")
     ratio=norm/J.norm
     if np.array_equal(k,J.knots):
@@ -32,7 +32,7 @@ def initialize(J,d,oot,root,spacing,penalty):
         if fit[1] not in (1,2,4,5): raise RuntimeError("Warm spline transfer failed")
         c=fit[0]; rms=float(np.sqrt(np.mean((B@c-y)**2))); method="spline reprojection"
     if not np.isfinite(c).all() or c.min()<=1e-4 or c.max()>=20: raise ValueError("Warm coefficients outside original bounds")
-    q=np.zeros((len(d["seed"]),2))
+    q=np.zeros((len(d["seed"]),J.nuisance_size))
     train=np.asarray(report["train_ids"],int)
     q[oot[train]]=q0[train]
     return c,q,dict(method=method,normalization_ratio=ratio,transfer_rms_normalized_flux=rms,training_exposures=len(train),minimum_coefficient=float(c.min()),maximum_coefficient=float(c.max()),source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),source=str(root))
