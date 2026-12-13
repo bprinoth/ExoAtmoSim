@@ -119,6 +119,7 @@ def main(argv=None):
     root=a.extraction.resolve(); out=a.output.resolve()
     manifest=root/"extraction_manifest.json"; plan=json.loads(manifest.read_text())
     if plan["orbit"]!="fixed": raise ValueError("Expected fixed observational extraction")
+    if plan["config"].get("fit_throughput",False): raise ValueError("Orbit profiling with throughput is not yet validated")
     cfg=plan["config"]; roots=[Path(v) for v in plan["observations"]]; master=Path(plan["master"])
     recs=json.loads((root/"segments.json").read_text())
     rec=next(r for r in recs if r["segment"]==a.segment)
