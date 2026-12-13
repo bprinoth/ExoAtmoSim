@@ -24,6 +24,7 @@ from .observing.conditions import read_observing_conditions
 
 class Joint:
     def __init__(self,edges,R,rv,y,sigma,valid,airmass,master,spacing,os,floor):
+        self.fit_throughput=False
         self.edges=edges; self.R=R; self.rv=rv; self.am=airmass
         edges=np.asarray(edges,float)
         if edges.ndim==1:
@@ -74,14 +75,27 @@ class Joint:
         return self.K if self._operators is None else self._operators[self._operator_index[i]]
 
     def tau(self,i,q,x=None):
-        dry,wet=np.exp(q)
+        dry,wet=np.exp(q[:2])
         spline=PchipInterpolator(self.lw,self.am[i]*(dry*self.d+wet*self.t),extrapolate=False)
         z=spline(self.x if x is None else x)
         if not np.isfinite(z).all(): raise ValueError("Atmospheric coverage")
         return np.maximum(z,0.)
 
+    @property
+    def nuisance_bounds(self):
+        lo=np.log([.1,.005]); hi=np.log([5.,30.])
+        if self.fit_throughput:
+            lo=np.r_[lo,-10.]; hi=np.r_[hi,10.]
+        return lo,hi
+
+    @property
+    def nuisance_size(self):
+        return 3 if self.fit_throughput else 2
+
     def transmission(self,i,q):
-        return np.exp(-self.tau(i,q))
+        # Scalar throughput commutes with the linear detector operator.
+        # tau() remains physical optical depth, excluding throughput.
+        return np.exp(-self.tau(i,q)+(q[2] if self.fit_throughput else 0.))
 
     def predict(self,i,c,q):
         return self.detector(i)@((self.B[i]@c)*self.transmission(i,q))
@@ -104,7 +118,7 @@ class Joint:
         w=self.w[i] if mask is None else self.w[i]*mask
         def residual(v):
             return (self.detector(i)@(star*self.transmission(i,v))-self.y[i])*w
-        result=least_squares(residual,q,bounds=(np.log([.1,.005]),np.log([5.,30.])),
+        result=least_squares(residual,q,bounds=self.nuisance_bounds,
             max_nfev=25,ftol=1e-9,xtol=1e-9,gtol=1e-9)
         if not np.isfinite(result.x).all(): raise ValueError('Invalid atmospheric solution')
         return result.x
