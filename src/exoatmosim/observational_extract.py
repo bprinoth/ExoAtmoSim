@@ -112,7 +112,7 @@ def metadata(root,cfg):
     return t,am,vs,vp,w
 
 def load(roots,cfg,k):
-    blocks=[]; edges=None
+    blocks=[]; grids=[]
     for night,root in enumerate(roots):
         t,am,vs,vp,weight=metadata(root,cfg)
         y=fits.getdata(root/f"order_{k}.fits").astype(float)
@@ -127,16 +127,17 @@ def load(roots,cfg,k):
         medium=str(h.get("WAVEMED",cfg.get("wavelength_medium",""))).lower()
         if medium not in ("air","vacuum") or h.get("BUNIT",cfg.get("wavelength_unit"))!="nm": raise ValueError("Require confirmed wavelength medium and nm units")
         e=vacuum(pixel_edges(w),medium)
-        if edges is None: edges=e
-        elif not np.array_equal(edges,e): raise ValueError("Different night grids not implemented; no resampling allowed")
+        grids.append(e)
         if np.any(np.isfinite(s)&(s<0)): raise ValueError("Negative sigma")
         g=np.isfinite(y)&np.isfinite(s)&(s>0)
         if not np.all(g.any(axis=1)): raise ValueError("Exposure without valid pixels")
         blocks.append(dict(y=y,sigma=s,valid=g,rv=vs,vp=vp,weight=weight,am=am,seed=np.full(len(t),night),exposure=np.arange(len(t))))
+    if len({b['y'].shape[1] for b in blocks})!=1: raise ValueError('Different pixel counts not yet implemented')
+    edges=grids[0] if all(np.array_equal(e,grids[0]) for e in grids) else np.concatenate([np.broadcast_to(e,(len(b['y']),len(e))) for e,b in zip(grids,blocks)])
     return edges,{k:np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
 
 def make_joint(edges,d,cfg,master,spacing,ids,norm):
-    J=Joint(edges,cfg["resolution"],d["rv"][ids],d["y"][ids],d["sigma"][ids],d["valid"][ids].copy(),d["am"][ids],master,spacing,cfg["oversampling"],1e-6)
+    J=Joint(edges if edges.ndim==1 else edges[ids],cfg["resolution"],d["rv"][ids],d["y"][ids],d["sigma"][ids],d["valid"][ids].copy(),d["am"][ids],master,spacing,cfg["oversampling"],1e-6)
     J.norm=norm; J.y=np.where(J.g,d["y"][ids]/norm,0)
     J.raw_sigma=np.where(J.g,d["sigma"][ids]/norm,1.)
     J.sig=np.maximum(J.raw_sigma,1e-6); J.w=np.where(J.g,1/J.sig,0)
@@ -247,7 +248,10 @@ def main(argv=None):
         diagnostics.append(dict(path=str(r),exposures=len(t),oot=int((~inside).sum()),in_transit=int(inside.sum()),jd_utc_range=[float(t.min()),float(t.max())],planet_observer_rv_range_kms=[float(vp[inside].min()),float(vp[inside].max())] if inside.any() else None,weight_sum=float(w.sum())))
     plan["geometry_diagnostics"]=diagnostics
     for k in segments:
-        _,d=load(roots,cfg,k)
+        edges,d=load(roots,cfg,k)
+        if edges.ndim==2:
+            plan['limitations']=plan['limitations'].replace('Common native detector grid only','Night-specific native detector grids; equal pixel count and common grid within each night')
+        print(json.dumps(dict(segment=k,grid_shape=list(edges.shape),nights=[dict(night=str(r),exposures=int(np.sum(d['seed']==j)),oot=int(np.sum((d['seed']==j)&(d['weight']==0))),in_transit=int(np.sum((d['seed']==j)&(d['weight']>0)))) for j,r in enumerate(roots)])),flush=True)
         if not np.any(d["weight"]>0): raise ValueError("No in-transit data")
         for night in range(len(roots)):
             if np.sum((d["seed"]==night)&(d["weight"]==0))<10: raise ValueError("Insufficient OOT data per night")
