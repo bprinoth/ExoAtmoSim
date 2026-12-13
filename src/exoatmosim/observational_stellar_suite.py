@@ -13,6 +13,7 @@ from .observational_extract import load,sha
 from .observational_oot_diagnostics import build,initial,support,residual_metrics,atomic_json
 from .observing.native_profile import optimize_profile,local,penalty
 from .observing.native_predictive import partitions,heldout
+from .observing.native_pixel_forward import C
 from .observational_component_plots import save_components
 
 def design_penalty(J,ids,anchor,degree):
@@ -65,6 +66,62 @@ def full_information(J,c,q,ids,L,out):
         min_eigenvalue=float(ev[0]),max_eigenvalue=float(ev[-1]),
         regularized_rank=int(keep.sum()),negative_relative_min=float(ev[0]/scale))
 
+def line_diagnostics(J,c,q,ids,score,d,out):
+    """Fixed-model diagnostic derivatives on score pixels, no refitting to them."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    oldg=J.g.copy(); oldw=J.w.copy()
+    rows=[]; fitted=[]
+    h=.05
+    star=BSpline(J.knots,c,3,extrapolate=True)
+    for i in ids:
+        hold=oldg[i]&score[i]; cal=oldg[i]&~score[i]
+        try:
+            J.g[i]=cal; J.w[i]=np.where(cal,oldw[i],0.)
+            qi,*_=local(J,i,np.log(c),q[i],True)
+        finally:
+            J.g[i]=oldg[i]; J.w[i]=oldw[i]
+        fitted.append(qi.copy())
+        K=J.detector(i)[hold]; wt=oldw[i,hold]
+        S=J.B[i]@c; T=J.transmission(i,qi)
+        a=np.exp(qi[2]+(qi[3:]@J.poly[:J.degree] if J.degree else 0.))
+        x=J.x-np.log1p(J.rv[i]/C)
+        dx=h/C
+        ds=(star(x-dx)-star(x+dx))/(2*h)
+        # Numerical derivative of telluric-template position, holding
+        # throughput and stellar spectrum fixed.
+        dt=(np.exp(-J.tau(i,qi,J.x-dx))-np.exp(-J.tau(i,qi,J.x+dx)))/(2*h)
+        deriv=np.column_stack(((K@(ds*T))*wt,(K@(S*a*dt))*wt))
+        z=(J.y[i,hold]-J.predict(i,c,qi)[hold])*wt
+        # Correlations only: a derivative-like residual can have multiple
+        # origins; these are not estimates of calibrated velocity offsets.
+        den=np.linalg.norm(deriv,axis=0)*np.linalg.norm(z)
+        corr=np.divide(deriv.T@z,den,out=np.zeros(2),where=den>0)
+        rows.append(dict(night=int(d["seed"][i]),exposure=int(d["exposure"][i]),
+            stellar_derivative_cosine=float(corr[0]),telluric_derivative_cosine=float(corr[1])))
+    atomic_json(out/"line_diagnostics.json",rows)
+    fig,ax=plt.subplots(2,1,figsize=(12,6),layout="constrained")
+    for night in np.unique(d["seed"][ids]):
+        rr=[r for r in rows if r["night"]==night]
+        for j,k in enumerate(("stellar_derivative_cosine","telluric_derivative_cosine")):
+            ax[j].plot([r["exposure"] for r in rr],[r[k] for r in rr],".-",label=f"Night {night}")
+            ax[j].set(ylabel=k.replace("_"," "),xlabel="Exposure index")
+    for a in ax: a.axhline(0,color="k",lw=.5); a.legend()
+    fig.savefig(out/"line_diagnostics.png",dpi=150); plt.close(fig)
+    # Plot wavelength dependent throughput separately; existing components
+    # plot reports only its scalar term.
+    fig,ax=plt.subplots(len(np.unique(d["seed"][ids])),1,figsize=(12,7),squeeze=False,layout="constrained")
+    for a,night in zip(ax[:,0],np.unique(d["seed"][ids])):
+        x=J.x[::max(1,len(J.x)//2000)]
+        pol=J.poly[:J.degree,::max(1,len(J.x)//2000)]
+        fq=np.asarray(fitted)[d["seed"][ids]==night]
+        vals=np.exp(fq[:,2,None]+fq[:,3:]@pol)
+        lo,med,hi=np.percentile(vals,[5,50,95],axis=0)
+        a.plot(np.exp(x),med); a.fill_between(np.exp(x),lo,hi,alpha=.2)
+        a.set(title=f"Night {night}: validation calibration pixels",xlabel="Observer vacuum nm",ylabel="Throughput")
+    fig.savefig(out/"throughput_shape.png",dpi=150); plt.close(fig)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=Path,required=True)
@@ -87,6 +144,8 @@ def main():
             if sha(f)!=plan["input_sha256"][str(f)]: raise ValueError(f"Input changed: {f}")
     sel=source/f"selection_{a.segment:02d}"
     report=json.loads((sel/"selection.json").read_text())
+    winner=[r for r in report["candidates"] if r["spacing_kms"]==report["selected_spacing_kms"] and r["penalty"]==report["selected_penalty"] and r["status"]=="stationarity_verified"]
+    if len(winner)!=1: raise ValueError("Require certified REAL01 training solution")
     warm=sel/"selected_training.npz"
     with np.load(warm,allow_pickle=False) as f:
         start=(f["stellar_knots"],f["stellar_coefficients"],f["log_columns"])
@@ -150,6 +209,7 @@ def main():
                 if full:
                     L=sparse.vstack((penalty(J,spec["lam"],int(J.g[ids].sum())),Lx),format="csr")
                     rec["information"]=full_information(J,c,q,ids,L,dest)
+                    line_diagnostics(J,c,q,vids,score,d,dest)
                 fit=(J.knots.copy(),c,q)
             else: fit=None
         except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
@@ -216,7 +276,7 @@ def main():
         r,f=run(f"g_night_{night}_only",best[0]["spec"],best[1],ids=ids,vids=vids,full=True,cold=True)
         night_fits.append((r,f))
     # Compare coefficient-space curvature bands on same wavelength grid.
-    # Remove mean and slope over the supported common domain for display only.
+    # No post-hoc continuum alignment: differences include normalization.
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
