@@ -24,13 +24,13 @@ def local(J,i,u,q,fit=True):
     def jac(v):
         h=1e-5
         cols=[]
-        for k in range(2):
-            z=np.zeros(2); z[k]=h
+        for k in range(len(v)):
+            z=np.zeros(len(v)); z[k]=h
             t=(J.transmission(i,v+z)-J.transmission(i,v-z))/(2*h)
             cols.append((K@(star*t))*w)
         return np.column_stack(cols)
     if fit:
-        ans=least_squares(residual,q,jac=jac,bounds=(np.log([.1,.005]),np.log([5.,30.])),
+        ans=least_squares(residual,q,jac=jac,bounds=J.nuisance_bounds,
              x_scale="jac",ftol=1e-10,xtol=1e-10,gtol=1e-8,max_nfev=100)
         if not ans.success: raise RuntimeError(f"Exposure {i} nuisance fit: {ans.message}")
         q=ans.x
@@ -38,7 +38,8 @@ def local(J,i,u,q,fit=True):
     A=(K@J.B[i].multiply(J.transmission(i,q)[:,None]).tocsr()).multiply(c[None,:]).multiply(w[:,None]).tocsr()
     if fit:
         V=jac(q)
-        free=(q>np.log([.1,.005])+1e-7)&(q<np.log([5.,30.])-1e-7)
+        lo,hi=J.nuisance_bounds
+        free=(q>lo+1e-7)&(q<hi-1e-7)
         V=V[:,free]
         if V.shape[1]:
             U,s,_=np.linalg.svd(V,full_matrices=False)
@@ -122,6 +123,12 @@ def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False,tol=.005):
     damping=1e-3; history=[]; status="iteration_limit"; certificate={}; attempts=[]
     for j in range(iterations):
         cost,q,As,Qs,rs=profile(J,ids,u,q,L,known)
+        if J.fit_throughput and not known:
+            shift=float(u.mean())
+            lo,hi=J.nuisance_bounds
+            if np.all((q[:,2]+shift>lo[2])&(q[:,2]+shift<hi[2])) and np.all((u-shift>np.log(1e-4))&(u-shift<np.log(20.))):
+                u=u-shift; q[:,2]+=shift
+                cost,q,As,Qs,rs=profile(J,ids,u,q,L,known)
         accepted=False; attempts=[]
         for attempt in range(14):
             try:
