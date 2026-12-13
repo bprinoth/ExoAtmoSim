@@ -30,7 +30,7 @@ def row(J,i,u,d,q,B,w,design=True):
     factor=1-UNIT*w*(B@d)
     if np.min(factor)<=0: raise ValueError("Nonpositive planet transmission")
     base=star*factor
-    g=J.g[i]; wt=J.w[i,g]; K=J.K[g]; y=J.y[i,g]
+    g=J.g[i]; wt=J.w[i,g]; K=J.detector(i)[g]; y=J.y[i,g]
     def residual(v):
         return (K@(base*J.transmission(i,v))-y)*wt
     def jac(v):
