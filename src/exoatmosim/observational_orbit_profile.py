@@ -46,6 +46,60 @@ def trial_geometry(roots,cfg,x):
     return dict(kp_kms=kp,h=h,k=k,eccentricity=e,omega_deg=omega,
         shift=centered,zero=zero,weight=w,rv=vp)
 
+def velocity_factor(h,k):
+    e=h*h+k*k
+    if e>=.95: raise ValueError("Invalid eccentricity")
+    return (1+np.sqrt(e)*k)**2/(1-e*e)**1.5
+
+def joint_design(center,kp_step,hk_step):
+    # Work in slope proxy S=Kp*f(h,k), h, k. Full quadratic design
+    # (axis points plus all pairwise mixed perturbations), 19 trials.
+    kp,h,k=center; factor=velocity_factor(h,k)
+    base=np.array([kp*factor,h,k]); scales=np.array([kp_step*factor,hk_step,hk_step])
+    offsets=[np.zeros(3)]
+    for j in range(3):
+        for sign in (-1,1):
+            v=np.zeros(3); v[j]=sign; offsets.append(v)
+    for j in range(3):
+        for l in range(j+1,3):
+            for a in (-1,1):
+                for b in (-1,1):
+                    v=np.zeros(3); v[j]=a; v[l]=b; offsets.append(v)
+    points=[]
+    for v in offsets:
+        S,hh,kk=base+scales*v
+        points.append([S/velocity_factor(hh,kk),hh,kk])
+    points[0]=center.tolist()
+    return points
+
+def joint_report(rows,center,kp_step,hk_step):
+    from itertools import combinations
+    factor=velocity_factor(center[1],center[2])
+    base=np.array([center[0]*factor,center[1],center[2]])
+    scale=np.array([kp_step*factor,hk_step,hk_step])
+    good=[r for r in rows if r["status"]=="stationarity_verified"]
+    report=dict(certified=len(good),total=len(rows),coordinate_names=["slope_proxy_kms","h","k"],center=base.tolist(),scale=scale.tolist())
+    if not good: return report
+    best=min(good,key=lambda r:r["objective"])
+    report["best_tested"]=best
+    X=np.array([(np.array([r["kp_kms"]*velocity_factor(r["h"],r["k"]),r["h"],r["k"]])-base)/scale for r in good])
+    y=np.array([r["objective"]-rows[0]["objective"] for r in good]) if rows[0]["status"]=="stationarity_verified" else np.array([r["objective"]-best["objective"] for r in good])
+    pairs=list(combinations(range(3),2))
+    A=np.column_stack([np.ones(len(X)),X,X**2,*[X[:,i]*X[:,j] for i,j in pairs]])
+    beta,_,rank,_=np.linalg.lstsq(A,y,rcond=None)
+    H=np.diag(2*beta[4:7])
+    for b,(i,j) in zip(beta[7:],pairs): H[i,j]=H[j,i]=b
+    eig,V=np.linalg.eigh(H)
+    report.update(quadratic_rank=int(rank),quadratic_rms=float(np.sqrt(np.mean((A@beta-y)**2))),
+        gradient=beta[1:4].tolist(),hessian=H.tolist(),eigenvalues=eig.tolist(),eigenvectors_columns=V.tolist(),
+        limitations="Local quadratic diagnostic in scaled slope coordinates; not calibrated uncertainties. No extrapolated optimum accepted.")
+    if rank==10 and np.all(eig>0):
+        z=-np.linalg.solve(H,beta[1:4])
+        S,h,k=base+scale*z
+        if np.max(abs(z))<=1 and h*h+k*k<.95 and S>0:
+            report["suggested_verification_point"]=[float(S/velocity_factor(h,k)),float(h),float(k)]
+    return report
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--extraction",type=Path,required=True)
@@ -54,6 +108,8 @@ def main(argv=None):
     p.add_argument("--kp-step",type=float,default=5.)
     p.add_argument("--hk-step",type=float,default=.05)
     p.add_argument("--vsys-step",type=float,default=5.)
+    p.add_argument("--joint-design",action="store_true",help="19-point mixed design in near-transit velocity slope, h, k")
+    p.add_argument("--compact",action="store_true",help="Save coefficients and certificate, omit large conditional matrices; diagnostic only")
     p.add_argument("--trials",type=Path,help="JSON list of [Kp,h,k] joint trial points, appended to default design")
     p.add_argument("--vary-transit-weights",action="store_true",help="Include candidate-dependent occultation; default isolates Doppler information")
     p.add_argument("--iterations",type=int,default=40)
@@ -92,6 +148,7 @@ def main(argv=None):
     for j,step in enumerate([a.kp_step,a.hk_step,a.hk_step]):
         delta=np.zeros(3); delta[j]=step
         points.extend([center-delta,center+delta])
+    if a.joint_design: points=joint_design(center,a.kp_step,a.hk_step)
     if a.trials:
         for x in json.loads(a.trials.read_text()):
             x=np.asarray(x,float)
@@ -114,6 +171,7 @@ def main(argv=None):
         points=points.tolist(),iterations=a.iterations,vsys_step=a.vsys_step,vary_transit_weights=a.vary_transit_weights,
         tolerance=.005,normalization=norm,planet_knots=knots.tolist(),
         limitations="Finite joint profile design, not an optimized orbit or posterior. Systemic velocity fixed as gauge; common planet basis in centered log Doppler coordinates; fixed stellar basis; fixed supplied detector errors. No spectral template.")
+    if a.joint_design or a.compact: spec.update(joint_design=a.joint_design,compact=a.compact)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     sp=out/"profile_settings.json"
@@ -128,7 +186,7 @@ def main(argv=None):
         dest=out/f"trial_{i:03d}"; certificate=dest/"certificate.json"
         if certificate.exists():
             saved=json.loads(certificate.read_text())
-            if saved["status"]=="stationarity_verified" and sha(dest/"measurement.npz")==saved["measurement_sha256"]:
+            if saved["status"]=="stationarity_verified" and ((a.compact and (dest/"fit.npz").exists() and sha(dest/"fit.npz")==saved.get("fit_sha256")) or (not a.compact and (dest/"measurement.npz").exists() and sha(dest/"measurement.npz")==saved.get("measurement_sha256"))):
                 rows.append(saved); continue
         if dest.exists(): dest.rename(dest.with_name(dest.name+f".interrupted_{time.time_ns()}"))
         dest.mkdir()
@@ -146,15 +204,21 @@ def main(argv=None):
                 chi,q,_,_,_=assemble(J,np.log(c),depth,q,basis,w,False)
                 z=np.r_[np.log(c),depth]; prior=float(z@R@z)
                 record.update(chi2=float(chi),penalty=prior,objective=float(chi+prior))
-                E=info["information"]; N=info["detector_noise_covariance"]; A=info["response"]
-                s,G,_=score_coordinates(depth,E,P,N,A)
-                np.savez_compressed(dest/"measurement.npz",planet_knots=knots,score=s,score_covariance=G,
-                    information=E,planet_precision=P,response=A,detector_noise_covariance=N,empirical_coefficients=depth,
-                    coefficient_unit="1000 ppm",wavelength_coordinate="centered log vacuum nm",schema_version=1)
-                np.savez_compressed(dest/"fit.npz",stellar_knots=sk,stellar_coefficients=c,log_columns=q,
-                    planet_knots=knots,planet_coefficients_ppm=depth*1000,transit_weight=w,planet_observer_rv_kms=t["rv"],
-                    planet_log_doppler_zero=t["zero"],**info)
-                record.update(rank=ScoreLikelihood(G).rank,measurement_sha256=sha(dest/"measurement.npz"))
+                if a.compact:
+                    np.savez_compressed(dest/"fit.npz",stellar_knots=sk,stellar_coefficients=c,log_columns=q,
+                        planet_knots=knots,planet_coefficients_ppm=depth*1000,transit_weight=w,
+                        planet_observer_rv_kms=t["rv"],planet_log_doppler_zero=t["zero"])
+                    record.update(fit_sha256=sha(dest/"fit.npz"),conditional_matrices_saved=False)
+                else:
+                    E=info["information"]; N=info["detector_noise_covariance"]; A=info["response"]
+                    s,G,_=score_coordinates(depth,E,P,N,A)
+                    np.savez_compressed(dest/"measurement.npz",planet_knots=knots,score=s,score_covariance=G,
+                        information=E,planet_precision=P,response=A,detector_noise_covariance=N,empirical_coefficients=depth,
+                        coefficient_unit="1000 ppm",wavelength_coordinate="centered log vacuum nm",schema_version=1)
+                    np.savez_compressed(dest/"fit.npz",stellar_knots=sk,stellar_coefficients=c,log_columns=q,
+                        planet_knots=knots,planet_coefficients_ppm=depth*1000,transit_weight=w,planet_observer_rv_kms=t["rv"],
+                        planet_log_doppler_zero=t["zero"],**info)
+                    record.update(rank=ScoreLikelihood(G).rank,measurement_sha256=sha(dest/"measurement.npz"))
         except (RuntimeError,ValueError,np.linalg.LinAlgError) as exc: record.update(status="failed",error=str(exc))
         atomic(certificate,record); rows.append(record); atomic(out/"orbital_profile.json",rows)
         print(json.dumps(record),flush=True)
@@ -183,6 +247,8 @@ def main(argv=None):
             ax[j].plot([r[key] for r in axis],[r["objective"]-minimum for r in axis],"o-")
             ax[j].set(xlabel=key,ylabel="Delta penalized detector objective")
         fig.savefig(out/"orbital_profile.png",dpi=160); plt.close(fig)
+    if a.joint_design:
+        atomic(out/"joint_diagnostics.json",joint_report(rows,center,a.kp_step,a.hk_step))
     if len(good)!=len(rows): raise RuntimeError("Some orbital trials uncertified; inspect logs")
     lock.close()
 
