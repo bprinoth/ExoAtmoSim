@@ -42,6 +42,9 @@ def overview(out,rows):
         if not (root/"measurement.npz").exists():
             a.text(.5,.5,"Not certified / not run",ha="center",transform=a.transAxes)
             continue
+        if not (root/"spectral_quality.npz").exists():
+            a.text(.5,.5,"Differential QC pending; see components.png",ha="center",transform=a.transAxes)
+            continue
         with np.load(root/"planet_blind.npz") as f, np.load(root/"spectral_quality.npz") as q:
             w=f["planet_wavelength_nm"]; m=q["spectral_mask"]; y=f["planet_depth_ppm"]; e=f["detector_sigma_ppm"]
             if m.any():
