@@ -148,6 +148,7 @@ def load(roots,cfg,k):
 
 def make_joint(edges,d,cfg,master,spacing,ids,norm):
     J=Joint(edges if edges.ndim==1 else edges[ids],cfg["resolution"],d["rv"][ids],d["y"][ids],d["sigma"][ids],d["valid"][ids].copy(),d["am"][ids],master,spacing,cfg["oversampling"],1e-6)
+    J.fit_throughput=cfg.get('fit_throughput',False)
     J.norm=norm; J.y=np.where(J.g,d["y"][ids]/norm,0)
     J.raw_sigma=np.where(J.g,d["sigma"][ids]/norm,1.)
     J.sig=np.maximum(J.raw_sigma,1e-6); J.w=np.where(J.g,1/J.sig,0)
@@ -160,10 +161,11 @@ def select(edges,d,cfg,master,out):
     if not np.isfinite(norm) or norm<=0: raise ValueError("Invalid OOT normalization")
     inst=C/cfg["resolution"]
     spacings=sorted(set([round(inst/3,2),round(inst/2,2),round(min(inst,max(inst/2,cfg["vsini_kms"]/4)),2)]))
+    out.mkdir()
     rows=[]; best=None
     for spacing in spacings:
         J=make_joint(edges,d,cfg,master,spacing,oot,norm)
-        sig=J.sig.copy(); weights=J.w.copy(); c=np.ones(J.n); q=np.zeros((len(oot),2)); parent=None
+        sig=J.sig.copy(); weights=J.w.copy(); c=np.ones(J.n); q=np.zeros((len(oot),J.nuisance_size)); parent=None
         for lam in cfg["stellar_penalties"]:
             ci=c.copy(); qi=q.copy(); rec=dict(spacing_kms=spacing,penalty=lam)
             try:
@@ -172,6 +174,8 @@ def select(edges,d,cfg,master,out):
                 for floor,pen in stages:
                     J.sig=np.maximum(sig,floor); J.w=np.where(J.g,1/J.sig,0)
                     ci,qi,h=optimize_profile(J,train,ci,qi,pen,80,"selection",tol=.005)
+                    from .observational_component_plots import save_components
+                    save_components(J,ci,qi,dict(seed=d["seed"][oot],exposure=d["exposure"][oot],weight=d["weight"][oot]),out/f"spacing_{spacing}_penalty_{lam}_floor_{floor}",ids=train,status=h[-1]["status"])
                     if h[-1]["status"]!="stationarity_verified": raise RuntimeError("Uncertified stage")
                 J.sig=sig; J.w=weights
                 if ci.min()<=1.01e-4 or ci.max()>=19.99: raise RuntimeError("Coefficient boundary")
@@ -187,7 +191,6 @@ def select(edges,d,cfg,master,out):
     J=make_joint(edges,d,cfg,master,spacing,oot,norm)
     v,_=heldout(J,test,c,q,score)
     report=dict(selected_spacing_kms=spacing,selected_penalty=lam,candidates=rows,heldout_test=v,train_ids=train.tolist(),validation_ids=val.tolist(),test_ids=test.tolist(),exposure_seed=d["seed"][oot].tolist(),source_exposure=d["exposure"][oot].tolist())
-    out.mkdir()
     (out/"selection.json").write_text(json.dumps(report,indent=2))
     np.savez_compressed(out/"selected_training.npz",stellar_knots=k,stellar_coefficients=c,log_columns=q,normalization=norm,spacing=spacing,penalty=lam)
     return spacing,lam
@@ -216,6 +219,7 @@ def main(argv=None):
     p.add_argument("--wavelength-frame",choices=["topocentric"])
     p.add_argument("--wavelength-medium",choices=["air","vacuum"])
     p.add_argument("--wavelength-unit",choices=["nm"])
+    p.add_argument('--fit-throughput',action='store_true',help='Fit a positive scalar per exposure; differential transit spectrum only')
     a=p.parse_args(argv)
     segments=sorted(set(a.segments)) if a.segments is not None else list(range(21))
     if any(k not in range(21) for k in segments): p.error("Segment indices must be 0 through 20")
@@ -227,6 +231,7 @@ def main(argv=None):
         if value is not None:
             if key in cfg and cfg[key]!=value: raise ValueError(f"Conflicting {key}")
             cfg[key]=value
+    if a.fit_throughput: cfg['fit_throughput']=True
     if cfg["planet"]!=a.planet: raise ValueError("Planet mismatch")
     if cfg["time_convention"]!="midpoint_jd_utc" or cfg["berv_convention"]!="add_to_observed": raise ValueError("Unsupported time or BERV convention")
     if cfg["stellar_penalties"]!=sorted(set(cfg["stellar_penalties"]),reverse=True) or min(cfg["stellar_penalties"])<=0: raise ValueError("Invalid penalty grid")
@@ -250,6 +255,7 @@ def main(argv=None):
     files[str(a.config.resolve())]=sha(a.config)
     if a.transit_times is not None: files[str(a.transit_times.resolve())]=sha(a.transit_times)
     plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
+    if cfg.get('fit_throughput',False): plan['limitations']+=' Scalar throughput profiled per exposure; absolute stellar and broadband transit normalization not measured.'
     if segments!=list(range(21)): plan["segments"]=segments
     diagnostics=[]
     for r in roots:
