@@ -224,7 +224,7 @@ def main():
                 qi,_,_,_=row(J,i,np.log(c),depth,q[i],basis(i),d["weight"][i],False)
             finally:
                 J.g[i]=g; J.w[i]=w
-            pred=J.K@((J.B[i]@c)*J.transmission(i,qi)*(1-1e-3*d["weight"][i]*(basis(i)@depth)))
+            pred=J.detector(i)@((J.B[i]@c)*J.transmission(i,qi)*(1-1e-3*d["weight"][i]*(basis(i)@depth)))
             r=(pred-J.y[i])[hold]
             chi+=float(np.sum((r*w[hold])**2)); sq+=float(r@r); count+=len(r)
         return dict(chi2_per_valid=chi/count,rms_ppm=float(np.sqrt(sq/count)*1e6),valid=count)
@@ -255,7 +255,7 @@ def main():
     a.planet_smooth=sm; a.planet_anchor=an
     Rjoint,Rp=precision(np.arange(len(q)),sm,an)
     c,depth,q,info,h,status=refine(J,c,depth,q,basis,d["weight"],Rjoint,a.iterations,tol=tol)
-    pred=np.stack([J.K@((J.B[i]@c)*J.transmission(i,q[i])*(1-1e-3*d["weight"][i]*(basis(i)@depth))) for i in range(len(q))])
+    pred=np.stack([J.detector(i)@((J.B[i]@c)*J.transmission(i,q[i])*(1-1e-3*d["weight"][i]*(basis(i)@depth))) for i in range(len(q))])
     residual=pred-J.y
     grid=np.linspace(knots[3],knots[-4],3*n)
     B=BSpline.design_matrix(grid,knots,3).toarray()
@@ -266,7 +266,7 @@ def main():
     se=np.sqrt(np.maximum(var,0)); ne=np.sqrt(np.maximum(noisevar,0))
     rest=np.linspace(J.knots[3],J.knots[-4],3*J.n)
     star=BSpline(J.knots,c,3)(rest)
-    report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=len(centers),
+    report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=centers.shape[-1],
         planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,
         stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,stellar_min=float(star.min()),stellar_max=float(star.max()),
         residual_rms_ppm=float(np.sqrt(np.mean(residual[J.g]**2))*1e6),
@@ -310,7 +310,7 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     norm=float(np.median(d["y"][oot][d["valid"][oot]]))
     if not np.isfinite(norm) or norm<=0: raise ValueError("Invalid normalization")
     J=make_joint(edges,d,cfg,master,spacing,np.arange(len(d["weight"])),norm)
-    centers=(edges[:-1]+edges[1:])/2
+    centers=(edges[..., :-1]+edges[..., 1:])/2
     knots,basis=planet_basis(J,d["vp"],d["weight"],a.planet_spacing)
     n=len(knots)-4
     D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
@@ -352,7 +352,7 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
                 qi,_,_,_=row(J,i,np.log(c),depth,q[i],basis(i),d["weight"][i],False)
             finally:
                 J.g[i]=g; J.w[i]=w
-            pred=J.K@((J.B[i]@c)*J.transmission(i,qi)*(1-1e-3*d["weight"][i]*(basis(i)@depth)))
+            pred=J.detector(i)@((J.B[i]@c)*J.transmission(i,qi)*(1-1e-3*d["weight"][i]*(basis(i)@depth)))
             r=(pred-J.y[i])[hold]
             chi+=float(np.sum((r*w[hold])**2)); sq+=float(r@r); count+=len(r)
         return dict(chi2_per_valid=chi/count,rms_ppm=float(np.sqrt(sq/count)*1e6),valid=count)
@@ -383,7 +383,7 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     a.planet_smooth=sm; a.planet_anchor=an
     Rjoint,Rp=precision(np.arange(len(q)),sm,an)
     c,depth,q,info,h,status=refine(J,c,depth,q,basis,d["weight"],Rjoint,a.iterations,tol=tol)
-    pred=np.stack([J.K@((J.B[i]@c)*J.transmission(i,q[i])*(1-1e-3*d["weight"][i]*(basis(i)@depth))) for i in range(len(q))])
+    pred=np.stack([J.detector(i)@((J.B[i]@c)*J.transmission(i,q[i])*(1-1e-3*d["weight"][i]*(basis(i)@depth))) for i in range(len(q))])
     residual=pred-J.y
     grid=np.linspace(knots[3],knots[-4],3*n)
     B=BSpline.design_matrix(grid,knots,3).toarray()
