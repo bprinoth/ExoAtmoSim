@@ -75,6 +75,9 @@ def main(argv=None):
         if len(candidates)!=1: p.error("Specify --extraction; expected exactly one candidate")
         extraction=candidates[0]
     elif not extraction.is_absolute(): extraction=root/"extractions"/extraction
+    manifest=extraction/"extraction_manifest.json"
+    if manifest.exists() and json.loads(manifest.read_text())["config"].get("fit_throughput",False):
+        raise ValueError("Throughput-profiled retrieval needs separate differential score validation")
     cfg=json.loads(a.config.read_text())
     required={"planet","stellar_radius_solar","stellar_teff_K","stellar_logg_cgs","stellar_metallicity","planet_radius_jupiter","planet_mass_jupiter","equilibrium_temperature_K","species","helium_fraction_of_bulk","pressure_min_bar","pressure_max_bar","pressure_layers","reference_pressure_bar","opacity_temperature_step_K","opacity_log_pressure_step","model_resolving_power","temperature_prior_K","log_vmr_priors","offset_sigma_ppm"}
     if set(cfg)!=required or cfg["planet"]!=a.planet: raise ValueError("Configuration keys or planet mismatch: "+str(required.symmetric_difference(cfg)))
