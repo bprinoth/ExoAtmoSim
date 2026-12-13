@@ -84,7 +84,8 @@ def projected_operator(As,Qs,rs,L,u,damping):
     def project(v): return v-Q@(QT@v)
     # The dense mean-gauge row stays in the exact operator and objective,
     # but omit it from the banded preconditioner to preserve sparsity.
-    Lpre=L[:-1] if L[-1].nnz==L.shape[1] and L.shape[1]>1 else L
+    # Dense continuum rows belong to the exact operator, not its banded metric.
+    Lpre=L[np.diff(L.indptr)<L.shape[1]//2] if L.shape[1]>8 else L
     H=(AT@A+Lpre.T@Lpre).tocsr()
     D=sparse.diags(np.sqrt(damping*np.maximum(H.diagonal(),1e-12)))
     H=H+D.T@D
@@ -127,10 +128,12 @@ def stationarity(As,Qs,rs,L,u,tol=.005):
     return ok,diag
 
 
-def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False,tol=.005):
+def optimize_profile(J,ids,c,q,lam,iterations,stage,known=False,tol=.005,extra_precision_rows=None):
     u=np.log(np.maximum(c,1e-8))
     N=int(J.g[ids].sum())
     L=penalty(J,lam,N)
+    if extra_precision_rows is not None:
+        L=sparse.vstack((L,extra_precision_rows),format="csr")
     damping=1e-3; history=[]; status="iteration_limit"; certificate={}; attempts=[]
     for j in range(iterations):
         cost,q,As,Qs,rs=profile(J,ids,u,q,L,known)
