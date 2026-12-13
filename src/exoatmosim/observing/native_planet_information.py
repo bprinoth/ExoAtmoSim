@@ -35,8 +35,8 @@ def row(J,i,u,d,q,B,w,design=True):
         return (K@(base*J.transmission(i,v))-y)*wt
     def jac(v):
         h=1e-5
-        return np.column_stack([(K@(base*(J.transmission(i,v+h*z)-J.transmission(i,v-h*z))/(2*h)))*wt for z in np.eye(2)])
-    lo=np.log([.1,.005]); hi=np.log([5.,30.])
+        return np.column_stack([(K@(base*(J.transmission(i,v+h*z)-J.transmission(i,v-h*z))/(2*h)))*wt for z in np.eye(len(v))])
+    lo,hi=J.nuisance_bounds
     ans=least_squares(residual,q,jac=jac,bounds=(lo,hi),x_scale="jac",
         ftol=1e-10,xtol=1e-10,gtol=1e-8,max_nfev=100)
     if not ans.success: raise RuntimeError(f"Atmosphere {i}: {ans.message}")
