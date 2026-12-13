@@ -324,7 +324,7 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
         (output/"warm_transfer.json").write_text(json.dumps(transfer,indent=2))
     except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
         print("Warm initialization fallback",repr(exc),flush=True)
-        c=np.ones(J.n); q=np.zeros((len(d["weight"]),2)); warm=[]
+        c=np.ones(J.n); q=np.zeros((len(d["weight"]),J.nuisance_size)); warm=[]
         for floor,lam in ((.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)):
             J.sig=np.maximum(sig,floor); J.w=np.where(J.g,1/J.sig,0)
             c,q,h=optimize_profile(J,oot,c,q,lam,80,"oot",tol=tol)
@@ -406,8 +406,11 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     np.savez_compressed(a.output/"planet_blind.npz",planet_knots=knots,planet_coefficients_ppm=depth*1000,
         planet_wavelength_nm=np.exp(grid),planet_depth_ppm=spectrum,local_sigma_ppm=se,detector_sigma_ppm=ne,
         stellar_knots=J.knots,stellar_coefficients=c,stellar_wavelength_nm=np.exp(rest),stellar_flux=star,
-        log_columns=q,residual_ppm=residual*1e6,valid=J.g,transit_weight=d["weight"],exposure_seed=d["seed"],
+        log_columns=q[:,:2],log_throughput=q[:,2] if J.fit_throughput else np.zeros(len(q)),residual_ppm=residual*1e6,valid=J.g,transit_weight=d["weight"],exposure_seed=d["seed"],
         source_exposure=d["exposure"],native_pixel_count=d["native_pixel_count"],detector_edges_nm=edges,planet_precision=Rp.toarray(),**info)
+    report["fit_throughput"]=J.fit_throughput
+    from .observational_component_plots import save_components
+    save_components(J,c,q,d,a.output,ids=np.arange(len(q)),status=status,planet=(np.exp(grid),spectrum,se),pred=pred)
     (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report),flush=True)
     import matplotlib
