@@ -31,14 +31,25 @@ class Joint:
             self._operators=None
             lo,hi=edges[0],edges[-1]
         elif edges.ndim==2 and edges.shape==(len(rv),y.shape[1]+1):
-            unique,inverse=np.unique(edges,axis=0,return_inverse=True)
-            lo,hi=float(edges.min()),float(edges.max())
+            # NaN suffix denotes absent pixels, not artificial wavelength bins.
+            counts=np.sum(np.isfinite(edges),axis=1)-1
+            if np.any(counts<2): raise ValueError("Too few native pixels")
+            present=np.arange(edges.shape[1])[None,:]<=counts[:,None]
+            if not np.array_equal(np.isfinite(edges),present): raise ValueError("Invalid edge padding")
+            if np.any(valid & (np.arange(y.shape[1])[None,:]>=counts[:,None])): raise ValueError("Padding must be masked")
+            # Sentinel used only to deduplicate rows, never for integration.
+            unique,inverse=np.unique(np.where(present,edges,0.),axis=0,return_inverse=True)
+            lo,hi=float(np.nanmin(edges)),float(np.nanmax(edges))
             sig=1/(R*np.sqrt(8*np.log(2)))
             xlo,xhi=np.log(lo)-9*sig,np.log(hi)+9*sig
             n=int(np.ceil((xhi-xlo)*R*os))+1
             if n>2_000_000: raise ValueError("Split detector segment")
             self.x=np.linspace(xlo,xhi,n)
-            self._operators=[detector_response(e,R,os,model_grid=self.x)[1] for e in unique]
+            self._operators=[]
+            for e in unique:
+                native=e[e!=0.]
+                K=detector_response(native,R,os,model_grid=self.x)[1]
+                self._operators.append(sparse.vstack((K,sparse.csr_matrix((y.shape[1]-K.shape[0],n))),format="csr"))
             self._operator_index=inverse
             self.K=None
         else: raise ValueError("Invalid native edge array")
