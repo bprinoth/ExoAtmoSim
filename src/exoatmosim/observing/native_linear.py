@@ -11,7 +11,7 @@ from scipy.interpolate import BSpline
 from .native_pixel_forward import C
 
 
-def detector_response(edges,resolution,oversampling=80):
+def detector_response(edges,resolution,oversampling=80, *, model_grid=None):
     e=np.asarray(edges,float)
     if e.ndim!=1 or len(e)<2 or not np.isfinite(e).all() or np.any(e<=0) or np.any(np.diff(e)<=0):
         raise ValueError("Invalid edges")
@@ -22,7 +22,9 @@ def detector_response(edges,resolution,oversampling=80):
     lo=le[0]-9*sig; hi=le[-1]+9*sig
     n=int(np.ceil((hi-lo)*resolution*oversampling))+1
     if n>2_000_000: raise ValueError("Split detector segment")
-    x=np.linspace(lo,hi,n); dx=x[1]-x[0]
+    x=np.linspace(lo,hi,n) if model_grid is None else np.asarray(model_grid,float)
+    if x.ndim!=1 or len(x)<2 or x[0]>lo+1e-14 or x[-1]<hi-1e-14: raise ValueError('Model grid does not cover detector')
+    dx=x[1]-x[0]
     # Integrate the Gaussian in log lambda with the linear-lambda Jacobian.
     # exp(x+sig^2/2) is the exponential tilting factor of the normal.
     rows=[]; cols=[]; vals=[]
