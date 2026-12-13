@@ -18,7 +18,7 @@ def local(J,i,u,q,fit=True):
     g=J.g[i]
     w=J.w[i,g]
     y=J.y[i,g]
-    K=J.K[g]
+    K=J.detector(i)[g]
     def residual(v):
         return (K@(star*J.transmission(i,v))-y)*w
     def jac(v):
