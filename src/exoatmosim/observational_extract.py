@@ -186,7 +186,9 @@ def select(edges,d,cfg,master,out):
             finally: J.sig=sig; J.w=weights
             rows.append(rec); print(json.dumps(rec),flush=True)
         del J
-    if best is None: raise RuntimeError("No certified stellar candidate")
+    if best is None:
+        (out/"selection_failed.json").write_text(json.dumps(dict(candidates=rows,train_ids=train.tolist(),validation_ids=val.tolist(),test_ids=test.tolist()),indent=2))
+        raise RuntimeError("No certified stellar candidate")
     _,spacing,lam,c,q,k=best
     J=make_joint(edges,d,cfg,master,spacing,oot,norm)
     v,_=heldout(J,test,c,q,score)
