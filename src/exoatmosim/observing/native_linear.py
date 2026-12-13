@@ -24,6 +24,10 @@ def detector_response(edges,resolution,oversampling=80, *, model_grid=None):
     if n>2_000_000: raise ValueError("Split detector segment")
     x=np.linspace(lo,hi,n) if model_grid is None else np.asarray(model_grid,float)
     if x.ndim!=1 or len(x)<2 or x[0]>lo+1e-14 or x[-1]<hi-1e-14: raise ValueError('Model grid does not cover detector')
+    # The column dimension belongs to the actual model grid, not the
+    # detector-local grid length calculated above.
+    n=len(x)
+    if n>2_000_000: raise ValueError("Split detector segment")
     dx=x[1]-x[0]
     # Integrate the Gaussian in log lambda with the linear-lambda Jacobian.
     # exp(x+sig^2/2) is the exponential tilting factor of the normal.
