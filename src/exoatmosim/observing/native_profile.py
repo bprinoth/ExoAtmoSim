@@ -26,7 +26,7 @@ def local(J,i,u,q,fit=True):
         cols=[]
         for k in range(len(v)):
             z=np.zeros(len(v)); z[k]=h
-            t=(J.transmission(i,v+z)-J.transmission(i,v-z))/(2*h)
+            t=J.transmission(i,v) if k==2 else (J.transmission(i,v+z)-J.transmission(i,v-z))/(2*h)
             cols.append((K@(star*t))*w)
         return np.column_stack(cols)
     if fit:
@@ -34,6 +34,8 @@ def local(J,i,u,q,fit=True):
              x_scale="jac",ftol=1e-10,xtol=1e-10,gtol=1e-8,max_nfev=100)
         if not ans.success: raise RuntimeError(f"Exposure {i} nuisance fit: {ans.message}")
         q=ans.x
+        if J.fit_throughput and min(q[2]-J.nuisance_bounds[0][2],J.nuisance_bounds[1][2]-q[2])<1e-7:
+            raise RuntimeError("Scalar throughput at numerical bound")
     r=residual(q)
     A=(K@J.B[i].multiply(J.transmission(i,q)[:,None]).tocsr()).multiply(c[None,:]).multiply(w[:,None]).tocsr()
     if fit:
@@ -50,8 +52,14 @@ def local(J,i,u,q,fit=True):
 
 
 def penalty(J,lam,N):
-    return sparse.vstack((np.sqrt(N*lam/(J.n-2))*J.D,
+    L=sparse.vstack((np.sqrt(N*lam/(J.n-2))*J.D,
         sparse.eye(J.n)*np.sqrt(N*1e-10/J.n)),format="csr")
+    if J.fit_throughput:
+        # Exact stellar scale gauge: mean(log c)=0 is reachable by
+        # rescaling all throughputs, without changing any detector flux.
+        # Explicit gauge curvature avoids a near-singular stellar Schur block.
+        L=sparse.vstack((L,sparse.csr_matrix(np.full((1,J.n),np.sqrt(N)/J.n))),format="csr")
+    return L
 
 
 def profile(J,ids,u,q,L,known=False,design=True):
@@ -74,7 +82,10 @@ def projected_operator(As,Qs,rs,L,u,damping):
     A=sparse.vstack(As,format="csr"); AT=A.T.tocsr()
     Q=sparse.block_diag(Qs,format="csr"); QT=Q.T.tocsr()
     def project(v): return v-Q@(QT@v)
-    H=(AT@A+L.T@L).tocsr()
+    # The dense mean-gauge row stays in the exact operator and objective,
+    # but omit it from the banded preconditioner to preserve sparsity.
+    Lpre=L[:-1] if L[-1].nnz==L.shape[1] and L.shape[1]>1 else L
+    H=(AT@A+Lpre.T@Lpre).tocsr()
     D=sparse.diags(np.sqrt(damping*np.maximum(H.diagonal(),1e-12)))
     H=H+D.T@D
     coo=H.tocoo()
