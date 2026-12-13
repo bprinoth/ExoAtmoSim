@@ -25,7 +25,23 @@ from .observing.conditions import read_observing_conditions
 class Joint:
     def __init__(self,edges,R,rv,y,sigma,valid,airmass,master,spacing,os,floor):
         self.edges=edges; self.R=R; self.rv=rv; self.am=airmass
-        self.x,self.K=detector_response(edges,R,os)
+        edges=np.asarray(edges,float)
+        if edges.ndim==1:
+            self.x,self.K=detector_response(edges,R,os)
+            self._operators=None
+            lo,hi=edges[0],edges[-1]
+        elif edges.ndim==2 and edges.shape==(len(rv),y.shape[1]+1):
+            unique,inverse=np.unique(edges,axis=0,return_inverse=True)
+            lo,hi=float(edges.min()),float(edges.max())
+            sig=1/(R*np.sqrt(8*np.log(2)))
+            xlo,xhi=np.log(lo)-9*sig,np.log(hi)+9*sig
+            n=int(np.ceil((xhi-xlo)*R*os))+1
+            if n>2_000_000: raise ValueError("Split detector segment")
+            self.x=np.linspace(xlo,xhi,n)
+            self._operators=[detector_response(e,R,os,model_grid=self.x)[1] for e in unique]
+            self._operator_index=inverse
+            self.K=None
+        else: raise ValueError("Invalid native edge array")
         self.knots=stellar_knots(self.x,rv,spacing)
         self.n=len(self.knots)-4
         self.D=sparse.diags([np.ones(self.n-2),-2*np.ones(self.n-2),np.ones(self.n-2)],[0,1,2],shape=(self.n-2,self.n),format="csr")
@@ -37,11 +53,14 @@ class Joint:
         self.floor_count=int(np.sum(valid&(sigma/self.norm<floor)))
         self.w=np.zeros_like(y)
         self.w[valid]=1/self.sig[valid]
-        w,d,t,self.ref,_,_=load_master(master,edges[0]-.5,edges[-1]+.5)
+        w,d,t,self.ref,_,_=load_master(master,lo-.5,hi+.5)
         self.lw=np.log(w); self.d=d; self.t=t
         # Same PCHIP of combined optical depth as the simulator; do not
         # interpolate dry/wet separately and then sum.
         self.B=[sparse.csr_matrix(BSpline.design_matrix(self.x-np.log1p(v/C),self.knots,3,extrapolate=False)) for v in rv]
+
+    def detector(self,i):
+        return self.K if self._operators is None else self._operators[self._operator_index[i]]
 
     def tau(self,i,q,x=None):
         dry,wet=np.exp(q)
@@ -54,14 +73,14 @@ class Joint:
         return np.exp(-self.tau(i,q))
 
     def predict(self,i,c,q):
-        return self.K@((self.B[i]@c)*self.transmission(i,q))
+        return self.detector(i)@((self.B[i]@c)*self.transmission(i,q))
 
     def linear(self,ids,q,lam):
         n=self.n; H=sparse.csr_matrix((n,n)); rhs=np.zeros(n)
         N=int(self.g[ids].sum())
         if not N: raise ValueError("No valid training samples")
         for i in ids:
-            A=self.K@self.B[i].multiply(self.transmission(i,q[i])[:,None]).tocsr()
+            A=self.detector(i)@self.B[i].multiply(self.transmission(i,q[i])[:,None]).tocsr()
             Aw=A.multiply(self.w[i,:,None]).tocsr()
             H=H+Aw.T@Aw; rhs+=Aw.T@(self.y[i]*self.w[i])
         M=H/N+lam*(self.D.T@self.D)/(n-2)+sparse.eye(n)*1e-10
@@ -73,7 +92,7 @@ class Joint:
         star=self.B[i]@c
         w=self.w[i] if mask is None else self.w[i]*mask
         def residual(v):
-            return (self.K@(star*self.transmission(i,v))-self.y[i])*w
+            return (self.detector(i)@(star*self.transmission(i,v))-self.y[i])*w
         result=least_squares(residual,q,bounds=(np.log([.1,.005]),np.log([5.,30.])),
             max_nfev=25,ftol=1e-9,xtol=1e-9,gtol=1e-9)
         if not np.isfinite(result.x).all(): raise ValueError('Invalid atmospheric solution')
