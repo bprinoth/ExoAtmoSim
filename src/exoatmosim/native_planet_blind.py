@@ -331,6 +331,8 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
             warm+=h
     J.sig=sig; J.w=weights
     (output/"oot_history.json").write_text(json.dumps(warm,indent=2))
+    from .observational_component_plots import save_components
+    save_components(J,c,q,d,a.output/"oot_components",ids=oot,status=warm[-1]["status"])
     if warm[-1]["status"]!="stationarity_verified": raise RuntimeError("OOT fit not certified")
     train=list(oot); val=[]; test=[]
     for seed in sorted(a.seeds):
@@ -369,6 +371,12 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
         np.savez_compressed(a.output/f"start_{sm}_{an}.npz",planet_coefficients_ppm=di0*1000,log_columns=qi0)
         ci,di,qi,_,h,status=refine(J,c.copy(),di0,qi0,basis,d["weight"],Rjoint,a.iterations,tol=tol,ids=train)
         np.savez_compressed(a.output/f"terminal_{sm}_{an}.npz",stellar_coefficients=ci,planet_coefficients_ppm=di*1000,log_columns=qi)
+        trial_grid=np.linspace(knots[3],knots[-4],3*n)
+        trial_B=BSpline.design_matrix(trial_grid,knots,3)
+        trial_p=np.asarray(trial_B@di)*1000
+        if J.fit_throughput: trial_p-=trial_p.mean()
+        trial_pred=np.stack([J.detector(i)@((J.B[i]@ci)*J.transmission(i,qi[i])*(1-1e-3*d["weight"][i]*(basis(i)@di))) for i in train])
+        save_components(J,ci,qi,d,a.output/f"candidate_{sm}_{an}",ids=train,status=status,planet=(np.exp(trial_grid),trial_p,None),pred=trial_pred)
         v=score(val,ci,di,qi)
         rec=dict(smooth=sm,anchor=an,validation=v,status=status,history=h,start_history=start_history)
         trials.append(rec)
@@ -392,6 +400,14 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     noisevar=np.einsum("ij,jk,ik->i",B,info["detector_noise_covariance"],B)*1e6
     eigen=np.linalg.eigvalsh(info["information"])
     se=np.sqrt(np.maximum(var,0)); ne=np.sqrt(np.maximum(noisevar,0))
+    display=spectrum; display_se=se; display_ne=ne
+    if J.fit_throughput:
+        # Linear mean removal on the full displayed rest grid, display only.
+        # Transform the FULL covariance, not just its diagonal.
+        Bc=B-B.mean(axis=0)
+        display=Bc@depth*1000
+        display_se=np.sqrt(np.maximum(np.einsum("ij,jk,ik->i",Bc,info["covariance"],Bc),0))*1000
+        display_ne=np.sqrt(np.maximum(np.einsum("ij,jk,ik->i",Bc,info["detector_noise_covariance"],Bc),0))*1000
     rest=np.linspace(J.knots[3],J.knots[-4],3*J.n)
     star=BSpline(J.knots,c,3)(rest)
     report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=centers.shape[-1],native_pixels_by_night={str(night):int(d['native_pixel_count'][d['seed']==night][0]) for night in a.seeds},
@@ -407,10 +423,12 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
         planet_wavelength_nm=np.exp(grid),planet_depth_ppm=spectrum,local_sigma_ppm=se,detector_sigma_ppm=ne,
         stellar_knots=J.knots,stellar_coefficients=c,stellar_wavelength_nm=np.exp(rest),stellar_flux=star,
         log_columns=q[:,:2],log_throughput=q[:,2] if J.fit_throughput else np.zeros(len(q)),residual_ppm=residual*1e6,valid=J.g,transit_weight=d["weight"],exposure_seed=d["seed"],
+        display_depth_ppm=display,display_local_sigma_ppm=display_se,display_detector_sigma_ppm=display_ne,
+        display_reference="mean over full rest grid" if J.fit_throughput else "absolute fitted coordinate",
         source_exposure=d["exposure"],native_pixel_count=d["native_pixel_count"],detector_edges_nm=edges,planet_precision=Rp.toarray(),**info)
     report["fit_throughput"]=J.fit_throughput
     from .observational_component_plots import save_components
-    save_components(J,c,q,d,a.output,ids=np.arange(len(q)),status=status,planet=(np.exp(grid),spectrum,se),pred=pred)
+    save_components(J,c,q,d,a.output,ids=np.arange(len(q)),status=status,planet=(np.exp(grid),display,display_se),pred=pred)
     (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report),flush=True)
     import matplotlib
@@ -418,16 +436,19 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(3,1,figsize=(12,9),layout="constrained")
     ax[0].plot(np.exp(rest),star); ax[0].set_ylabel("Stellar flux")
-    ax[1].plot(np.exp(grid),spectrum); ax[1].fill_between(np.exp(grid),spectrum-se,spectrum+se,alpha=.2)
-    ax[1].axhline(0,color="k",lw=.6); ax[1].set_ylabel("Planet depth [ppm]")
-    ax[2].plot(np.exp(grid),se,label="Local curvature"); ax[2].plot(np.exp(grid),ne,label="Detector noise")
+    ax[1].plot(np.exp(grid),display); ax[1].fill_between(np.exp(grid),display-display_se,display+display_se,alpha=.2)
+    ax[1].axhline(0,color="k",lw=.6); ax[1].set_ylabel("Mean-relative depth [ppm]" if J.fit_throughput else "Planet depth [ppm]")
+    ax[2].plot(np.exp(grid),display_se,label="Local curvature"); ax[2].plot(np.exp(grid),display_ne,label="Detector noise")
     ax[2].legend(); ax[2].set(xlabel="Planet rest vacuum nm",ylabel="Uncertainty [ppm]")
     fig.savefig(a.output/"planet_blind.png",dpi=150)
     plt.close(fig)
     if status=="stationarity_verified":
-        from .native_spectral_quality import export_quality
-        with np.load(a.output/"planet_blind.npz",allow_pickle=False) as saved:
-            export_quality(saved,a.output)
+        if J.fit_throughput:
+            (a.output/"spectral_quality.json").write_text(json.dumps(dict(status="not_applicable",reason="Broadband response QC is not valid for free throughput. Differential line-support QC not yet calibrated; display includes all wavelengths."),indent=2))
+        else:
+            from .native_spectral_quality import export_quality
+            with np.load(a.output/"planet_blind.npz",allow_pickle=False) as saved:
+                export_quality(saved,a.output)
 
     if status!="stationarity_verified": raise RuntimeError("Uncertified joint fit")
     z=np.where(J.g,residual*J.w,np.nan)
