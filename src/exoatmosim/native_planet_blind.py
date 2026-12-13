@@ -394,7 +394,7 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     se=np.sqrt(np.maximum(var,0)); ne=np.sqrt(np.maximum(noisevar,0))
     rest=np.linspace(J.knots[3],J.knots[-4],3*J.n)
     star=BSpline(J.knots,c,3)(rest)
-    report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=len(centers),
+    report=dict(variant=variant,status=status,tolerance=tol,history=h,exposures=len(q),pixels=centers.shape[-1],native_pixels_by_night={str(night):int(d['native_pixel_count'][d['seed']==night][0]) for night in a.seeds},
         planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,
         stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,stellar_min=float(star.min()),stellar_max=float(star.max()),
         residual_rms_ppm=float(np.sqrt(np.mean(residual[J.g]**2))*1e6),
@@ -407,7 +407,7 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
         planet_wavelength_nm=np.exp(grid),planet_depth_ppm=spectrum,local_sigma_ppm=se,detector_sigma_ppm=ne,
         stellar_knots=J.knots,stellar_coefficients=c,stellar_wavelength_nm=np.exp(rest),stellar_flux=star,
         log_columns=q,residual_ppm=residual*1e6,valid=J.g,transit_weight=d["weight"],exposure_seed=d["seed"],
-        source_exposure=d["exposure"],planet_precision=Rp.toarray(),**info)
+        source_exposure=d["exposure"],native_pixel_count=d["native_pixel_count"],detector_edges_nm=edges,planet_precision=Rp.toarray(),**info)
     (a.output/"summary.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report),flush=True)
     import matplotlib
