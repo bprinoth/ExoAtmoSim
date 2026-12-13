@@ -200,10 +200,22 @@ def main(argv=None):
     p.add_argument("--config",type=Path,required=True); p.add_argument("--master",type=Path,required=True); p.add_argument("--output",type=Path,required=True)
     p.add_argument("--workers",type=int,default=4); p.add_argument("--resume",action="store_true"); p.add_argument("--dry-run",action="store_true")
     p.add_argument("--transit-times",type=Path,help="Explicit per-observation transit epochs (JSON); legacy synthetic UTC is opt-in only")
+    p.add_argument("--segments",type=int,nargs="+",help="Explicit detector segment indices; default all 21")
+    p.add_argument("--obs-times-convention",choices=["midpoint_utc_berv_add_kms"],help="Only after confirming obs_times provenance")
+    p.add_argument("--wavelength-frame",choices=["topocentric"])
+    p.add_argument("--wavelength-medium",choices=["air","vacuum"])
+    p.add_argument("--wavelength-unit",choices=["nm"])
     a=p.parse_args(argv)
+    segments=sorted(set(a.segments)) if a.segments is not None else list(range(21))
+    if any(k not in range(21) for k in segments): p.error("Segment indices must be 0 through 20")
     if a.orbit!="fixed": p.error("Only fixed orbit implemented")
     if a.workers<1: p.error("Invalid workers")
     cfg=json.loads(a.config.read_text()) if a.config.suffix.lower()==".json" else system_config(a.config,a.planet)
+    for key in ("obs_times_convention","wavelength_frame","wavelength_medium","wavelength_unit"):
+        value=getattr(a,key)
+        if value is not None:
+            if key in cfg and cfg[key]!=value: raise ValueError(f"Conflicting {key}")
+            cfg[key]=value
     if cfg["planet"]!=a.planet: raise ValueError("Planet mismatch")
     if cfg["time_convention"]!="midpoint_jd_utc" or cfg["berv_convention"]!="add_to_observed": raise ValueError("Unsupported time or BERV convention")
     if cfg["stellar_penalties"]!=sorted(set(cfg["stellar_penalties"]),reverse=True) or min(cfg["stellar_penalties"])<=0: raise ValueError("Invalid penalty grid")
@@ -222,18 +234,19 @@ def main(argv=None):
     out=(a.output if a.output.is_absolute() else root/"extractions"/a.output).resolve()
     files={}
     for r in roots:
-        for n in ["observing_conditions.ecsv" if (r/"observing_conditions.ecsv").is_file() else "obs_times"]+[f"{s}_{k}.fits" for k in range(21) for s in ("order","sigma","wave")]:
+        for n in ["observing_conditions.ecsv" if (r/"observing_conditions.ecsv").is_file() else "obs_times"]+[f"{s}_{k}.fits" for k in segments for s in ("order","sigma","wave")]:
             files[str(r/n)]=sha(r/n)
     files[str(a.config.resolve())]=sha(a.config)
     if a.transit_times is not None: files[str(a.transit_times.resolve())]=sha(a.transit_times)
     plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
+    if segments!=list(range(21)): plan["segments"]=segments
     diagnostics=[]
     for r in roots:
         t,am,vs,vp,w=metadata(r,cfg)
         inside=w>0
         diagnostics.append(dict(path=str(r),exposures=len(t),oot=int((~inside).sum()),in_transit=int(inside.sum()),jd_utc_range=[float(t.min()),float(t.max())],planet_observer_rv_range_kms=[float(vp[inside].min()),float(vp[inside].max())] if inside.any() else None,weight_sum=float(w.sum())))
     plan["geometry_diagnostics"]=diagnostics
-    for k in range(21):
+    for k in segments:
         _,d=load(roots,cfg,k)
         if not np.any(d["weight"]>0): raise ValueError("No in-transit data")
         for night in range(len(roots)):
@@ -258,14 +271,14 @@ def main(argv=None):
             subprocess.run([sys.executable,"-u","-m","exoatmosim.observational_extract","--worker",str(manifest),str(k)],stdout=log,stderr=subprocess.STDOUT,check=True)
         return json.loads((out/f"segment_{k:02d}"/"certificate.json").read_text())
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futures={pool.submit(run,k):k for k in range(21)}
+        futures={pool.submit(run,k):k for k in segments}
         for f in as_completed(futures):
             k=futures[f]
             try: rec=f.result()
             except Exception as exc: rec=dict(segment=k,status="failed",error=str(exc))
             rows[k]=rec; tmp=out/"segments.tmp"; tmp.write_text(json.dumps([rows[i] for i in sorted(rows)],indent=2)); tmp.replace(out/"segments.json")
             print(json.dumps(rec),flush=True)
-    overview(out,[rows[i] for i in sorted(rows)])
+    if segments==list(range(21)): overview(out,[rows[i] for i in sorted(rows)])
     if any(r["status"]!="certified" for r in rows.values()): raise RuntimeError("Incomplete extraction; inspect logs")
     lock.close()
 
