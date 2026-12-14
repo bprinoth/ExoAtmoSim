@@ -5,7 +5,7 @@ import numpy as np
 from scipy.interpolate import BSpline
 from scipy.sparse.linalg import lsqr
 
-def initialize(J,d,oot,root,spacing,penalty):
+def initialize(J,d,oot,root,spacing,penalty,bounded=False):
     report=json.loads((root/"selection.json").read_text())
     if (report["selected_spacing_kms"],report["selected_penalty"])!=(spacing,penalty):
         raise ValueError("Selected hyperparameters mismatch")
@@ -31,8 +31,24 @@ def initialize(J,d,oot,root,spacing,penalty):
         fit=lsqr(B,y,atol=1e-12,btol=1e-12,iter_lim=10*J.n)
         if fit[1] not in (1,2,4,5): raise RuntimeError("Warm spline transfer failed")
         c=fit[0]; rms=float(np.sqrt(np.mean((B@c-y)**2))); method="spline reprojection"
-    if not np.isfinite(c).all() or c.min()<=1e-4 or c.max()>=20: raise ValueError("Warm coefficients outside original bounds")
+    # For scalar throughput, changing normalization can be absorbed exactly
+    # by throughput rather than scaling the stellar coefficients.
+    transfer_shift=0.; constrained=False
+    if bounded and J.fit_throughput:
+        transfer_shift=float(np.log(ratio))
+        if np.array_equal(k,J.knots): c=c0.copy(); rms=0.
+        else:
+            from scipy.optimize import lsq_linear
+            fit=lsq_linear(B,y/ratio,bounds=(1e-4,20.),tol=1e-12,lsmr_tol=1e-12,max_iter=200)
+            if not fit.success: raise RuntimeError("Bounded warm spline transfer failed")
+            c=fit.x; rms=float(np.sqrt(np.mean((B@c-y/ratio)**2))); constrained=True
+        method="throughput normalization transfer; "+method
+    if not np.isfinite(c).all() or c.min()<1e-4 or c.max()>20 or (not bounded and (c.min()<=1e-4 or c.max()>=20)): raise ValueError("Warm coefficients outside original bounds")
     q=np.zeros((len(d["seed"]),J.nuisance_size))
     train=np.asarray(report["train_ids"],int)
     q[oot[train]]=q0[train]
-    return c,q,dict(method=method,normalization_ratio=ratio,transfer_rms_normalized_flux=rms,training_exposures=len(train),minimum_coefficient=float(c.min()),maximum_coefficient=float(c.max()),source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),source=str(root))
+    if bounded and J.fit_throughput:
+        q[:,2]+=transfer_shift
+        lo,hi=J.nuisance_bounds
+        if np.any(q<lo) or np.any(q>hi): raise ValueError('Transferred nuisance outside bounds')
+    return c,q,dict(method=method,throughput_log_shift=transfer_shift,bounded_reprojection=constrained,normalization_ratio=ratio,transfer_rms_normalized_flux=rms,training_exposures=len(train),minimum_coefficient=float(c.min()),maximum_coefficient=float(c.max()),source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),source=str(root))
