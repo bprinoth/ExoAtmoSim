@@ -29,7 +29,7 @@ CAL_LO=np.array([-3.,-2.,np.log(.7)])
 CAL_HI=np.array([3.,2.,np.log(1.3)])
 
 class Screen:
-    def __init__(self,edges,d,knots,c,norm,spec,master,os):
+    def __init__(self,edges,d,knots,c,norm,spec,master,os,*,load_library=True):
         self.edges=np.broadcast_to(edges,(len(d["seed"]),edges.shape[-1])) if edges.ndim==1 else edges
         self.d=d; self.norm=norm; self.R0=float(spec["R"]); self.degree=int(spec["degree"]); self.os=float(os)
         if any(spec["shifts"]) or spec["tell_shift"]!=0: raise ValueError("Screen expects nominal REAL01c coordinates")
@@ -48,9 +48,10 @@ class Screen:
         self.x=np.linspace(lo,hi,int(np.ceil((hi-lo)*1.3*self.R0*self.os))+1)
         self.dx=self.x[1]-self.x[0]
         self.star=BSpline(knots,c,3,extrapolate=False); self.knots=knots; self.c=c
-        w,dr,we,_,_,_=load_master(master,np.exp(lo)-.5,np.exp(hi)+.5)
-        self.lw=np.log(w); self.dry=dr; self.wet=we
-        if self.lw[0]>lo or self.lw[-1]<hi: raise ValueError("Insufficient optical-depth coverage")
+        if load_library:
+            w,dr,we,_,_,_=load_master(master,np.exp(lo)-.5,np.exp(hi)+.5)
+            self.lw=np.log(w); self.dry=dr; self.wet=we
+            if self.lw[0]>lo or self.lw[-1]<hi: raise ValueError("Insufficient optical-depth coverage")
         self.poly=self.polynomial(self.x)
         self.padding_fraction=float(np.mean([np.mean((self.x-np.log1p(v/C)<knots[3])|(self.x-np.log1p(v/C)>knots[-4])) for v in d["rv"]]))
     def polynomial(self,x):
