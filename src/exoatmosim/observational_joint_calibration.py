@@ -12,6 +12,8 @@ from scipy import sparse
 from scipy.interpolate import BSpline,PchipInterpolator
 from scipy.optimize import least_squares,lsq_linear
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import fftconvolve
+from scipy.interpolate import CubicSpline
 from .observational_calibration_screen import Screen,CAL_LO,CAL_HI,SQ
 from .observational_extract import load,sha
 from .observational_oot_diagnostics import atomic_json
@@ -83,19 +85,80 @@ class Model(Screen):
             a=unpack(v); r=(self.prediction(i,z,a,S,mults)[good]-y)*w
             if self.mode=="empirical": r=np.r_[r,a[0]] # proper unit-sigma log-column prior
             return r
-        steps=np.full(len(q),1e-4); steps[self.nq:self.nq+2]=.002
         def jac(v):
+            a=unpack(v)
+            _,dr,we,_,f=self.terms(i,z,a,S,mults); p=S*f
+            e=self.native(i,a[self.nq:]); R=self.R0*np.exp(a[-1])
             cols=[]
-            for j,h in enumerate(steps[free]):
-                a=v.copy(); b=v.copy(); a[j]=min(v[j]+h,hi[j]); b[j]=max(v[j]-h,lo[j])
-                cols.append((residual(a)-residual(b))/(a[j]-b[j]))
+            # Exact linear response to throughput and empirical column.
+            # Physical PCHIP column derivatives use a fourth-order stencil
+            # in intrinsic flux, before integration (no pixel subtraction).
+            for j in free:
+                if j<2:
+                    if self.mode=="empirical": dp=-p*dr
+                    else:
+                        h=1e-3
+                        def flux(offset):
+                            b=a.copy(); b[j]+=offset
+                            return S*self.terms(i,z,b,S,mults)[-1]
+                        dp=(flux(-2*h)-8*flux(-h)+8*flux(h)-flux(2*h))/(12*h)
+                    col=self.integrate(dp,e,R)
+                elif j<self.nq:
+                    col=self.integrate(p*self.poly[j-2],e,R)
+                elif j<self.nq+2:
+                    # Leibniz derivative of the same cubic antiderivative
+                    # used by Screen.integrate, including pixel-width change.
+                    sig=1/(R*SQ); radius=int(np.ceil(9*sig/self.dx))
+                    uu=np.arange(-radius,radius+1)*self.dx/sig
+                    kernel=np.exp(-.5*uu*uu); kernel/=kernel.sum()
+                    smooth=fftconvolve(p,kernel,mode="same")
+                    le=np.log(e); ee=np.exp(le-self.mid)
+                    spl=CubicSpline(self.x,smooth*np.exp(self.x-self.mid))
+                    anti=spl.antiderivative()
+                    pred=np.diff(anti(le))/np.diff(ee)
+                    nominal=np.log(self.edges[i,:n+1])
+                    velocity=np.ones_like(le) if j==self.nq else (nominal-self.mid)/self.half
+                    dle=velocity/C
+                    col=(np.diff(spl(le)*dle)-pred*np.diff(ee*dle))/np.diff(ee)
+                else:
+                    # Gaussian kernel derivative with respect to log R.
+                    sig=1/(R*SQ); radius=int(np.ceil(9*sig/self.dx))
+                    uu=np.arange(-radius,radius+1)*self.dx/sig
+                    kernel=np.exp(-.5*uu*uu); kernel/=kernel.sum()
+                    dk=kernel*(np.sum(kernel*uu**2)-uu**2)
+                    smooth=fftconvolve(p,dk,mode="same")
+                    anti=CubicSpline(self.x,smooth*np.exp(self.x-self.mid)).antiderivative()
+                    le=np.log(e)
+                    col=np.diff(anti(le))/np.diff(np.exp(le-self.mid))
+                col=col[good]*w
+                if self.mode=="empirical": col=np.r_[col,float(j==0)]
+                cols.append(col)
             return np.column_stack(cols)
         ans=least_squares(residual,np.clip(fixed[free],lo,hi),jac=jac,bounds=(lo,hi),x_scale="jac",
             ftol=1e-12,xtol=1e-12,gtol=1e-9,max_nfev=150)
-        v=ans.x; q=unpack(v); r=ans.fun; V=ans.jac
+        v=ans.x.copy()
+        # Polish the small bounded nuisance problem in scaled coordinates.
+        # Acceptance uses the actual nonlinear objective, not the quadratic.
+        for polish in range(25):
+            r=residual(v); V=jac(v)
+            scale=np.maximum(np.linalg.norm(V,axis=0),1e-12)
+            W=V/scale; grad=W.T@r
+            lower=(lo-v)*scale; upper=(hi-v)*scale
+            err=kkt(v,grad,lo,hi)
+            if err<=1e-4: break
+            step,_,_=dense_box(W.T@W,grad,lower,upper)
+            accepted=False
+            for alpha in 2.**-np.arange(20):
+                trial=np.clip(v+alpha*step/scale,lo,hi)
+                rt=residual(trial)
+                if rt@rt<r@r:
+                    v=trial; accepted=True; break
+            if not accepted: break
+        q=unpack(v); r=residual(v); V=jac(v)
         scale=np.maximum(np.linalg.norm(V,axis=0),1e-12)
         err=kkt(v,(V.T@r)/scale,lo,hi)
-        if not ans.success or err>1e-4: raise RuntimeError(f"Exposure {i} nuisance fit uncertified: {err:g}; {ans.message}")
+        if not np.isfinite(err) or err>1e-4:
+            raise RuntimeError(f"Exposure {i} nuisance fit uncertified after polish: {err:g}; {ans.message}; gradient={(V.T@r/scale).tolist()}; parameters={q.tolist()}")
         if not design: return q,r,None,None
         S,dr,we,a,f=self.terms(i,z,q,S,mults); p=S*f
         e=self.native(i,q[self.nq:]); R=self.R0*np.exp(q[-1])
@@ -367,7 +430,7 @@ def main(argv=None):
     if min(spacing,lam)<=0: raise ValueError("Invalid stellar settings")
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=2,source=str(source),source_summary_sha256=sha(source/"summary.json"),manifest_sha256=sha(manifest),fit_sha256=sha(state),
+    meta=dict(version=3,source=str(source),source_summary_sha256=sha(source/"summary.json"),manifest_sha256=sha(manifest),fit_sha256=sha(state),
         models=a.models,iterations=a.iterations,stellar_spacing=spacing,stellar_penalty=lam,telluric_spacing=a.telluric_spacing,hybrid_sigma=a.hybrid_sigma,
         empirical_penalty=a.empirical_penalty,anchor=spec["anchor"],train=train.tolist(),validation=val.tolist(),reserved_test=test.tolist(),
         calibration_bounds=[CAL_LO.tolist(),CAL_HI.tolist()],limitations="Same OOT partition; reused validation, no planet. Empirical single component, independent flat spectral initialization. Hybrid multiplicative wet/dry corrections cannot add absent lines. Gaussian LSF and calibration priors/bounds are exploratory. Stellar support uses nominal geometric coverage, not fitted flux. Fixed regularization grid per run.")
