@@ -21,6 +21,7 @@ from .observing.native_linear import stellar_knots,detector_response
 from .observing.native_predictive import partitions
 from .observing.native_pixel_forward import C
 from .observational_telluric_performance import dense_box,kkt
+from .observing.native_stable_integral import pixel_average,edge_derivative
 
 def second(n):
     return sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n),format="csr")
@@ -62,10 +63,27 @@ class Model(Screen):
         a=np.exp(q[2:self.nq]@self.poly)
         f=a*np.exp(-dry-wet)
         return S,dry,wet,a,f
+    def centered_edges(self,i,cal):
+        nominal=self.edges[i]; nominal=nominal[np.isfinite(nominal)]
+        x=np.log(nominal)-self.mid
+        return x+(cal[0]+cal[1]*x/self.half)/C
+    def flux_spline(self,f,R,derivative=False):
+        sig=1/(R*SQ); radius=int(np.ceil(9*sig/self.dx))
+        u=np.arange(-radius,radius+1)*self.dx/sig
+        kernel=np.exp(-.5*u*u); kernel/=kernel.sum()
+        if derivative: kernel=kernel*(np.sum(kernel*u*u)-u*u)
+        smooth=fftconvolve(f,kernel,mode="same")
+        x=self.x-self.mid
+        return CubicSpline(x,smooth*np.exp(x))
+    def stable_integrate(self,f,le,R):
+        sig=1/(R*SQ)
+        if le[0]-9*sig<self.x[0]-self.mid or le[-1]+9*sig>self.x[-1]-self.mid:
+            raise ValueError("Insufficient convolution padding")
+        return pixel_average(self.flux_spline(f,R),le)
     def prediction(self,i,z,q,S=None,mults=None):
         S,dr,we,a,f=self.terms(i,z,q,S,mults)
-        e=self.native(i,q[self.nq:]); R=self.R0*np.exp(q[-1])
-        return self.integrate(S*f,e,R)
+        le=self.centered_edges(i,q[self.nq:]); R=self.R0*np.exp(q[-1])
+        return self.stable_integrate(S*f,le,R)
     def row(self,i,z,q,variable=True,mask=None,design=True):
         n=int(np.isfinite(self.edges[i]).sum()-1)
         good=self.g[i,:n].copy()
@@ -90,7 +108,7 @@ class Model(Screen):
         def jac(v):
             a=unpack(v)
             _,dr,we,_,f=self.terms(i,z,a,S,mults); p=S*f
-            e=self.native(i,a[self.nq:]); R=self.R0*np.exp(a[-1])
+            le=self.centered_edges(i,a[self.nq:]); R=self.R0*np.exp(a[-1])
             cols=[]
             # Exact linear response to throughput and empirical column.
             # Physical PCHIP column derivatives use a fourth-order stencil
@@ -104,34 +122,17 @@ class Model(Screen):
                             b=a.copy(); b[j]+=offset
                             return S*self.terms(i,z,b,S,mults)[-1]
                         dp=(flux(-2*h)-8*flux(-h)+8*flux(h)-flux(2*h))/(12*h)
-                    col=self.integrate(dp,e,R)
+                    col=self.stable_integrate(dp,le,R)
                 elif j<self.nq:
-                    col=self.integrate(p*self.poly[j-2],e,R)
+                    col=self.stable_integrate(p*self.poly[j-2],le,R)
                 elif j<self.nq+2:
-                    # Leibniz derivative of the same cubic antiderivative
-                    # used by Screen.integrate, including pixel-width change.
-                    sig=1/(R*SQ); radius=int(np.ceil(9*sig/self.dx))
-                    uu=np.arange(-radius,radius+1)*self.dx/sig
-                    kernel=np.exp(-.5*uu*uu); kernel/=kernel.sum()
-                    smooth=fftconvolve(p,kernel,mode="same")
-                    le=np.log(e); ee=np.exp(le-self.mid)
-                    spl=CubicSpline(self.x,smooth*np.exp(self.x-self.mid))
-                    anti=spl.antiderivative()
-                    pred=np.diff(anti(le))/np.diff(ee)
-                    nominal=np.log(self.edges[i,:n+1])
-                    velocity=np.ones_like(le) if j==self.nq else (nominal-self.mid)/self.half
-                    dle=velocity/C
-                    col=(np.diff(spl(le)*dle)-pred*np.diff(ee*dle))/np.diff(ee)
+                    spl=self.flux_spline(p,R)
+                    pred=pixel_average(spl,le)
+                    nominal=self.centered_edges(i,np.zeros(3))
+                    velocity=np.ones_like(le) if j==self.nq else nominal/self.half
+                    col=edge_derivative(spl,le,velocity/C,pred)
                 else:
-                    # Gaussian kernel derivative with respect to log R.
-                    sig=1/(R*SQ); radius=int(np.ceil(9*sig/self.dx))
-                    uu=np.arange(-radius,radius+1)*self.dx/sig
-                    kernel=np.exp(-.5*uu*uu); kernel/=kernel.sum()
-                    dk=kernel*(np.sum(kernel*uu**2)-uu**2)
-                    smooth=fftconvolve(p,dk,mode="same")
-                    anti=CubicSpline(self.x,smooth*np.exp(self.x-self.mid)).antiderivative()
-                    le=np.log(e)
-                    col=np.diff(anti(le))/np.diff(np.exp(le-self.mid))
+                    col=pixel_average(self.flux_spline(p,R,derivative=True),le)
                 col=col[good]*w
                 if self.mode=="empirical": col=np.r_[col,float(j==0)]
                 cols.append(col)
@@ -167,7 +168,7 @@ class Model(Screen):
         e=self.native(i,q[self.nq:]); R=self.R0*np.exp(q[-1])
         K=detector_response(e,R,self.os,model_grid=self.x)[1][good]
         # Verify actual current prediction and a joint directional derivative.
-        delta=K@p-self.integrate(p,e,R)[good]
+        delta=K@p-self.stable_integrate(p,self.centered_edges(i,q[self.nq:]),R)[good]
         if not np.isfinite(delta).all() or np.max(abs(delta))>5e-6 or np.sqrt(np.mean(delta**2))>1e-6: raise RuntimeError(f"Exposure {i} sparse/fast prediction mismatch")
         As=(K@self.B[i].multiply(f[:,None]).tocsr()).multiply(np.exp(z[:self.ns])[None,:])
         blocks=[As]
@@ -433,7 +434,7 @@ def main(argv=None):
     if min(spacing,lam)<=0: raise ValueError("Invalid stellar settings")
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=3,source=str(source),source_summary_sha256=sha(source/"summary.json"),manifest_sha256=sha(manifest),fit_sha256=sha(state),
+    meta=dict(version=4,source=str(source),source_summary_sha256=sha(source/"summary.json"),manifest_sha256=sha(manifest),fit_sha256=sha(state),
         models=a.models,iterations=a.iterations,stellar_spacing=spacing,stellar_penalty=lam,telluric_spacing=a.telluric_spacing,hybrid_sigma=a.hybrid_sigma,
         empirical_penalty=a.empirical_penalty,anchor=spec["anchor"],train=train.tolist(),validation=val.tolist(),reserved_test=test.tolist(),
         calibration_bounds=[CAL_LO.tolist(),CAL_HI.tolist()],limitations="Same OOT partition; reused validation, no planet. Empirical single component, independent flat spectral initialization. Hybrid multiplicative wet/dry corrections cannot add absent lines. Gaussian LSF and calibration priors/bounds are exploratory. Stellar support uses nominal geometric coverage, not fitted flux. Fixed regularization grid per run.")
