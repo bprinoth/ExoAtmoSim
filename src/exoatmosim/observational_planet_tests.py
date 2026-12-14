@@ -147,7 +147,8 @@ def run_case(M,ids,v,weights,knots,prior,theta0,out,truth=None,base=None):
                 e=M.native(i,cal)
                 B=BSpline.design_matrix(M.x-np.log1p(vi/C),knots,3,extrapolate=False)
                 y+=M.integrate(-1e-3*wi*f*(B@truth),e,M.R0)
-            gram,W,b,theta,rec,arr=design(M,i,vi,wi,knots,theta0[i],y)
+            initial=np.asarray(base[i]["theta"]) if truth is not None else theta0[i]
+            gram,W,b,theta,rec,arr=design(M,i,vi,wi,knots,initial,y)
             f,e,B,pred,T,g,r,w=arr
             plot=dict(wavelength=(e[1:]+e[:-1])/2,residual=np.where(g,(y-pred)*M.w[i,:count],np.nan),
                 observed=y,prediction=pred,telluric=M.integrate(T,e,M.R0),valid=g)
@@ -233,25 +234,44 @@ def main():
     prior=(a.smooth*(D.T@D)+a.anchor*sparse.eye(n)).toarray()
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=2,**prov,resolution_fit_sha256=sha(state),width=a.width,spacing=a.spacing,smooth=a.smooth,anchor=a.anchor,amplitudes=a.amplitudes,
+    meta=dict(version=3,**prov,resolution_fit_sha256=sha(state),width=a.width,spacing=a.spacing,smooth=a.smooth,anchor=a.anchor,amplitudes=a.amplitudes,
         oversampling=settings["oversampling"],oot_ids=ids.tolist(),it_ids=it.tolist(),skip_transit=a.skip_transit,transit_injection=a.transit_injection,
         limitations="Conditional signed linearized planet scores at independently reprofiled no-planet nuisance fits; fixed stellar spectrum, no stellar uncertainty propagation, independent pixel weights, no nonlinear joint certification. Mean spline coefficient fixed to zero as differential depth gauge; no absolute transit depth. Reused validation/test exposures, descriptive controls not calibrated false alarm probabilities.")
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
     else: atomic_json(sf,meta)
+    statuses={}
+    def attempt(name,*args,**kwargs):
+        # A failed case is never scored on a subset of its requested pixels.
+        # Preserve its completed exposure checkpoints, record the failure,
+        # and permit independent cases to continue.
+        try:
+            result=run_case(M,*args,out=out/name,**kwargs)
+            statuses[name]=dict(status="completed_conditional")
+            return result
+        except (RuntimeError,ValueError,np.linalg.LinAlgError) as exc:
+            statuses[name]=dict(status="failed",error=str(exc))
+            print(name,"FAILED:",str(exc),flush=True)
+            return None
+        finally:
+            atomic_json(out/"case_status.json",statuses)
     baseline=None
     for name,v,w in cases:
-        result=run_case(M,ids,v,w,knots,prior,theta,out/name)
+        result=attempt(name,ids,v,w,knots,prior,theta)
         if name=="null_forward": baseline=result
-    c0,R0,V0,base=baseline
     v,w=cases[0][1:]
     reports=[]
+    if baseline is not None: c0,R0,V0,base=baseline
     for kind in ("lines","broad"):
         for amp in a.amplitudes:
             truth=truth_shapes(knots,amp,kind)
             name=f"inject_{kind}_{amp:g}ppm"
-            c1,R1,V1,_=run_case(M,ids,v,w,knots,prior,theta,out/name,truth,base)
+            if baseline is None:
+                statuses[name]=dict(status="blocked",error="Forward null baseline failed"); atomic_json(out/"case_status.json",statuses); continue
+            injected=attempt(name,ids,v,w,knots,prior,theta,truth=truth,base=base)
+            if injected is None: continue
+            c1,R1,V1,_=injected
             change=c1-c0; expected=R0@truth
             gain=float(change@expected/max(expected@expected,1e-30))
             report=dict(case=name,amplitude_ppm=amp,response_adjusted_gain=gain,
@@ -270,25 +290,29 @@ def main():
             fig.savefig(out/name/"paired_recovery.png",dpi=150); plt.close(fig)
             reports.append(report); atomic_json(out/"injection_summary.json",reports); print(json.dumps(report),flush=True)
     if not a.skip_transit:
-        actual=run_case(M,it,d["vp"][it],d["weight"][it],knots,prior,theta,out/"actual_transit_CONDITIONAL")
-        if a.transit_injection is not None:
+        actual=attempt("actual_transit_CONDITIONAL",it,d["vp"][it],d["weight"][it],knots,prior,theta)
+        if a.transit_injection is not None and actual is None:
+            statuses["actual_transit_paired_injection"]=dict(status="blocked",error="Actual transit baseline failed"); atomic_json(out/"case_status.json",statuses)
+        if a.transit_injection is not None and actual is not None:
             c0,R0,V0,base=actual
             truth=truth_shapes(knots,a.transit_injection,"lines")
             dest=out/"actual_transit_paired_injection"
-            c1,_,_,_=run_case(M,it,d["vp"][it],d["weight"][it],knots,prior,theta,dest,truth,base)
-            change=c1-c0; expected=R0@truth
-            report=dict(case=dest.name,amplitude_ppm=a.transit_injection,response_adjusted_gain=float(change@expected/max(expected@expected,1e-30)),response_adjusted_rms_error_ppm=float(np.sqrt(np.mean((change-expected)**2))*1000))
-            save(dest/"paired_recovery.npz",knots=knots,truth=truth,recovered_difference=change,expected_response=expected)
-            import matplotlib.pyplot as plt
-            x=np.linspace(knots[3],knots[-4],4*n); B=BSpline.design_matrix(x,knots,3)
-            fig,ax=plt.subplots(2,1,figsize=(15,7),sharex=True,layout="constrained")
-            for z,label in ((truth-truth.mean(),"Injected (mean-zero convention)"),(expected,"Expected response"),(change,"Recovered difference")):
-                ax[0].plot(np.exp(x),B@z*1000,label=label)
-            ax[0].legend(); ax[0].set_ylabel("Depth [ppm]")
-            ax[1].plot(np.exp(x),B@(change-expected)*1000); ax[1].set(xlabel="Planet rest vacuum nm",ylabel="Recovery discrepancy [ppm]")
-            fig.savefig(dest/"paired_recovery.png",dpi=150); plt.close(fig)
-            reports.append(report); atomic_json(out/"injection_summary.json",reports)
-    atomic_json(out/"summary.json",dict(injections=reports,limitations=meta["limitations"],actual_transit_run=not a.skip_transit))
+            injected=attempt(dest.name,it,d["vp"][it],d["weight"][it],knots,prior,theta,truth=truth,base=base)
+            if injected is not None:
+                c1,_,_,_=injected
+                change=c1-c0; expected=R0@truth
+                report=dict(case=dest.name,amplitude_ppm=a.transit_injection,response_adjusted_gain=float(change@expected/max(expected@expected,1e-30)),response_adjusted_rms_error_ppm=float(np.sqrt(np.mean((change-expected)**2))*1000))
+                save(dest/"paired_recovery.npz",knots=knots,truth=truth,recovered_difference=change,expected_response=expected)
+                import matplotlib.pyplot as plt
+                x=np.linspace(knots[3],knots[-4],4*n); B=BSpline.design_matrix(x,knots,3)
+                fig,ax=plt.subplots(2,1,figsize=(15,7),sharex=True,layout="constrained")
+                for z,label in ((truth-truth.mean(),"Injected (mean-zero convention)"),(expected,"Expected response"),(change,"Recovered difference")):
+                    ax[0].plot(np.exp(x),B@z*1000,label=label)
+                ax[0].legend(); ax[0].set_ylabel("Depth [ppm]")
+                ax[1].plot(np.exp(x),B@(change-expected)*1000); ax[1].set(xlabel="Planet rest vacuum nm",ylabel="Recovery discrepancy [ppm]")
+                fig.savefig(dest/"paired_recovery.png",dpi=150); plt.close(fig)
+                reports.append(report); atomic_json(out/"injection_summary.json",reports)
+    atomic_json(out/"summary.json",dict(injections=reports,cases=statuses,limitations=meta["limitations"],actual_transit_run=statuses.get("actual_transit_CONDITIONAL",{}).get("status")=="completed_conditional"))
     lock.close()
 
 if __name__=="__main__": main()
