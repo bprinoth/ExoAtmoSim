@@ -15,7 +15,6 @@ from scipy.ndimage import gaussian_filter1d
 from .observational_calibration_screen import Screen,CAL_LO,CAL_HI,SQ
 from .observational_extract import load,sha
 from .observational_oot_diagnostics import atomic_json
-from .observational_physical_selection import transfer
 from .observing.native_linear import stellar_knots,detector_response
 from .observing.native_predictive import partitions
 from .observing.native_pixel_forward import C
@@ -103,7 +102,7 @@ class Model(Screen):
         K=detector_response(e,R,self.os,model_grid=self.x)[1][good]
         # Verify actual current prediction and a joint directional derivative.
         delta=K@p-self.integrate(p,e,R)[good]
-        if np.max(abs(delta))>5e-6 or np.sqrt(np.mean(delta**2))>1e-6: raise RuntimeError(f"Exposure {i} sparse/fast prediction mismatch")
+        if not np.isfinite(delta).all() or np.max(abs(delta))>5e-6 or np.sqrt(np.mean(delta**2))>1e-6: raise RuntimeError(f"Exposure {i} sparse/fast prediction mismatch")
         As=(K@self.B[i].multiply(f[:,None]).tocsr()).multiply(np.exp(z[:self.ns])[None,:])
         blocks=[As]
         if self.mode=="hybrid":
@@ -119,7 +118,7 @@ class Model(Screen):
             if self.mode=="empirical": fd=np.r_[fd,0.]
             exact=A@probe
             mismatch=np.linalg.norm(fd-exact)/max(np.linalg.norm(fd),1e-30)
-            if mismatch>1e-5: raise RuntimeError(f"Shared derivative mismatch {mismatch:g}")
+            if not np.isfinite(mismatch) or mismatch>1e-5: raise RuntimeError(f"Shared derivative mismatch {mismatch:g}")
         V=V[:,(v>lo+1e-7)&(v<hi-1e-7)]
         if V.shape[1]:
             U,s,_=np.linalg.svd(V,full_matrices=False); Q=U[:,s>max(1e-12,s[0]*1e-10)]
@@ -161,6 +160,10 @@ def optimize(M,ids,z,q,L,out,iterations,resume):
         tmp=cp.with_suffix(".tmp")
         with tmp.open("wb") as f: np.savez_compressed(f,z=z,q=q,iteration=j,history=json.dumps(h),damping=damping)
         tmp.replace(cp); atomic_json(out/"history.json",h)
+    if z.shape!=(M.ns+M.nt,) or q.shape!=(len(M.y),M.nq+3) or not np.isfinite(z).all() or not np.isfinite(q).all(): raise ValueError("Invalid checkpoint shape or values")
+    if np.any(z<M.zlo-1e-12) or np.any(z>M.zhi+1e-12): raise ValueError("Checkpoint outside shared coefficient bounds")
+    z=np.clip(z,M.zlo,M.zhi)
+    if not cp.exists(): save(0)
     M.check_id=int(ids[0]); status="iteration_limit"
     for j in range(j0,iterations+1):
         tic=time.perf_counter(); print(json.dumps(dict(stage="profile",iteration=j)),flush=True)
@@ -179,7 +182,7 @@ def optimize(M,ids,z,q,L,out,iterations,resume):
         g=adjoint(rr); lower=(M.zlo-z)*scale; upper=(M.zhi-z)*scale
         probe=np.random.default_rng(42).normal(size=len(z)); exact=adjoint(forward(probe))
         mismatch=float(np.linalg.norm(H@probe-exact)/max(np.linalg.norm(exact),1e-30))
-        if mismatch>1e-8: raise RuntimeError("Projected curvature mismatch")
+        if not np.isfinite(mismatch) or mismatch>1e-8: raise RuntimeError("Projected curvature mismatch")
         def quad(damp,trust):
             D=H.copy(); D.flat[::len(z)+1]+=damp
             low=np.maximum(lower,-trust*scale); high=np.minimum(upper,trust*scale)
@@ -256,6 +259,34 @@ def atlas(M,z,q,train,rows,spectra,relative,out,status):
     for a in ax[:3]: a.set_xlabel("Stellar rest vacuum nm")
     ax[3].set_xlabel("Observer vacuum nm"); fig.suptitle(M.mode+" | "+status)
     fig.savefig(out/"stellar_and_telluric_spectra.png",dpi=150); plt.close(fig)
+    # Actual intrinsic absorption components, with physical/hybrid comparisons
+    # at identical atmospheric columns and airmass. Separate convolution is
+    # for display only; predictions always convolve the product.
+    fig,ax=plt.subplots(4,1,figsize=(14,11),layout="constrained",sharex=True)
+    wave=np.exp(M.x)
+    nights=np.unique(M.d["seed"])
+    for n in nights:
+        ii=train[M.d["seed"][train]==n]; i=int(ii[len(ii)//2]); qi=np.median(q[ii],axis=0)
+        _,dr,we,_,_=M.terms(i,z,qi)
+        sig=1/(M.R0*np.exp(qi[-1])*SQ)/M.dx
+        ax[0].plot(wave,dr,lw=.7,label=f"N{n} fitted column 1")
+        ax[1].plot(wave,we,lw=.7,label=f"N{n} fitted column 2")
+        if M.mode!="empirical":
+            zref=z.copy()
+            if M.mode=="hybrid": zref[M.ns:]=0.
+            _,dref,wref,_,_=M.terms(i,zref,qi)
+            ax[0].plot(wave,dref,lw=.6,ls="--",alpha=.7,label=f"N{n} library")
+            ax[1].plot(wave,wref,lw=.6,ls="--",alpha=.7,label=f"N{n} library")
+            ax[3].plot(wave,gaussian_filter1d(np.exp(-dref-wref),sig),lw=.6,ls="--",label=f"N{n} library")
+        ax[2].plot(wave,np.exp(-dr-we),lw=.7,label=f"N{n}")
+        ax[3].plot(wave,gaussian_filter1d(np.exp(-dr-we),sig),lw=.8,label=f"N{n} fitted")
+    ax[0].set_ylabel("Column 1 optical depth")
+    ax[1].set_ylabel("Column 2 optical depth (unused if empirical)")
+    ax[2].set_ylabel("Intrinsic transmission")
+    ax[3].set(xlabel="Observer vacuum nm",ylabel="LSF-broadened transmission")
+    for a in ax: a.legend(ncol=3,fontsize=8)
+    fig.suptitle("Fitted optical-depth components | representative training conditions")
+    fig.savefig(out/"telluric_components.png",dpi=150); plt.close(fig)
     nights=np.unique(M.d["seed"])
     for label,lo,hi in [("full",w[0],w[-1]),("2261.5",2261.15,2261.85),("2268.3",2267.8,2268.8),("2274.5",2274.15,2274.85)]:
         fig,ax=plt.subplots(5,1,figsize=(15,12),sharex=True,layout="constrained")
@@ -336,7 +367,7 @@ def main(argv=None):
     if min(spacing,lam)<=0: raise ValueError("Invalid stellar settings")
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=1,source=str(source),source_summary_sha256=sha(source/"summary.json"),manifest_sha256=sha(manifest),fit_sha256=sha(state),
+    meta=dict(version=2,source=str(source),source_summary_sha256=sha(source/"summary.json"),manifest_sha256=sha(manifest),fit_sha256=sha(state),
         models=a.models,iterations=a.iterations,stellar_spacing=spacing,stellar_penalty=lam,telluric_spacing=a.telluric_spacing,hybrid_sigma=a.hybrid_sigma,
         empirical_penalty=a.empirical_penalty,anchor=spec["anchor"],train=train.tolist(),validation=val.tolist(),reserved_test=test.tolist(),
         calibration_bounds=[CAL_LO.tolist(),CAL_HI.tolist()],limitations="Same OOT partition; reused validation, no planet. Empirical single component, independent flat spectral initialization. Hybrid multiplicative wet/dry corrections cannot add absent lines. Gaussian LSF and calibration priors/bounds are exploratory. Stellar support uses nominal geometric coverage, not fitted flux. Fixed regularization grid per run.")
@@ -381,8 +412,16 @@ def main(argv=None):
             atlas(M,z,q,train,rows,spectra,relative,dest,status)
             active=np.sum((z[:M.ns]<=M.zlo[:M.ns]+1e-8)|(z[:M.ns]>=M.zhi[:M.ns]-1e-8))
             calbounds=np.sum((q[train,M.nq:]<=CAL_LO+1e-7)|(q[train,M.nq:]>=CAL_HI-1e-7),axis=0)
+            qbounds=np.sum((q[train,:M.nq]<=M.ql[:M.nq]+1e-7)|(q[train,:M.nq]>=M.qh[:M.nq]-1e-7),axis=0)
+            opacity_lower=int(np.sum(z[M.ns:]<=M.zlo[M.ns:]+1e-8))
+            opacity_upper=int(np.sum(z[M.ns:]>=M.zhi[M.ns:]-1e-8))
+            vcal=sum(r["calibration_bounds"] for r in rows)
+            vatm=sum(r["atmosphere_bounds"] for r in rows)
             rec=dict(mode=mode,status=status,validation=v,terminal=h[-1],stellar_bound_count=int(active),
-                calibration_bound_counts=calbounds.tolist(),fit_sha256=sha(sp),eligible=status=="stationarity_verified" and active==0 and not calbounds.any())
+                calibration_bound_counts=calbounds.tolist(),training_nuisance_bound_counts=qbounds.tolist(),
+                validation_calibration_bound_count=vcal,validation_atmosphere_bound_count=vatm,
+                opacity_lower_bound_count=opacity_lower,opacity_upper_bound_count=opacity_upper,
+                fit_sha256=sha(sp),eligible=status=="stationarity_verified" and active==0 and not calbounds.any() and vcal==0 and opacity_upper==0)
             atomic_json(rp,rec); records.append(rec); atomic_json(out/"progress.json",records); print(json.dumps(rec),flush=True)
             if mode=="physical" and status=="stationarity_verified": parent=(M.sk.copy(),z.copy(),q.copy())
         except (RuntimeError,ValueError,np.linalg.LinAlgError) as exc:
