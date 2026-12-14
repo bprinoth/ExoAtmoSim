@@ -71,6 +71,54 @@ def resample(M,edges,R,os):
     N.B=Basis()
     return N
 
+def spectral_atlas(M,z,q,train,val,score,edges,R,out):
+    """Early visual diagnostics from frozen checkpoint, not a new fit."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from scipy.ndimage import gaussian_filter1d
+    u,t=M.blocks(z)
+    S=BSpline(M.sk,np.exp(u),3)
+    T=BSpline(M.tk,t,3)
+    # Compare intrinsic and Gaussian-smoothed individual flux/transmission
+    # only as a display diagnostic, never multiply these smoothed spectra.
+    fig,ax=plt.subplots(2,1,figsize=(15,8),layout="constrained")
+    for a,k,fn,label in ((ax[0],M.sk,S,"Stellar relative flux"),(ax[1],M.tk,lambda x:np.exp(-T(x)),"Unit-column terrestrial transmission")):
+        x=np.linspace(k[3],k[-4],max(2000,16*(len(k)-4)))
+        y=fn(x); sig=1/(R*np.sqrt(8*np.log(2)))/(x[1]-x[0])
+        a.plot(np.exp(x),y,lw=.7,alpha=.7,label="Intrinsic empirical")
+        a.plot(np.exp(x),gaussian_filter1d(y,sig,mode="nearest"),lw=1,label="Gaussian LSF only (display)")
+        a.set(xlabel="Rest vacuum nm" if a is ax[0] else "Observer vacuum nm",ylabel=label)
+        a.legend()
+    fig.suptitle("Saved checkpoint — uncertified; padded edges may be unsupported")
+    fig.savefig(out/"extracted_spectra.png",dpi=180); plt.close(fig)
+    v,Z,qv=validate(M,z,q,val,score,False)
+    plots(M,z,q,train,Z,out,"Checkpoint only; not a certified extraction")
+    write(out/"checkpoint_validation.json",v)
+    # One representative held-out exposure per night, fit nuisance only on
+    # calibration pixels. Show native data, complete prediction and the
+    # separately convolved components; their product is not the prediction.
+    nights=np.unique(M.d["seed"][val])
+    fig,axes=plt.subplots(len(nights),3,figsize=(20,4*len(nights)),squeeze=False,layout="constrained")
+    for row,night in zip(axes,nights):
+        choices=np.flatnonzero(M.d["seed"][val]==night)
+        j=choices[len(choices)//2]; i=int(val[j]); qi=qv[j]
+        e=edges if edges.ndim==1 else edges[i]
+        wave=np.sqrt(e[:-1]*e[1:]); good=M.g[i]; held=good&score[i]
+        K=M.detector(i); star=M.B[i]@np.exp(u); tell=np.exp(-M.am[i]*(M.T@t))
+        pred=M.predict(i,z,qi)
+        row[0].plot(wave[good],M.y[i,good],lw=.7,label="Observed")
+        row[0].plot(wave[good],pred[good],lw=.8,label="Joint prediction")
+        row[0].set(title=f"Night {night}, exposure {M.d['exposure'][i]}",ylabel="Normalized detector flux")
+        row[1].plot(wave[good],(K@star)[good],lw=.8,label="Star only")
+        row[1].plot(wave[good],(K@tell)[good],lw=.8,label="Tellurics only")
+        row[1].set(title="Separate detector responses (not multiplied)")
+        row[2].plot(wave[good],((M.y[i]-pred)*M.w[i])[good],lw=.6,alpha=.5,label="All residuals")
+        row[2].scatter(wave[held],Z[j,held],s=3,label="Held-out pixels")
+        row[2].axhline(0,color="k",lw=.5); row[2].set(ylabel="Standardized residual")
+        for a in row: a.set_xlabel("Native detector vacuum nm"); a.legend(fontsize=8)
+    fig.savefig(out/"detector_spectral_atlas.png",dpi=160); plt.close(fig)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--gauge",type=Path,required=True)
@@ -79,7 +127,8 @@ def main():
     a=p.parse_args()
     root=a.gauge.resolve(); out=a.output.resolve()
     if out==root or root in out.parents: raise ValueError("Separate output required")
-    out.mkdir(parents=True,exist_ok=False)
+    if out.exists() and any(out.iterdir()): raise ValueError("Output directory is not empty; choose a fresh directory")
+    out.mkdir(parents=True,exist_ok=True)
     s=json.loads((root/"settings.json").read_text())
     source=Path(s["source"]); emp=Path(s["empirical"])
     if sha(source/"extraction_manifest.json")!=s["manifest_sha256"] or sha(emp/"settings.json")!=s["empirical_settings_sha256"]: raise ValueError("Source settings changed")
@@ -91,7 +140,10 @@ def main():
     with np.load(cp,allow_pickle=False) as f:
         z=f["z"]; q=f["q"]; iteration=int(f["iteration"]); history=json.loads(str(f["history"]))
     if sha(cp)!=digest: raise ValueError("Checkpoint changed during read; stop running gauge fit first")
-    refs=json.loads((root/"reference_convention.json").read_text())["refs"]
+    reference=json.loads((root/"reference_convention.json").read_text())
+    refs=reference.get("refs",reference)
+    for key in ("stellar_index","telluric_zero_index","telluric_scale_index"):
+        if key not in refs: raise ValueError(f"Missing reference convention field: {key}")
     spec=r["spec"]; cfg=plan["config"]; R=cfg["resolution"]; os=cfg["oversampling"]
     timing={}
     def start(name): print("START",name,flush=True); return time.perf_counter()
@@ -99,6 +151,9 @@ def main():
     t=start("model_build"); M=ProfiledModel(edges,d,R,os,spec["stellar_spacing"],spec["telluric_spacing"],norm); end("model_build",t)
     with np.load(state,allow_pickle=False) as f:
         np.testing.assert_array_equal(M.sk,f["stellar_knots"]); np.testing.assert_array_equal(M.tk,f["telluric_knots"])
+    t=start("checkpoint_plots")
+    spectral_atlas(M,z,q,train,val,score,edges,R,out)
+    end("checkpoint_plots",t)
     t=start("precision"); L,ds,dt=precision(M,train,spec["stellar_penalty"],spec["telluric_penalty"]); L=L[:-1].tocsr(); end("precision",t)
     fixed=[refs["stellar_index"],M.ns+refs["telluric_zero_index"]]
     np.testing.assert_allclose(z[fixed],0.,atol=1e-14)
@@ -166,10 +221,6 @@ def main():
     ax[0].set(ylabel="Log stellar coefficient step",xlabel="Rest vacuum nm"); ax[1].set(ylabel="Optical depth step",xlabel="Observer vacuum nm")
     for aa in ax: aa.legend()
     fig.savefig(out/"solver_steps.png",dpi=150); plt.close(fig)
-    # Checkpoint spectra and held-out predictions, clearly uncertified.
-    v,Z,qv=validate(M,z,q,val,score,False)
-    plots(M,z,q,train,Z,out,"Checkpoint only; not a certified extraction")
-    write(out/"checkpoint_validation.json",v)
     # Oversampling test with identical knots, frozen spectra and nuisance
     # parameters. Compare all training exposures and two directional derivatives.
     ids=train
