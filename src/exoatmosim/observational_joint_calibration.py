@@ -53,10 +53,14 @@ class Model(Screen):
             dry=tau; wet=np.zeros_like(tau)
         else:
             d=np.exp(q[0]); w=np.exp(q[1])
-            base=np.maximum(PchipInterpolator(self.lw,self.am[i]*(d*self.dry+w*self.wet),extrapolate=False)(self.x),0.)
-            den=d*self.base_d+w*self.base_w
-            frac=np.divide(d*self.base_d,den,out=np.zeros_like(den),where=den>0)
-            dry=base*frac; wet=base-dry
+            if getattr(self,"separable_opacity",False):
+                dry=self.am[i]*d*np.maximum(self.base_d,0.)
+                wet=self.am[i]*w*np.maximum(self.base_w,0.)
+            else:
+                base=np.maximum(PchipInterpolator(self.lw,self.am[i]*(d*self.dry+w*self.wet),extrapolate=False)(self.x),0.)
+                den=d*self.base_d+w*self.base_w
+                frac=np.divide(d*self.base_d,den,out=np.zeros_like(den),where=den>0)
+                dry=base*frac; wet=base-dry
             if self.mode=="hybrid":
                 if mults is None: mults=(np.exp(self.T@z[self.ns:self.ns+self.nt0]),np.exp(self.T@z[self.ns+self.nt0:]))
                 dry=dry*mults[0]; wet=wet*mults[1]
@@ -116,6 +120,7 @@ class Model(Screen):
             for j in free:
                 if j<2:
                     if self.mode=="empirical": dp=-p*dr
+                    elif getattr(self,"separable_opacity",False): dp=-p*(dr if j==0 else we)
                     else:
                         h=1e-3
                         def flux(offset):
@@ -210,6 +215,12 @@ def regularization(M,ids,lam,anchor,hybrid_sigma,empirical_penalty):
     if M.mode=="physical": return Ls,raw/ref
     if M.mode=="hybrid":
         L=sparse.vstack((sparse.eye(M.nt0)/hybrid_sigma,second(M.nt0)*4/hybrid_sigma),format="csr")
+        if getattr(M,"separable_opacity",False):
+            # Proper reference-centering prior, not an extra observation.
+            # The constant correction is exactly exchangeable with log column
+            # in the separable forward model. The amplitude prior plus this
+            # explicit mean prior selects a reference scale in the interior.
+            L=sparse.vstack((L,sparse.csr_matrix(np.full((1,M.nt0),1./(.01*M.nt0)))),format="csr")
         return sparse.block_diag((Ls,L,L),format="csr"),raw/ref
     # Nonnegative empirical tau with weak proper amplitude prior; column
     # and grey continuum conventions are prior dependent.
