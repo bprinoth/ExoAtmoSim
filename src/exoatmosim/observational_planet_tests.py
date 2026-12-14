@@ -40,15 +40,20 @@ class CorrectedScreen(Screen):
             xr=x-np.log1p(self.d["rv"][i]/C)
             star=self.star(np.clip(xr,self.knots[3],self.knots[-4]))
         d,w=np.exp(q[:2])
-        tau=np.maximum(PchipInterpolator(self.lw,self.d["am"][i]*(d*self.dry+w*self.wet),extrapolate=False)(x),0.)
         dr=PchipInterpolator(self.lw,self.dry,extrapolate=False)(x)
         we=PchipInterpolator(self.lw,self.wet,extrapolate=False)(x)
-        den=d*dr+w*we
-        frac=np.divide(d*dr,den,out=np.zeros_like(den),where=den>0)
-        dry=tau*frac; wet=tau-dry
-        hd=self.hdry(x); hw=self.hwet(x)
-        dry*=np.exp(np.where(np.isfinite(hd),hd,0.))
-        wet*=np.exp(np.where(np.isfinite(hw),hw,0.))
+        if getattr(self,"separable_opacity",False):
+            dry=self.d["am"][i]*d*np.maximum(dr,0.)
+            wet=self.d["am"][i]*w*np.maximum(we,0.)
+        else:
+            tau=np.maximum(PchipInterpolator(self.lw,self.d["am"][i]*(d*self.dry+w*self.wet),extrapolate=False)(x),0.)
+            den=d*dr+w*we
+            frac=np.divide(d*dr,den,out=np.zeros_like(den),where=den>0)
+            dry=tau*frac; wet=tau-dry
+        if hasattr(self,"hdry"):
+            hd=self.hdry(x); hw=self.hwet(x)
+            dry*=np.exp(np.where(np.isfinite(hd),hd,0.))
+            wet*=np.exp(np.where(np.isfinite(hw),hw,0.))
         T=np.exp(-dry-wet)
         poly=self.poly if x is self.x else self.polynomial(x)
         return star*T*np.exp(q[2]+q[3:]@poly),T
@@ -257,7 +262,7 @@ def main():
     for k in ("seed","exposure"): np.testing.assert_array_equal(d[k][oot],od[k])
     # Never use the stellar training exposures in the primary OOT controls.
     ids=oot[np.sort(np.r_[val,test])]
-    atmosphere_hash=None; atmosphere_name=None; exterior=0.
+    atmosphere_hash=None; atmosphere_name=None; exterior=0.; separable=False
     if a.atmosphere_result is not None:
         ar=a.atmosphere_result.resolve()
         if ar==out or ar in out.parents or out in ar.parents: raise ValueError("Separate output required")
@@ -272,12 +277,15 @@ def main():
         with np.load(af,allow_pickle=False) as ff:
             sk,c,q=ff["stellar_knots"],ff["physical_coefficients"],ff["q"][:,:3+spec["degree"]]
             mode=str(ff["mode"]); ns=int(ff["ns"]); nt=int(ff["nt0"]); z=ff["z"]; tk=ff["telluric_knots"]
+            separable=bool(ff["separable_opacity"]) if "separable_opacity" in ff else False
+        if separable!=bool(ameta.get("separable_opacity",False)): raise ValueError("Opacity convention differs")
         if mode=="hybrid":
             M=CorrectedScreen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
             M.set_correction(tk,z[ns:ns+nt],z[ns+nt:ns+2*nt]); exterior=M.correction_exterior_fraction
         elif mode=="physical":
-            M=Screen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
+            M=(CorrectedScreen if separable else Screen)(edges,d,sk,c,norm,spec,master,settings["oversampling"])
         else: raise ValueError("Unsupported atmosphere mode")
+        M.separable_opacity=separable
         atmosphere_hash=sha(af); atmosphere_name=a.atmosphere_candidate
     else:
         M=Screen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
@@ -292,7 +300,7 @@ def main():
     prior=(a.smooth*(D.T@D)+a.anchor*sparse.eye(n)).toarray()
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=4,atmosphere_fit_sha256=atmosphere_hash,atmosphere_candidate=atmosphere_name,correction_exterior_fraction=exterior,**prov,resolution_fit_sha256=sha(state),width=a.width,spacing=a.spacing,smooth=a.smooth,anchor=a.anchor,amplitudes=a.amplitudes,
+    meta=dict(version=5,separable_opacity=separable,atmosphere_fit_sha256=atmosphere_hash,atmosphere_candidate=atmosphere_name,correction_exterior_fraction=exterior,**prov,resolution_fit_sha256=sha(state),width=a.width,spacing=a.spacing,smooth=a.smooth,anchor=a.anchor,amplitudes=a.amplitudes,
         oversampling=settings["oversampling"],oot_ids=ids.tolist(),it_ids=it.tolist(),skip_transit=a.skip_transit,transit_injection=a.transit_injection,
         limitations="Conditional signed linearized planet scores at independently reprofiled no-planet nuisance fits; fixed stellar spectrum, no stellar uncertainty propagation, independent pixel weights, no nonlinear joint certification. Mean spline coefficient fixed to zero as differential depth gauge; no absolute transit depth. Reused validation/test exposures, descriptive controls not calibrated false alarm probabilities.")
     sf=out/"settings.json"
