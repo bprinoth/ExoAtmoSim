@@ -69,9 +69,13 @@ def main(argv=None):
     observe.add_argument('--stellar-npz', type=Path)
     observe.add_argument('--overwrite', action='store_true')
     tellcorr = sub.add_parser('tellcorr', add_help=False, help='Correct real extracted CRIRES+ observations')
+    sub.add_parser('ingest', add_help=False, help='Read original VIPER extractions without telluric correction')
     sub.add_parser('retrieve', add_help=False, help='Retrieve absolute atmospheric abundances from certified extraction products')
     sub.add_parser('extract', add_help=False, help='Extract shared empirical transmission from observation-only native spectra')
     args, remaining = parser.parse_known_args(argv)
+    if args.command == 'ingest':
+        from .observational_ingest import main as ingest_main
+        return ingest_main(remaining)
     if args.command == 'extract':
         from .observational_extract import main as extract_main
         return extract_main(remaining)
