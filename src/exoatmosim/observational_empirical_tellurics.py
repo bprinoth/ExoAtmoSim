@@ -24,6 +24,10 @@ def write(path,obj):
 class Model:
     def __init__(self,edges,d,R,os,ss,ts,norm):
         self.d=d; self.norm=norm; self.am=d["am"]
+        # Explicit log-column regularization breaks the arbitrary shared
+        # optical-depth/column scale and discourages column-bound solutions.
+        # This is a modelling prior, not an external PWV measurement.
+        self.column_prior_sigma=1.0
         self.g=d["valid"].copy(); self.y=np.where(self.g,d["y"]/norm,0.)
         self.w=np.where(self.g,1/np.maximum(np.where(self.g,d["sigma"]/norm,1.),1e-6),0.)
         e=np.broadcast_to(edges,(len(self.y),self.y.shape[1]+1)) if edges.ndim==1 else edges
@@ -61,11 +65,14 @@ class Model:
             p=K@(S*f)
             return col,f,p
         def residual(v):
-            return (terms(v)[2]-y)*w
+            r=(terms(v)[2]-y)*w
+            return np.r_[r,v[1]/self.column_prior_sigma] if variable else r
         def jac(v):
             col,f,p=terms(v)
             a=p*w
-            return np.column_stack((a,-col*(K@(S*f*tau))*w)) if variable else a[:,None]
+            if not variable: return a[:,None]
+            return np.vstack((np.column_stack((a,-col*(K@(S*f*tau))*w)),
+                              [0.,1/self.column_prior_sigma]))
         v=q.copy() if variable else q[:1].copy()
         lo=np.array([-10.,-3.])[:len(v)]; hi=-lo
         ans=least_squares(residual,v,jac=jac,bounds=(lo,hi),x_scale=1.,
@@ -78,6 +85,8 @@ class Model:
         As=(K@self.B[i].multiply(f[:,None]).tocsr()).multiply(c[None,:])
         At=K@self.T.multiply((-col*S*f)[:,None]).tocsr()
         A=sparse.hstack((As,At),format="csr").multiply(w[:,None]).tocsr()
+        if variable:
+            A=sparse.vstack((A,sparse.csr_matrix((1,A.shape[1]))),format="csr")
         V=jac(v)[:,(v>lo+1e-7)&(v<hi-1e-7)]
         if V.shape[1]:
             U,s,_=np.linalg.svd(V,full_matrices=False)
@@ -97,6 +106,7 @@ def precision(M,ids,ls,lt):
         ds+=np.asarray((K@M.B[i]).multiply(w).power(2).sum(axis=0)).ravel()
         dt+=np.asarray((K@M.T).multiply(w*M.am[i]).power(2).sum(axis=0)).ravel()
     def block(n,lam,d):
+        if not np.any(d>0): raise ValueError("No spectral support")
         ref=np.median(d[d>0])
         weak=np.clip(1-d/max(.01*ref,1e-30),0,1)
         return sparse.vstack((np.sqrt(N*lam/(n-2))*second(n),
@@ -281,7 +291,7 @@ def main():
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     settings=dict(source=str(source),manifest_sha256=sha(manifest),segment=a.segment,iterations=a.iterations,
         train=train.tolist(),validation=val.tolist(),reserved_test=test.tolist(),normalization=norm,
-        limitations="Single shared empirical optical depth. Grey opacity and column normalization are convention/prior dependent. Fixed Gaussian LSF and scalar throughput. Reused validation partition; no calibrated covariance or planetary inference. No library read.")
+        version=2,column_log_prior_sigma=1.0,limitations="Single shared empirical optical depth. Grey opacity and column normalization are convention/prior dependent (unit Gaussian log-column prior for variable model). Fixed Gaussian LSF and scalar throughput. Reused validation partition; no calibrated covariance or planetary inference. No library read.")
     if (out/"settings.json").exists():
         if json.loads((out/"settings.json").read_text())!=settings: raise ValueError("Resume settings changed")
     else: write(out/"settings.json",settings)
@@ -313,7 +323,11 @@ def main():
                     np.savez_compressed(state,z=zz,q=qq,stellar_knots=M.sk,telluric_knots=M.tk,
                         raw_stellar_support=ds,raw_telluric_support=dt,validation_residual=Z,validation_q=qv)
                     plots(M,zz,qq,train,Z,dest,status)
-                    rec.update(status=status,validation=v,fit_sha256=sha(state),terminal=h[-1])
+                    rec.update(status=status,validation=v,fit_sha256=sha(state),terminal=h[-1],
+                        training_column_bound_count=int(np.sum(np.abs(qq[train,1])>=3-1e-7)),
+                        training_throughput_bound_count=int(np.sum(np.abs(qq[train,0])>=10-1e-7)))
+                    if status=="stationarity_verified" and (rec["training_column_bound_count"] or rec["training_throughput_bound_count"]):
+                        status="nuisance_boundary"; rec["status"]=status
                     if status=="stationarity_verified": z,q=zz,qq
                 except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc: rec["error"]=str(exc)
                 write(result,rec); records.append(rec); write(out/"progress.json",records)
@@ -322,6 +336,14 @@ def main():
     good=[r for r in records if r["status"]=="stationarity_verified"]
     selected=min(good,key=lambda r:r["validation"]["balanced"]) if good else None
     write(out/"summary.json",dict(selected=selected,candidates=records,limitations=settings["limitations"]))
+    if good:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig,ax=plt.subplots(figsize=(12,max(4,.4*len(good))),layout="constrained")
+        ax.barh([r["name"] for r in good],[r["validation"]["balanced"] for r in good])
+        ax.invert_yaxis(); ax.set_xlabel("Mean night-specific held-out chi-square per pixel")
+        fig.savefig(out/"model_comparison.png",dpi=150); plt.close(fig)
     lock.close()
 
 if __name__=="__main__": main()
