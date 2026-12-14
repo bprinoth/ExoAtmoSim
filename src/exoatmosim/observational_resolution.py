@@ -9,8 +9,7 @@ import argparse,json,fcntl,time,gc,resource,sys
 from pathlib import Path
 import numpy as np
 from scipy import sparse
-from scipy.interpolate import BSpline,PchipInterpolator
-from scipy.optimize import least_squares,lsq_linear
+from scipy.interpolate import BSpline
 from scipy.ndimage import gaussian_filter1d
 from .observational_extract import load,sha
 from .observational_oot_diagnostics import build,atomic_json
@@ -104,12 +103,38 @@ def benchmark(edges,d,cfg,master,norm,spec,start,train,out,levels,reference,samp
     cases=[np.zeros(3),np.array([.15,-.1,np.log(.95)]),np.array([-.2,.15,np.log(1.05)])]
     def collect(os):
         t=time.perf_counter(); M=Screen(edges,d,knots,c,norm,spec,master,os)
-        # Keep the throughput wavelength convention fixed across grids.
-        rows=[]; saved={}
+        # Screen normally uses 1.3*R0*OS to cover the highest trial R.
+        # Here OS means actual samples per nominal R0 resolution element.
+        M.x=np.linspace(M.x[0],M.x[-1],int(np.ceil((M.x[-1]-M.x[0])*M.R0*os))+1)
+        M.dx=M.x[1]-M.x[0]; M.poly=M.polynomial(M.x)
+        # Production RES02 uses the original sparse operator, nominal R,
+        # and a common grid without the extra calibration padding.
+        lo,hi=M.oldlo,M.oldhi
+        nx=np.linspace(lo,hi,int(np.ceil((hi-lo)*M.R0*os))+1)
+        rows=[]; saved={}; native={}
         setup=time.perf_counter()-t
         for i in ids:
             xr=M.x-np.log1p(d["rv"][i]/C)
             probe=.01*(np.sin(2*np.pi*(xr-knots[3])*C/2.)+np.cos(2*np.pi*(xr-knots[3])*C/9.))
+            # Benchmark the actual sparse nominal operator separately.
+            e=M.native(i,np.zeros(3))
+            t=time.perf_counter()
+            K=detector_response(e,M.R0,os,model_grid=nx)[1]
+            kt=time.perf_counter()-t
+            f,T=M.intrinsic(i,q[i],nx)
+            t=time.perf_counter(); p0=K@f; pt=time.perf_counter()-t
+            directions=[]
+            for j in range(len(q[i])):
+                h=1e-4; a=q[i].copy(); b=q[i].copy(); a[j]+=h; b[j]-=h
+                fa,_=M.intrinsic(i,a,nx); fb,_=M.intrinsic(i,b,nx)
+                directions.append(K@((fa-fb)/(2*h)))
+            xr0=nx-np.log1p(d["rv"][i]/C)
+            pr=.01*(np.sin(2*np.pi*(xr0-knots[3])*C/2.)+np.cos(2*np.pi*(xr0-knots[3])*C/9.))
+            fp,_=M.intrinsic(i,q[i],nx,star=pr)
+            directions.append(K@fp)
+            n=len(p0); g=d["valid"][i,:n]; wt=M.w[i,:n]
+            native[i]=(p0,np.column_stack(directions),g,wt)
+            del K
             for j,cal in enumerate(cases):
                 t=time.perf_counter(); p,T=fixed_prediction(M,i,q[i],cal)
                 pred_time=time.perf_counter()-t
@@ -118,21 +143,21 @@ def benchmark(edges,d,cfg,master,norm,spec,start,train,out,levels,reference,samp
                 n=len(p); good=d["valid"][i,:n]; wt=M.w[i,:n]
                 e=M.native(i,cal); w=(e[1:]+e[:-1])/2
                 saved[(i,j)]=(p,T,D,good,wt,w)
-                rows.append(dict(exposure=int(i),night=int(d["seed"][i]),case=j,prediction_seconds=pred_time,derivative_seconds=der_time))
+                rows.append(dict(exposure=int(i),night=int(d["seed"][i]),case=j,prediction_seconds=pred_time,derivative_seconds=der_time,native_operator_setup_seconds=kt,native_matvec_seconds=pt))
         meta=dict(oversampling=os,grid_points=len(M.x),setup_seconds=setup,peak_process_rss_mb=memory_mb(),timings=rows)
         del M; gc.collect()
-        return saved,meta
-    ref,rm=collect(reference)
+        return saved,meta,native
+    ref,rm,rn=collect(reference)
     # Independent reference refinement check before calling OS80 ground truth.
-    fine,fm=collect(reference*2)
+    fine,fm,fn=collect(reference*2)
     ref_delta=np.concatenate([(ref[k][0]-fine[k][0])[ref[k][3]] for k in ref])
     ref_der=np.concatenate([(ref[k][2]-fine[k][2])[ref[k][3]] for k in ref],axis=0)
-    atomic_json(out/"reference_check.json",dict(reference=reference,refined=reference*2,flux_ppm=stats(ref_delta*1e6),derivative_rms_ppm=np.sqrt(np.mean(ref_der**2,axis=0)).__mul__(1e6).tolist(),reference_timing=rm,refined_timing=fm))
+    atomic_json(out/"reference_check.json",dict(reference=reference,refined=reference*2,flux_ppm=stats(ref_delta*1e6),derivative_rms_ppm=(1e6*np.sqrt(np.mean(ref_der**2,axis=0))).tolist(),reference_timing=rm,refined_timing=fm))
     records=[]
     # Compare against refined reference, not the measured detector residual.
     fig,ax=plt.subplots(len(ids),2,figsize=(14,2.4*len(ids)),squeeze=False,layout="constrained")
     for os in levels:
-        pred,meta=collect(os) if os not in (reference,reference*2) else (ref,rm) if os==reference else (fine,fm)
+        pred,meta,native=collect(os) if os not in (reference,reference*2) else (ref,rm,rn) if os==reference else (fine,fm,fn)
         dd=[]; zz=[]; ds=[]; dref=[]; deep=[]; per=[]
         for k,(p,T,D,g,wt,w) in pred.items():
             r,Tr,Dr,*_=fine[k]
@@ -147,7 +172,14 @@ def benchmark(edges,d,cfg,master,norm,spec,start,train,out,levels,reference,samp
                 a[1].plot(w[g],(delta*wt)[g],lw=.6,label=f"OS {os}")
         dd=np.concatenate(dd); zz=np.concatenate(zz); ds=np.concatenate(ds); dref=np.concatenate(dref)
         ratio=np.linalg.norm(ds,axis=0)/np.maximum(np.linalg.norm(dref,axis=0),1e-30)
-        rec=dict(meta,flux_ppm=stats(dd*1e6),sigma=stats(zz),deep_flux_ppm=stats(np.concatenate(deep)*1e6) if deep else None,
+        nd=[]; nz=[]; nD=[]; nref=[]
+        for i,(p,D,g,wt) in native.items():
+            r,Dr,*_=fn[i]
+            nd.append((p-r)[g]); nz.append(((p-r)*wt)[g]); nD.append((D-Dr)[g]); nref.append(Dr[g])
+        nd=np.concatenate(nd); nz=np.concatenate(nz); nD=np.concatenate(nD); nref=np.concatenate(nref)
+        native_report=dict(flux_ppm=stats(nd*1e6),sigma=stats(nz),
+            derivative_relative_l2=(np.linalg.norm(nD,axis=0)/np.maximum(np.linalg.norm(nref,axis=0),1e-30)).tolist())
+        rec=dict(meta,native_sparse=native_report,flux_ppm=stats(dd*1e6),sigma=stats(zz),deep_flux_ppm=stats(np.concatenate(deep)*1e6) if deep else None,
             derivative_relative_l2=ratio.tolist(),derivative_rms_ppm=(1e6*np.sqrt(np.mean(ds**2,axis=0))).tolist(),per_exposure=per,
             median_prediction_seconds=float(np.median([r["prediction_seconds"] for r in meta["timings"]])),
             median_derivative_seconds=float(np.median([r["derivative_seconds"] for r in meta["timings"]])))
@@ -175,11 +207,18 @@ def benchmark(edges,d,cfg,master,norm,spec,start,train,out,levels,reference,samp
     for a in ax[-1]: a.set_xlabel("Observer vacuum nm")
     ax[0,0].legend(); fig.savefig(out/"fixed_detector_spectra.png",dpi=140); plt.close(fig)
     # Explicit provisional numerical screen, not proof for future planet spectra.
-    good=[r for r in records if r["flux_ppm"]["rms"]<=1 and r["flux_ppm"]["max"]<=10 and r["sigma"]["max"]<=.01 and max(r["derivative_relative_l2"])<=1e-3]
+    def pass_screen(r):
+        return r["flux_ppm"]["rms"]<=1 and r["flux_ppm"]["max"]<=10 and r["sigma"]["max"]<=.01 and max(r["derivative_relative_l2"])<=1e-3
+    # Guard against both quadrature families' reference levels being
+    # insufficiently converged; do not silently recommend a level.
+    reference_record=next((r for r in records if r["oversampling"]==reference),None)
+    if reference_record is None: raise ValueError("Reference must be included among tested levels")
+    reference_ok=pass_screen(reference_record) and pass_screen(reference_record["native_sparse"])
+    good=[r for r in records if reference_ok and pass_screen(r) and pass_screen(r["native_sparse"])]
     atomic_json(out/"summary.json",dict(candidates=records,detector_sampling=sampling,reference=reference*2,
-        provisional_lowest_os=min((r["oversampling"] for r in good),default=None),
+        provisional_lowest_os=min((r["oversampling"] for r in good),default=None),reference_passed=reference_ok,derivative_names=["log_dry","log_wet","log_scalar"]+["chromatic_"+str(i+1) for i in range(spec["degree"])]+["offset_kms","stretch_kms","log_R_ratio","stellar_direction"],native_derivative_names=["log_dry","log_wet","log_scalar"]+["chromatic_"+str(i+1) for i in range(spec["degree"])]+["stellar_direction"],
         thresholds=dict(rms_ppm=1,max_ppm=10,max_sigma=.01,max_derivative_relative_l2=.001),
-        limitations="Fixed training spectra only, FFT/cubic pixel integration; empirical/hybrid spectra and planetary signal not tested. Peak RSS is cumulative process high-water mark. Reference is refined quadrature, not exact truth. No fit or data resampling."))
+        limitations="Fixed training spectra only; both FFT/cubic calibrated and sparse nominal pixel integration tested; empirical/hybrid spectra and planetary signal not tested. Peak RSS is cumulative process high-water mark. Reference is refined quadrature, not exact truth. No fit or data resampling."))
 
 def smooth_basis(J,width):
     # Positive normalized Gaussian blur of the latent stellar spline basis in
@@ -284,6 +323,7 @@ def main(argv=None):
     p.add_argument("--reference",type=int,default=80)
     p.add_argument("--samples-per-night",type=int,default=3)
     p.add_argument("--oversampling",type=int,default=16)
+    p.add_argument("--quadrature-result",type=Path,help="RES01 directory; required for stellar comparison")
     p.add_argument("--widths",type=float,nargs="+",default=[0.,1.,2.,3.])
     p.add_argument("--iterations",type=int,default=40)
     p.add_argument("--resume",action="store_true"); a=p.parse_args(argv)
@@ -291,9 +331,21 @@ def main(argv=None):
     if source==out or source in out.parents or out in source.parents: raise ValueError("Separate output required")
     if min(a.levels+[a.reference,a.oversampling])<2 or min(a.widths)<0 or min(a.samples_per_night,a.iterations)<1: raise ValueError("Invalid experiment settings")
     edges,d,cfg,master,norm,spec,start,train,val,test,score,provenance=inputs(source)
+    quad_hash=None
+    if a.experiment=="stellar":
+        if a.quadrature_result is None: raise ValueError("Supply verified RES01 directory with --quadrature-result")
+        qr=a.quadrature_result/"summary.json"; qm=json.loads((a.quadrature_result/"settings.json").read_text())
+        for key,value in provenance.items():
+            if qm[key]!=value: raise ValueError("RES01 provenance differs")
+        result=json.loads(qr.read_text())
+        if not result["reference_passed"] or result["provisional_lowest_os"] is None: raise ValueError("RES01 has no passing quadrature level")
+        candidates=[r for r in result["candidates"] if r["oversampling"]==a.oversampling]
+        def ok(r): return r["flux_ppm"]["rms"]<=1 and r["flux_ppm"]["max"]<=10 and r["sigma"]["max"]<=.01 and max(r["derivative_relative_l2"])<=1e-3
+        if len(candidates)!=1 or not ok(candidates[0]) or not ok(candidates[0]["native_sparse"]): raise ValueError("Requested OS did not pass RES01")
+        quad_hash=sha(qr)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=1,**provenance,experiment=a.experiment,levels=a.levels,reference=a.reference,samples_per_night=a.samples_per_night,oversampling=a.oversampling,widths=a.widths,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),spec=spec)
+    meta=dict(version=2,**provenance,experiment=a.experiment,quadrature_summary_sha256=quad_hash,levels=a.levels,reference=a.reference,samples_per_night=a.samples_per_night,oversampling=a.oversampling,widths=a.widths,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),spec=spec)
     if (out/"settings.json").exists():
         if json.loads((out/"settings.json").read_text())!=meta: raise ValueError("Resume settings changed")
     else: atomic_json(out/"settings.json",meta)
