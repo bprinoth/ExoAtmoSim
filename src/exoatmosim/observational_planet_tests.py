@@ -10,7 +10,7 @@ import argparse,json,fcntl,time
 from pathlib import Path
 import numpy as np
 from scipy import sparse
-from scipy.interpolate import BSpline
+from scipy.interpolate import BSpline,PchipInterpolator
 from scipy.linalg import eigh
 from scipy.optimize import least_squares
 from .observational_resolution import inputs
@@ -19,6 +19,39 @@ from .observational_calibration_screen import Screen,CAL_LO,CAL_HI
 from .observational_oot_diagnostics import atomic_json
 from .observing.native_linear import stellar_knots,detector_response
 from .observing.native_pixel_forward import C
+
+class CorrectedScreen(Screen):
+    """Frozen OOT-trained shared terrestrial correction, no IT training.
+
+    Use exactly the combined-PCHIP partition and positive opacity
+    multipliers of the joint-calibration training model.
+    """
+    def set_correction(self,knots,dry,wet):
+        if self.x[0]<knots[3] or self.x[-1]>knots[-4]:
+            # Joint-model telluric knots are built on the OOT union;
+            # exterior extrapolation of a learned correction is not data.
+            # Revert to library outside support, and report that fraction.
+            pass
+        self.correction_exterior_fraction=float(np.mean((self.x<knots[3])|(self.x>knots[-4])))
+        self.hdry=BSpline(knots,dry,3,extrapolate=False)
+        self.hwet=BSpline(knots,wet,3,extrapolate=False)
+    def intrinsic(self,i,q,x,star=None):
+        if star is None:
+            xr=x-np.log1p(self.d["rv"][i]/C)
+            star=self.star(np.clip(xr,self.knots[3],self.knots[-4]))
+        d,w=np.exp(q[:2])
+        tau=np.maximum(PchipInterpolator(self.lw,self.d["am"][i]*(d*self.dry+w*self.wet),extrapolate=False)(x),0.)
+        dr=PchipInterpolator(self.lw,self.dry,extrapolate=False)(x)
+        we=PchipInterpolator(self.lw,self.wet,extrapolate=False)(x)
+        den=d*dr+w*we
+        frac=np.divide(d*dr,den,out=np.zeros_like(den),where=den>0)
+        dry=tau*frac; wet=tau-dry
+        hd=self.hdry(x); hw=self.hwet(x)
+        dry*=np.exp(np.where(np.isfinite(hd),hd,0.))
+        wet*=np.exp(np.where(np.isfinite(hw),hw,0.))
+        T=np.exp(-dry-wet)
+        poly=self.poly if x is self.x else self.polynomial(x)
+        return star*T*np.exp(q[2]+q[3:]@poly),T
 
 def save(path,**kw):
     tmp=path.with_suffix(".tmp")
@@ -201,6 +234,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=Path,required=True); p.add_argument("--resolution-result",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True); p.add_argument("--width",type=float,default=2.)
+    p.add_argument("--atmosphere-result",type=Path,help="Certified PLANET04 OOT nuisance development directory")
+    p.add_argument("--atmosphere-candidate",default="physical",help="Candidate within atmosphere-result")
     p.add_argument("--spacing",type=float,default=1.5); p.add_argument("--smooth",type=float,default=.01); p.add_argument("--anchor",type=float,default=.01)
     p.add_argument("--amplitudes",type=float,nargs="+",default=[100.,300.,1000.])
     p.add_argument("--resume",action="store_true"); p.add_argument("--skip-transit",action="store_true"); p.add_argument("--transit-injection",type=float,default=None,help="Optional additional paired line injection on actual transit data, ppm"); a=p.parse_args()
@@ -222,7 +257,30 @@ def main():
     for k in ("seed","exposure"): np.testing.assert_array_equal(d[k][oot],od[k])
     # Never use the stellar training exposures in the primary OOT controls.
     ids=oot[np.sort(np.r_[val,test])]
-    M=Screen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
+    atmosphere_hash=None; atmosphere_name=None; exterior=0.
+    if a.atmosphere_result is not None:
+        ar=a.atmosphere_result.resolve()
+        if ar==out or ar in out.parents or out in ar.parents: raise ValueError("Separate output required")
+        ameta=json.loads((ar/"settings.json").read_text())
+        for k,v in prov.items():
+            if ameta[k]!=v: raise ValueError("Atmosphere provenance differs")
+        if ameta["resolution_fit_sha256"]!=sha(state) or ameta["width"]!=a.width or ameta["oversampling"]!=settings["oversampling"]: raise ValueError("Atmosphere parent differs")
+        folder=ar/a.atmosphere_candidate
+        if folder.parent!=ar: raise ValueError("Invalid atmosphere candidate")
+        rr=json.loads((folder/"result.json").read_text()); af=folder/"fit.npz"
+        if not rr["eligible"] or rr["status"]!="stationarity_verified" or sha(af)!=rr["fit_sha256"]: raise ValueError("Require certified OOT nuisance fit")
+        with np.load(af,allow_pickle=False) as ff:
+            sk,c,q=ff["stellar_knots"],ff["physical_coefficients"],ff["q"][:,:3+spec["degree"]]
+            mode=str(ff["mode"]); ns=int(ff["ns"]); nt=int(ff["nt0"]); z=ff["z"]; tk=ff["telluric_knots"]
+        if mode=="hybrid":
+            M=CorrectedScreen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
+            M.set_correction(tk,z[ns:ns+nt],z[ns+nt:ns+2*nt]); exterior=M.correction_exterior_fraction
+        elif mode=="physical":
+            M=Screen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
+        else: raise ValueError("Unsupported atmosphere mode")
+        atmosphere_hash=sha(af); atmosphere_name=a.atmosphere_candidate
+    else:
+        M=Screen(edges,d,sk,c,norm,spec,master,settings["oversampling"])
     theta=np.zeros((len(d["seed"]),M.nq+2))
     for night in np.unique(d["seed"]):
         theta[d["seed"]==night,:M.nq]=np.median(q[train[od["seed"][train]==night]],axis=0)
@@ -234,7 +292,7 @@ def main():
     prior=(a.smooth*(D.T@D)+a.anchor*sparse.eye(n)).toarray()
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=3,**prov,resolution_fit_sha256=sha(state),width=a.width,spacing=a.spacing,smooth=a.smooth,anchor=a.anchor,amplitudes=a.amplitudes,
+    meta=dict(version=4,atmosphere_fit_sha256=atmosphere_hash,atmosphere_candidate=atmosphere_name,correction_exterior_fraction=exterior,**prov,resolution_fit_sha256=sha(state),width=a.width,spacing=a.spacing,smooth=a.smooth,anchor=a.anchor,amplitudes=a.amplitudes,
         oversampling=settings["oversampling"],oot_ids=ids.tolist(),it_ids=it.tolist(),skip_transit=a.skip_transit,transit_injection=a.transit_injection,
         limitations="Conditional signed linearized planet scores at independently reprofiled no-planet nuisance fits; fixed stellar spectrum, no stellar uncertainty propagation, independent pixel weights, no nonlinear joint certification. Mean spline coefficient fixed to zero as differential depth gauge; no absolute transit depth. Reused validation/test exposures, descriptive controls not calibrated false alarm probabilities.")
     sf=out/"settings.json"
