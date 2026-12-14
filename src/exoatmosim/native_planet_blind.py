@@ -317,12 +317,22 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     output.mkdir()
     (output/"fit_settings.json").write_text(json.dumps(dict(segment=segment,variant=variant,stellar_spacing_kms=spacing,stellar_penalty=stellar_penalty,planet_spacing_kms=a.planet_spacing,planet_smooth=a.planet_smooth,planet_anchor=a.planet_anchor,oversampling=cfg["oversampling"],tolerance=tol,iterations=a.iterations,orbit="fixed",normalization=norm),indent=2))
     sig=J.sig.copy(); weights=J.w.copy()
+    bounded=cfg.get("bounded_stellar",False)
+    if bounded:
+        from .observing.native_bounded_profile import optimize_bounded,support_atlas
+        def stellar_fit(*args,**kwargs): return optimize_bounded(*args,**kwargs,output=output)
+    else: stellar_fit=optimize_profile
     try:
-        c,q,transfer=initialize(J,d,oot,selection,spacing,stellar_penalty)
-        c,q,warm=optimize_profile(J,oot,c,q,stellar_penalty,80,"oot",tol=tol)
-        if warm[-1]["status"]!="stationarity_verified": raise RuntimeError("Warm fit not certified")
+        c,q,transfer=initialize(J,d,oot,selection,spacing,stellar_penalty,bounded=bounded)
+        (output/"warm_transfer.json").write_text(json.dumps(transfer,indent=2))
+        if bounded:
+            initial=output/"initial_support"; initial.mkdir()
+            support_atlas(J,oot,c,q,d,initial,"Transferred selection")
+        c,q,warm=stellar_fit(J,oot,c,q,stellar_penalty,80,"oot",tol=tol)
+        if not bounded and warm[-1]["status"]!="stationarity_verified": raise RuntimeError("Warm fit not certified")
         (output/"warm_transfer.json").write_text(json.dumps(transfer,indent=2))
     except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
+        if bounded: raise RuntimeError("Bounded OOT initialization or fit failed; preserve diagnostics, no silent cold restart") from exc
         print("Warm initialization fallback",repr(exc),flush=True)
         c=np.ones(J.n); q=np.zeros((len(d["weight"]),J.nuisance_size)); warm=[]
         for floor,lam in ((.01,max(stellar_penalty,1e-4)),(.001,max(stellar_penalty,1e-6)),(1e-6,stellar_penalty)):
@@ -333,7 +343,11 @@ def fit_observation_arrays(edges,d,cfg,master,output,spacing,stellar_penalty,sel
     (output/"oot_history.json").write_text(json.dumps(warm,indent=2))
     from .observational_component_plots import save_components
     save_components(J,c,q,d,a.output/"oot_components",ids=oot,status=warm[-1]["status"])
+    if bounded:
+        support_atlas(J,oot,c,q,d,output,"Final OOT: "+warm[-1]["status"])
     if warm[-1]["status"]!="stationarity_verified": raise RuntimeError("OOT fit not certified")
+    if bounded and warm[-1].get("stellar_bound_count",0):
+        raise RuntimeError("OOT bounded optimum touches stellar limits; inspect support before planetary extraction")
     train=list(oot); val=[]; test=[]
     for seed in sorted(a.seeds):
         ids=np.flatnonzero((d["seed"]==seed)&(d["weight"]>0))
