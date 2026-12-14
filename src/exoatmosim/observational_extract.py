@@ -212,7 +212,18 @@ def worker(plan,k):
     cfg=plan["config"]; out=Path(plan["output"]); master=Path(plan["master"])
     edges,d=load([Path(x) for x in plan["observations"]],cfg,k)
     sel=out/f"selection_{k:02d}"
-    spacing,lam=select(edges,d,cfg,master,sel)
+    if cfg.get('reuse_selection'):
+        import shutil
+        source=Path(cfg['reuse_selection'])/f'selection_{k:02d}'
+        for n,digest in cfg['selection_hashes'][str(k)].items():
+            if sha(source/n)!=digest: raise ValueError('Selection source changed')
+        shutil.copytree(source,sel)
+        for n,digest in cfg['selection_hashes'][str(k)].items():
+            if sha(sel/n)!=digest: raise ValueError('Selection copy changed')
+        report=json.loads((sel/'selection.json').read_text())
+        spacing,lam=report['selected_spacing_kms'],report['selected_penalty']
+    else:
+        spacing,lam=select(edges,d,cfg,master,sel)
     root=out/f"segment_{k:02d}"
     fit_observation_arrays(edges,d,cfg,master,root,spacing,lam,sel,k)
     rank=export(root)
@@ -232,6 +243,8 @@ def main(argv=None):
     p.add_argument("--wavelength-medium",choices=["air","vacuum"])
     p.add_argument("--wavelength-unit",choices=["nm"])
     p.add_argument('--fit-throughput',action='store_true',help='Fit a positive scalar per exposure; differential transit spectrum only')
+    p.add_argument('--bounded-stellar',action='store_true')
+    p.add_argument('--reuse-selection',type=Path,help='Previous extraction with identical inputs and physical settings')
     a=p.parse_args(argv)
     segments=sorted(set(a.segments)) if a.segments is not None else list(range(21))
     if any(k not in range(21) for k in segments): p.error("Segment indices must be 0 through 20")
@@ -269,6 +282,16 @@ def main(argv=None):
     plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
     if cfg.get('fit_throughput',False): plan['limitations']+=' Scalar throughput profiled per exposure; absolute stellar and broadband transit normalization not measured.'
     if segments!=list(range(21)): plan["segments"]=segments
+    if a.bounded_stellar: cfg['bounded_stellar']=True
+    if a.reuse_selection:
+        previous=a.reuse_selection.resolve()
+        if previous==out: raise ValueError('Reuse selection requires separate output')
+        old=json.loads((previous/'extraction_manifest.json').read_text())
+        for key in ('observations','master_sha256','input_sha256','orbit'):
+            if old[key]!=plan[key]: raise ValueError(f'Selection provenance differs: {key}')
+        if old['config']!={k:v for k,v in cfg.items() if k!='bounded_stellar'}: raise ValueError('Selection configuration differs')
+        cfg['reuse_selection']=str(previous)
+        cfg['selection_hashes']={str(k):{n:sha(previous/f'selection_{k:02d}'/n) for n in ('selection.json','selected_training.npz')} for k in segments}
     diagnostics=[]
     for r in roots:
         t,am,vs,vp,w=metadata(r,cfg)
