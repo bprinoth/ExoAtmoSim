@@ -35,6 +35,7 @@ def main():
     p.add_argument("--hybrid-sigmas",nargs="+",type=float,default=[.3,1.])
     p.add_argument("--iterations",type=int,default=40)
     p.add_argument("--resume",action="store_true")
+    p.add_argument("--preflight-exposure",type=int,help="Fit just this OOT training index at initial physical model; no joint fit")
     a=p.parse_args()
     if a.width<0 or min([a.telluric_spacing]+a.hybrid_sigmas)<=0 or a.iterations<1: raise ValueError("Invalid settings")
     edges,d,cfg,master,norm,spec,_,train,val,test,score,prov=inputs(a.source.resolve())
@@ -52,7 +53,7 @@ def main():
     os=settings["oversampling"]
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=1,**prov,resolution_fit_sha256=sha(state),width=a.width,oversampling=os,telluric_spacing=a.telluric_spacing,
+    meta=dict(version=2,preflight_exposure=a.preflight_exposure,**prov,resolution_fit_sha256=sha(state),width=a.width,oversampling=os,telluric_spacing=a.telluric_spacing,
         hybrid_sigmas=a.hybrid_sigmas,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
         limitations="OOT only. Fixed R, free offset/stretch. Combined PCHIP library split by dry/wet fractions before positive shared opacity multipliers. Reused validation partition. Strict existing REAL01e local and shared certification unchanged. Stellar basis mixing approximate, not a hard band limit.")
     sf=out/"settings.json"
@@ -85,6 +86,14 @@ def main():
                 q=np.zeros((len(d["seed"]),M.nq+3)); q[:,:M.nq]=q0
             L,relative=regularization(M,train,spec["lam"],spec["anchor"],sigma,10.)
             print("Starting",name,M.ns,M.nt,flush=True)
+            if a.preflight_exposure is not None:
+                i=a.preflight_exposure
+                if i not in train: raise ValueError("Preflight exposure must belong to OOT training partition")
+                M.check_id=i
+                qi,r,A,Q=M.row(i,z,q[i],design=True)
+                result=dict(status="local_preflight_passed",exposure=i,chi2_per_pixel=float(r@r/len(r)),parameters=qi.tolist(),design_shape=list(A.shape))
+                atomic_json(out/"preflight.json",result); print(json.dumps(result),flush=True)
+                lock.close(); return
             z,q,h,status=optimize(M,train,z,q,L,folder,a.iterations,a.resume)
             physical=M.mix@np.exp(z[:M.ns])
             save(sp,z=z,q=q,stellar_knots=M.sk,telluric_knots=M.tk,physical_coefficients=physical,
@@ -107,6 +116,8 @@ def main():
         except (RuntimeError,ValueError,np.linalg.LinAlgError) as exc:
             result=dict(name=name,mode=mode,status="failed",error=str(exc),eligible=False)
             atomic_json(folder/"failure.json",result)
+            if a.preflight_exposure is not None:
+                atomic_json(out/"preflight.json",result); raise
         records.append(result); atomic_json(out/"progress.json",records); print(json.dumps(result),flush=True)
         if "M" in locals(): del M
         gc.collect()
