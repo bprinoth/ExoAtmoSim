@@ -76,8 +76,10 @@ class Model(Screen):
         mults=None
         if self.mode=="hybrid": mults=(np.exp(self.T@z[self.ns:self.ns+self.nt0]),np.exp(self.T@z[self.ns+self.nt0:]))
         free=np.arange(len(q)) if self.mode!="empirical" else np.delete(np.arange(len(q)),1)
+        if getattr(self,"fixed_resolution",False): free=free[free!=len(q)-1]
         lo=self.ql[free]; hi=self.qh[free]
         fixed=q.copy()
+        if getattr(self,"fixed_resolution",False): fixed[-1]=0.
         if self.mode=="empirical": fixed[1]=0.
         def unpack(v):
             a=fixed.copy(); a[free]=v; return a
