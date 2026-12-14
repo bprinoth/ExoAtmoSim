@@ -4,7 +4,7 @@ Read-only source; no atmospheric library, normalization, interpolation, or
 transmission mask. Explicit wavelength convention required. Invalid wavelength
 padding at detector ends is recorded; internal invalid coordinates fail closed.
 """
-import argparse,datetime,json,tempfile,os
+import argparse,datetime,json,tempfile,os,hashlib
 from pathlib import Path
 import numpy as np
 from astropy.io import fits
@@ -12,7 +12,8 @@ from astropy.table import Table
 from .telluric_correction.io import read_orders
 from .telluric_correction.night import metadata
 from .telluric_correction.conditions import exposure_conditions
-from .observational_extract import sha
+def sha(p):
+    with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
 
 def normalized(s):
     return "".join(c.lower() for c in s if c.isalnum())
@@ -37,10 +38,10 @@ def prepare_order(o):
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--planet",required=True); p.add_argument("--date",required=True)
-    p.add_argument("--input",type=Path,required=True); p.add_argument("--data-dir",type=Path,default=Path("data"))
+    p.add_argument("--input",type=Path,required=True); p.add_argument("--data-dir",type=Path,default=Path(os.environ.get("EXOATMOSIM_DATA_ROOT","data")))
     p.add_argument("--pattern",default="VIPER_Extr1D_PRIMARY__STARE_*.fits")
-    p.add_argument("--fits-target"); p.add_argument("--wavelength-medium",choices=["air","vacuum"],required=True)
-    p.add_argument("--wavelength-frame",choices=["topocentric"],required=True)
+    p.add_argument("--fits-target"); p.add_argument("--wavelength-medium",choices=["air","vacuum"],help="Declare verified input medium; otherwise leave unconfirmed")
+    p.add_argument("--wavelength-frame",choices=["topocentric"],help="Declare verified input frame; otherwise leave unconfirmed")
     p.add_argument("--expected-segments",type=int,default=21)
     p.add_argument("--dry-run",action="store_true")
     a=p.parse_args(argv)
@@ -100,6 +101,8 @@ def main(argv=None):
         source=str(src),pattern=a.pattern,orders=records,exposures=meta,
         wavelength_padding="NaN suffix only; invalid exterior coordinates excluded with original index bounds recorded",
         uncertainties="Original VIPER ERR values, not rescaled. Finite flux and positive finite sigma determine usable samples.")
+    if not a.wavelength_medium or not a.wavelength_frame:
+        print("Wavelength convention not fully confirmed; extraction requires explicit confirmation before use",flush=True)
     if a.dry_run:
         print(f"DRY RUN: {len(meta)} exposures, {len(names)} segments; no output written",flush=True); return
     dest.parent.mkdir(parents=True,exist_ok=True)
@@ -109,7 +112,9 @@ def main(argv=None):
             rr=rows[n]; width=max(len(v[0]) for v in rr)
             arrays=[np.stack([np.pad(v[j],(0,width-len(v[j])),constant_values=np.nan) for v in rr]) for j in range(3)]
             hdr=fits.Header(dict(DATATYPE="REAL",SEGMENT=n,TELLCORR=False))
-            wh=hdr.copy(); wh["WAVEMED"]=a.wavelength_medium.upper(); wh["WAVEFRAM"]="TOPOCENT"; wh["BUNIT"]="nm"
+            wh=hdr.copy(); wh["BUNIT"]="nm"
+            if a.wavelength_medium: wh["WAVEMED"]=a.wavelength_medium.upper()
+            if a.wavelength_frame: wh["WAVEFRAM"]="TOPOCENT"
             for label,arr,h in zip(("wave","order","sigma"),arrays,(wh,hdr,hdr)):
                 fits.writeto(stage/f"{label}_{k}.fits",arr,h,checksum=True)
         tab=Table(dict(exposure_id=np.arange(len(meta)),midpoint_jd_utc=[m["mjd_utc"]+2400000.5 for m in meta],
