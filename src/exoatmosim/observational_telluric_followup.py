@@ -49,6 +49,12 @@ class ProfiledModel(Model):
                 ans=minimize_scalar(cost,bounds=(grid[j-1],grid[j+1]),method="bounded",
                     options=dict(xatol=1e-10,maxiter=150))
                 if ans.success: candidates.append((float(ans.fun),float(ans.x)))
+        # Check intervals adjacent to endpoints as well: a narrow minimum
+        # between a boundary and the first interior sample can otherwise be missed.
+        for left,right in ((grid[0],grid[1]),(grid[-2],grid[-1])):
+            edge=minimize_scalar(cost,bounds=(left,right),method="bounded",
+                options=dict(xatol=1e-10,maxiter=150))
+            if edge.success: candidates.append((float(edge.fun),float(edge.x)))
         # Also refine the interval surrounding the previous solution.
         j=int(np.clip(np.searchsorted(grid,q[1]),1,len(grid)-1))
         ans=minimize_scalar(cost,bounds=(grid[max(0,j-2)],grid[min(len(grid)-1,j+1)]),
@@ -148,7 +154,7 @@ def audit(plan,rows,out):
         B=BSpline.design_matrix(x,k,3)
         mask=(B@(support>.01*np.median(support[support>0])).astype(float))>.99
         x=x[mask]; empirical=BSpline(k,t,3)(x)
-        w,dry,wet,ref,names,meta=load_master(master,float(np.exp(x[0])-.5),float(np.exp(x[-1])+.5))
+        w,dry,wet,ref,names,meta=load_master(master,float(np.exp(x[0])-1.),float(np.exp(x[-1])+1.))
         lw=np.log(w); D=PchipInterpolator(lw,dry); W=PchipInterpolator(lw,wet)
         def compare(xx):
             # Free signed constant accounts for grey opacity convention;
@@ -227,7 +233,7 @@ def main():
         chosen=list(best.values())
         write(sf,dict(settings,snapshot=[dict(name=r["name"],sha256=r["fit_sha256"]) for r,f in chosen]))
     if a.mode=="audit":
-        audit(plan,chosen,out); return
+        audit(plan,chosen,out); lock.close(); return
     records=[]
     cfg=plan["config"]
     for r,state in chosen:
