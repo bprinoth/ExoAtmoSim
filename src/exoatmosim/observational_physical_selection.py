@@ -20,8 +20,15 @@ def anchor_rows(J,ids,strength):
         A=J.detector(i)[J.g[i]]@J.B[i].multiply(J.transmission(i,np.zeros(J.nuisance_size))[:,None]).tocsr()
         A=A.multiply(J.w[i,J.g[i],None])
         raw+=np.asarray(A.power(2).sum(axis=0)).ravel()
-    ref=float(np.median(raw[raw>0]))
+    positive=raw[raw>0]
+    if not len(positive): raise ValueError("No training coverage for stellar basis")
+    ref=float(np.median(positive))
+    covered=np.flatnonzero(raw>=.01*ref)
+    if not len(covered): raise ValueError("No supported stellar coefficients")
     weak=np.clip(1-raw/(.01*ref),0,1)
+    # Anchor contiguous exterior tails only. Interior telluric gaps stay
+    # governed by the tested stellar curvature penalty.
+    weak[covered[0]:covered[-1]+1]=0.
     return sparse.diags(np.sqrt(strength*ref*weak),format="csr"),raw/ref,weak
 
 def transfer(J,start):
@@ -37,7 +44,30 @@ def transfer(J,start):
     qq=np.zeros((len(q),J.nuisance_size)); n=min(q.shape[1],qq.shape[1]); qq[:,:n]=q[:,:n]
     return c,qq
 
-def atlas(J,c,q,ids,score,d,relative,out):
+def validation(J,c,q,ids,score,d):
+    """One calibration fit per exposure; score disjoint native pixels only."""
+    saved=[]
+    for i in ids:
+        g=J.g[i].copy(); wt=J.w[i].copy(); hold=g&score[i]; cal=g&~score[i]
+        if min(hold.sum(),cal.sum())<10: raise ValueError("Insufficient calibration or score pixels")
+        try:
+            J.g[i]=cal; J.w[i]=np.where(cal,wt,0.)
+            qi,*_=local(J,i,np.log(c),q[i],True)
+        finally: J.g[i]=g; J.w[i]=wt
+        pred=J.predict(i,c,qi)
+        residual=(J.y[i]-pred)[hold]
+        e=J.edges if J.edges.ndim==1 else J.edges[i]
+        wd=(e[:-1]+e[1:])/2
+        saved.append(dict(i=int(i),night=int(d["seed"][i]),exposure=int(d["exposure"][i]),wavelength=wd,
+            observed=J.y[i],predicted=pred,hold=hold,valid=g,weights=wt,q=qi,
+            squared=float(residual@residual),chi2=float(np.sum((residual*wt[hold])**2)),count=int(hold.sum())))
+    def summarize(rows):
+        n=sum(r["count"] for r in rows)
+        return dict(chi2_per_valid=sum(r["chi2"] for r in rows)/n,rms_ppm=1e6*np.sqrt(sum(r["squared"] for r in rows)/n),valid=n)
+    by_night=[dict(night=int(n),**summarize([r for r in saved if r["night"]==n])) for n in np.unique(d["seed"][ids])]
+    return summarize(saved),by_night,saved
+
+def atlas(J,c,q,ids,score,d,relative,weak,out,saved):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -46,22 +76,15 @@ def atlas(J,c,q,ids,score,d,relative,out):
     s=B@c
     broad=gaussian_filter1d(s,1/(J.R*np.sqrt(8*np.log(2)))/(x[1]-x[0]))
     support=B@relative
+    anchor=B@weak
+    nights=np.unique(d["seed"][ids])
     chosen=[]
-    for night in np.unique(d["seed"][ids]):
-        ii=ids[d["seed"][ids]==night]; i=int(ii[len(ii)//2])
-        g=J.g[i].copy(); wt=J.w[i].copy(); hold=g&score[i]
-        try:
-            J.g[i]=g&~score[i]; J.w[i]=np.where(J.g[i],wt,0.)
-            qi,*_=local(J,i,np.log(c),q[i],True)
-        finally: J.g[i]=g; J.w[i]=wt
-        shift=1+J.rv[i]/C
-        e=J.edges if J.edges.ndim==1 else J.edges[i]
-        wd=(e[:-1]+e[1:])/2/shift
-        pred=J.predict(i,c,qi)
-        T=np.exp(-J.tau(i,qi))
+    for night in nights:
+        rows=[r for r in saved if r["night"]==night]; r=rows[len(rows)//2]
+        i=r["i"]; qi=r["q"]; shift=1+J.rv[i]/C
         # Diagnostic effective transmission, not an optical-depth convolution.
-        td=J.detector(i)@T
-        chosen.append((night,wd,J.y[i],pred,td,hold,g,wt,qi))
+        td=J.detector(i)@np.exp(-J.tau(i,qi))
+        chosen.append((night,r["wavelength"]/shift,r["observed"],r["predicted"],td,r["hold"],r["valid"],r["weights"],qi))
     windows=[("full",w[0],w[-1])]
     for center in (2261.5,2264.,2268.3,2270.2,2272.2,2274.5):
         if w[0]<center<w[-1]: windows.append((str(center),center-.35,center+.35))
@@ -79,26 +102,38 @@ def atlas(J,c,q,ids,score,d,relative,out):
         ax[2].set_ylabel("Pixel telluric transmission"); ax[2].legend()
         ax[3].set_ylabel("Detector flux (normalized)"); ax[3].legend(ncol=3)
         ax[4].axhline(0,color="k",lw=.5); ax[4].set(ylabel="Held-out residual / sigma",xlabel="Stellar rest vacuum nm",xlim=(lo,hi)); ax[4].legend()
+        fig.suptitle("Validation exposure per night | nuisance fit on calibration pixels only")
         fig.savefig(out/f"spectral_atlas_{label}.png",dpi=140); plt.close(fig)
-    fig,ax=plt.subplots(2,1,figsize=(13,5),sharex=True,layout="constrained")
-    ax[0].plot(w,s); ax[0].set(ylim=(0,2),ylabel="Stellar flux")
-    ax[1].plot(w,np.maximum(support,1e-4)); ax[1].axhline(.01,ls="--"); ax[1].set(yscale="log",ylim=(1e-4,max(2,float(support.max()))),ylabel="Fixed support / median",xlabel="Stellar rest vacuum nm")
+    fig,ax=plt.subplots(3,1,figsize=(13,7),sharex=True,layout="constrained")
+    ax[0].plot(w,s); ax[0].set(ylabel="Stellar flux, full range")
+    ax[1].plot(w,s); ax[1].set(ylim=(0,2),ylabel="Stellar flux, zoom")
+    ax[2].plot(w,np.maximum(support,1e-4),label="Fixed support / median"); ax[2].axhline(.01,ls="--")
+    ax[2].fill_between(w,0,1,where=anchor>0,transform=ax[2].get_xaxis_transform(),alpha=.12,color="orange",label="Exterior anchor region (if enabled)")
+    ax[2].set(yscale="log",ylim=(1e-4,max(2,float(support.max()))),ylabel="Relative support",xlabel="Stellar rest vacuum nm"); ax[2].legend()
     fig.savefig(out/"coverage.png",dpi=140); plt.close(fig)
-    # Held-out pixel residuals in actual wavelength coordinates, no resampling.
-    fig,ax=plt.subplots(len(np.unique(d["seed"][ids])),1,figsize=(13,8),squeeze=False,layout="constrained")
-    for a,night in zip(ax[:,0],np.unique(d["seed"][ids])):
-        for j,i in enumerate(ids[d["seed"][ids]==night]):
-            g=J.g[i].copy(); wt=J.w[i].copy(); hold=g&score[i]
-            try:
-                J.g[i]=g&~score[i]; J.w[i]=np.where(J.g[i],wt,0.)
-                qi,*_=local(J,i,np.log(c),q[i],True)
-            finally: J.g[i]=g; J.w[i]=wt
-            e=J.edges if J.edges.ndim==1 else J.edges[i]
-            wd=(e[:-1]+e[1:])/2
-            z=((J.y[i]-J.predict(i,c,qi))*wt)[hold]
-            im=a.scatter(wd[hold],np.full(hold.sum(),j),c=z,s=2,cmap="RdBu_r",vmin=-5,vmax=5,rasterized=True)
+    fig,ax=plt.subplots(len(nights),1,figsize=(13,8),squeeze=False,layout="constrained")
+    for a,night in zip(ax[:,0],nights):
+        for j,r in enumerate([v for v in saved if v["night"]==night]):
+            hold=r["hold"]; z=((r["observed"]-r["predicted"])*r["weights"])[hold]
+            im=a.scatter(r["wavelength"][hold],np.full(hold.sum(),j),c=z,s=2,cmap="RdBu_r",vmin=-5,vmax=5,rasterized=True)
         a.set(title=f"Night {night}",ylabel="Validation exposure",xlabel="Observer vacuum nm"); fig.colorbar(im,ax=a,label="Residual / sigma")
     fig.savefig(out/"heldout_residual_map.png",dpi=140); plt.close(fig)
+    fig,ax=plt.subplots(4,1,figsize=(13,10),layout="constrained")
+    for night in nights:
+        rows=[r for r in saved if r["night"]==night]; qi=np.stack([r["q"] for r in rows])
+        exp=[r["exposure"] for r in rows]
+        for j,label in enumerate(("Dry column scale","Wet column scale","Scalar throughput")):
+            ax[j].plot(exp,np.exp(qi[:,j]),".-",ms=3,label=f"Night {night}"); ax[j].set(ylabel=label,xlabel="Exposure index")
+        dx=J.x[::max(1,len(J.x)//2000)]
+        pol=J.poly[:J.degree,::max(1,len(J.x)//2000)]
+        shape=np.exp(qi[:,3:]@pol)
+        a,b,cq=np.percentile(shape,[5,50,95],axis=0)
+        line,=ax[3].plot(np.exp(dx),b,label=f"Night {night}"); ax[3].fill_between(np.exp(dx),a,cq,color=line.get_color(),alpha=.15)
+    ax[3].set(xlabel="Observer vacuum nm",ylabel="Relative chromatic throughput")
+    for a in ax: a.legend()
+    fig.suptitle("Atmospheric / throughput nuisance estimates from calibration pixels")
+    fig.savefig(out/"atmospheric_columns_and_throughput.png",dpi=140); plt.close(fig)
+
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
@@ -129,7 +164,7 @@ def main(argv=None):
         np.testing.assert_array_equal(report[key],v)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    settings=dict(version=1,source=str(source),manifest_sha256=sha(manifest),selection_sha256=sha(sel/"selection.json"),warm_sha256=sha(warm),iterations=a.iterations,segment=a.segment,train=train.tolist(),validation=val.tolist(),reserved_test=test.tolist(),anchor_threshold=.01,anchor_strengths=[0.,.01,.1],spacings=[1.,1.5,2.,3.],penalties=[100.,10.],degrees=[0,1,2],tolerance=.005)
+    settings=dict(version=2,source=str(source),manifest_sha256=sha(manifest),selection_sha256=sha(sel/"selection.json"),warm_sha256=sha(warm),iterations=a.iterations,segment=a.segment,train=train.tolist(),validation=val.tolist(),reserved_test=test.tolist(),anchor_threshold=.01,anchor_region="contiguous exterior tails only",anchor_strengths=[0.,.01,.1],spacings=[1.,1.5,2.,3.],penalties=[100.,10.],degrees=[0,1,2],tolerance=.005)
     if (out/"settings.json").exists():
         if json.loads((out/"settings.json").read_text())!=settings: raise ValueError("Resume settings changed")
     else: atomic_json(out/"settings.json",settings)
@@ -139,6 +174,7 @@ def main(argv=None):
         dest=out/name; dest.mkdir(exist_ok=True)
         result=dest/"result.json"; state=dest/"fit.npz"
         if result.exists():
+            if not a.resume: raise FileExistsError(result)
             rec=json.loads(result.read_text())
             if rec["spec"]!=spec: raise ValueError("Candidate settings changed")
             records.append(rec)
@@ -147,6 +183,13 @@ def main(argv=None):
                 with np.load(state,allow_pickle=False) as f: return rec,(f["knots"],f["c"],f["q"])
             return rec,None
         rec=dict(name=name,spec=spec,status="failed",eligible=False)
+        # Keep any interrupted checkpoint instead of overwriting it. The
+        # candidate restarts from the same deterministic parent.
+        if (dest/"bounded_accepted.npz").exists():
+            import time
+            dest.rename(dest.with_name(dest.name+f".interrupted_{time.time_ns()}"))
+            dest.mkdir()
+        print("Starting",name,json.dumps(spec),flush=True)
         try:
             J=build(edges,d,cfg,master,spec["spacing"],norm,spec)
             L,relative,weak=anchor_rows(J,train,spec["anchor"])
@@ -156,14 +199,18 @@ def main(argv=None):
             np.savez_compressed(state,knots=J.knots,c=c,q=q,relative_support=relative,anchor_weights=weak)
             rec["fit_sha256"]=sha(state)
             save_components(J,c,q,d,dest,ids=train,status=rec["status"])
-            atlas(J,c,q,val,score,d,relative,dest)
-            if rec["status"]=="stationarity_verified":
-                v,_=heldout(J,val,c,q,score); rec["validation"]=v
-                rec["by_night"]=[heldout(J,val[d["seed"][val]==n],c,q,score)[0] for n in np.unique(d["seed"][val])]
-                rec["balanced_validation"]=float(np.mean([v["chi2_per_valid"] for v in rec["by_night"]]))
-                rec["stellar_bound_count"]=int(np.sum((c<=1e-4*(1+1e-8))|(c>=20*(1-1e-8))))
-                rec["atmospheric_bound_counts"]=np.sum((q[train]<=J.nuisance_bounds[0]+1e-7)|(q[train]>=J.nuisance_bounds[1]-1e-7),axis=0).tolist()
-                rec["eligible"]=rec["stellar_bound_count"]==0
+            rec["exterior_anchor_coefficients"]=int(np.sum(weak>0))
+            rec["stellar_bound_count"]=int(np.sum((c<=1e-4*(1+1e-8))|(c>=20*(1-1e-8))))
+            v,by_night,saved=validation(J,c,q,val,score,d)
+            rec["validation"]=v; rec["by_night"]=by_night
+            rec["balanced_validation"]=float(np.mean([v["chi2_per_valid"] for v in by_night]))
+            rec["atmospheric_bound_counts"]=np.sum((q[train]<=J.nuisance_bounds[0]+1e-7)|(q[train]>=J.nuisance_bounds[1]-1e-7),axis=0).tolist()
+            vq=np.stack([r["q"] for r in saved])
+            rec["validation_nuisance_bound_counts"]=np.sum((vq<=J.nuisance_bounds[0]+1e-7)|(vq>=J.nuisance_bounds[1]-1e-7),axis=0).tolist()
+            rec["nuisance_names"]=["log_dry","log_wet","log_scalar"]+["chromatic_"+str(j+1) for j in range(J.degree)]
+            atomic_json(dest/"validation_columns.json",[dict(night=r["night"],exposure=r["exposure"],q=r["q"].tolist(),chi2_per_valid=r["chi2"]/r["count"],valid=r["count"]) for r in saved])
+            atlas(J,c,q,val,score,d,relative,weak,dest,saved)
+            rec["eligible"]=rec["status"]=="stationarity_verified" and rec["stellar_bound_count"]==0
             fit=(J.knots.copy(),c,q) if rec["eligible"] else None
         except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
             rec.update(error=str(exc),eligible=False); fit=None
