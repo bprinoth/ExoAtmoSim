@@ -112,38 +112,48 @@ def metadata(root,cfg):
     return t,am,vs,vp,w
 
 def load(roots,cfg,k):
-    blocks=[]; grids=[]
+    blocks=[]; grids=[]; segment_names=[]
     for night,root in enumerate(roots):
         t,am,vs,vp,weight=metadata(root,cfg)
-        y=fits.getdata(root/f"order_{k}.fits").astype(float)
-        s=fits.getdata(root/f"sigma_{k}.fits").astype(float)
+        y,fh=fits.getdata(root/f"order_{k}.fits",header=True)
+        y=y.astype(float)
+        s,sh=fits.getdata(root/f"sigma_{k}.fits",header=True)
+        s=s.astype(float)
         w,h=fits.getdata(root/f"wave_{k}.fits",header=True)
         if y.ndim!=2 or s.shape!=y.shape or len(y)!=len(t): raise ValueError("Invalid flux or sigma shape")
-        if w.ndim==2:
-            if w.shape!=y.shape or not np.all(w==w[0]): raise ValueError("Different exposure grids not implemented; no resampling allowed")
-            w=w[0]
-        if w.shape!=(y.shape[1],) or not np.isfinite(w).all() or np.any(w<=0) or np.any(np.diff(w)<=0): raise ValueError("Invalid wavelength grid")
+        if w.ndim==1: w=np.broadcast_to(w,y.shape)
+        if w.shape!=y.shape: raise ValueError("Invalid native wavelength shape")
         if str(h.get("WAVEFRAM",cfg.get("wavelength_frame",""))).upper() not in ("TOPOCENT","TOPOCENTRIC"): raise ValueError("Require confirmed topocentric wavelengths")
         medium=str(h.get("WAVEMED",cfg.get("wavelength_medium",""))).lower()
         if medium not in ("air","vacuum") or h.get("BUNIT",cfg.get("wavelength_unit"))!="nm": raise ValueError("Require confirmed wavelength medium and nm units")
-        e=vacuum(pixel_edges(w),medium)
-        grids.append(e)
+        names={str(header["SEGMENT"]) for header in (h,fh,sh) if "SEGMENT" in header}
+        if len(names)>1: raise ValueError("Inconsistent segment headers")
+        segment_names.extend(names)
         if np.any(np.isfinite(s)&(s<0)): raise ValueError("Negative sigma")
         g=np.isfinite(y)&np.isfinite(s)&(s>0)
+        counts=[]; ee=[]
+        for i,row in enumerate(w):
+            valid=np.isfinite(row)&(row>0)
+            n=int(valid.sum())
+            if n<2 or not valid[:n].all() or not np.isnan(row[n:]).all() or np.any(np.diff(row[:n])<=0):
+                raise ValueError(f"Invalid native wavelength grid: {root}, segment {k}, exposure {i}")
+            if g[i,n:].any(): raise ValueError("Usable measurements beyond native wavelength coverage")
+            counts.append(n)
+            e=vacuum(pixel_edges(row[:n]),medium)
+            ee.append(np.pad(e,(0,y.shape[1]+1-len(e)),constant_values=np.nan))
+        grids.append(np.stack(ee))
         if not np.all(g.any(axis=1)): raise ValueError("Exposure without valid pixels")
-        blocks.append(dict(y=y,sigma=s,valid=g,rv=vs,vp=vp,weight=weight,am=am,seed=np.full(len(t),night),exposure=np.arange(len(t))))
+        blocks.append(dict(y=y,sigma=s,valid=g,rv=vs,vp=vp,weight=weight,am=am,seed=np.full(len(t),night),exposure=np.arange(len(t)),native_pixel_count=np.asarray(counts,dtype=int)))
+    if len(set(segment_names))>1: raise ValueError(f"Detector segment identity differs across nights: {segment_names}")
     width=max(b["y"].shape[1] for b in blocks)
     for b in blocks:
-        count=b["y"].shape[1]
-        b["native_pixel_count"]=np.full(len(b["y"]),count,dtype=int)
-        pad=width-count
+        pad=width-b["y"].shape[1]
         if pad:
             b["y"]=np.pad(b["y"],((0,0),(0,pad)),constant_values=0.)
             b["sigma"]=np.pad(b["sigma"],((0,0),(0,pad)),constant_values=1.)
             b["valid"]=np.pad(b["valid"],((0,0),(0,pad)),constant_values=False)
-    edges=grids[0] if all(np.array_equal(e,grids[0]) for e in grids) else np.concatenate([
-        np.broadcast_to(np.pad(e,(0,width+1-len(e)),constant_values=np.nan),(len(b["y"]),width+1))
-        for e,b in zip(grids,blocks)])
+    edges=np.concatenate([np.pad(e,((0,0),(0,width+1-e.shape[1])),constant_values=np.nan) for e in grids])
+    if np.isfinite(edges).all() and np.all(edges==edges[0]): edges=edges[0].copy()
     return edges,{k:np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
 
 def make_joint(edges,d,cfg,master,spacing,ids,norm):
