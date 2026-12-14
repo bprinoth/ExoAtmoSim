@@ -153,7 +153,8 @@ class Model(Screen):
             for alpha in 2.**-np.arange(20):
                 trial=np.clip(v+alpha*step/scale,lo,hi)
                 rt=residual(trial)
-                if rt@rt<r@r:
+                # Difference of squares avoids loss of tiny objective decreases.
+                if (rt-r)@(rt+r)<0:
                     v=trial; accepted=True; break
             if not accepted: break
         q=unpack(v); r=residual(v); V=jac(v)
