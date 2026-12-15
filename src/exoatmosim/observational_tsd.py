@@ -77,7 +77,7 @@ class Resolved(Screen):
         am=self.d["am"][i]
         td=am*np.exp(q[0])*self.dr
         if hasattr(self,"lower_water"):
-            return td,am*np.exp(q[1])*self.lower_water,am*np.exp(q[-3])*self.upper_water
+            return td,am*np.exp(q[1])*self.lower_water,am*np.exp(q[-getattr(self,"wave_degree",1)-2])*self.upper_water
         return td,am*np.exp(q[1])*self.we
     def transmission(self,i,q):
         T=self.broaden(np.exp(-sum(self.opacity_terms(i,q))))
@@ -483,7 +483,7 @@ def main():
     p.add_argument("--performance-only",action="store_true",help="Verify operator and report timings without fitting")
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
     if a.night_share and (a.wave_degree!=3 or not a.fast or a.joint): raise ValueError("Night sharing requires cubic physical fast fit")
-    if a.wave_degree>1 and (a.vertical_water or a.hybrid_sigma>0): raise ValueError("WAVE02 isolates physical combined-column calibration")
+    if a.wave_degree>1 and a.hybrid_sigma>0: raise ValueError("Nonlinear wavelength experiments use physical opacity only")
     if a.joint and (not a.fast or a.hybrid_sigma<=0): raise ValueError("Joint requires fast hybrid")
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
     if a.iterations<1 or not np.isfinite(a.spacings).all() or min(a.spacings)<=0 or len(set(a.spacings))!=len(a.spacings): raise ValueError("Invalid settings")
@@ -557,7 +557,9 @@ def main():
                 with np.load(a.warm/f"spacing_{spacing:g}"/"accepted.npz",allow_pickle=False) as f:
                     np.testing.assert_array_equal(f["knots"],M.k)
                     c,q=f["c"].copy(),f["q"].copy()
-                    if a.vertical_water and q.shape[1]==len(M.lo)-1: q=np.insert(q,-2,q[:,1],axis=1)
+                    if a.vertical_water and not ws.get("vertical_water",False):
+                        old_degree=ws.get("wave_degree",1)
+                        q=np.insert(q,q.shape[1]-old_degree-1,q[:,1],axis=1)
                     if a.wave_degree>1 and q.shape[1]==len(M.lo)-(a.wave_degree-1): q=np.pad(q,((0,0),(0,a.wave_degree-1)))
                     if q.shape[1]!=len(M.lo): raise ValueError("Warm nuisance dimension mismatch")
                     if hasattr(M,"h") and "h" in f and len(f["h"]):
@@ -644,7 +646,7 @@ def main():
                     for night in np.unique(d["seed"][train]):
                         ii=train[d["seed"][train]==night]
                         ax.plot(d["exposure"][ii],np.exp(q[ii,1]),".-",label=f"N{night} lower")
-                        ax.plot(d["exposure"][ii],np.exp(q[ii,-3]),".--",label=f"N{night} upper")
+                        ax.plot(d["exposure"][ii],np.exp(q[ii,-a.wave_degree-2]),".--",label=f"N{night} upper")
                     ax.set(xlabel="Exposure index",ylabel="Water group opacity multiplier"); ax.legend()
                     fig.savefig(folder/"vertical_water.png",dpi=150); plt.close(fig)
             if hasattr(M,"h"):
