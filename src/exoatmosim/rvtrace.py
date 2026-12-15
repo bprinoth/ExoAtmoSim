@@ -101,7 +101,8 @@ def orbital_trace(times, *, period_days, epoch_jd, eccentricity, omega_deg,
     # Match the original simulation light-curve arithmetic, including
     # subtraction from unity before conversion to fractional planet overlap.
     light=1.-np.array([occulted_fraction(r,radius_ratio,z) for r,z in zip(rho,zp)])
-    weight=np.clip((1.-light)/radius_ratio**2,0.,1.)
+    depth=np.clip(1.-light,0.,1.)
+    weight=depth/np.max(depth) if np.max(depth)>0 else np.zeros_like(depth)
     rv=ms.KeplerRVModel()
     rv.assignValue({"per1":period_days,"K1":stellar_k_kms,"e1":e,"tau1":tau,"w1":omega,"c0":0.})
     star=np.asarray(rv.evaluate(t),float)
