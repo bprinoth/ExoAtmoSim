@@ -198,6 +198,55 @@ class Resolved(Screen):
         if not np.isfinite(err) or err>=1e-4: raise RuntimeError(f"Shared bounded KKT failed: {err:g}")
         return self.extension@c,self.geometric_support,err
 
+    def joint_step(self,ids,c,q):
+        # Profile exposure-local tangents, jointly update effective star and
+        # resolved telluric correction. The stellar grey scale is a gauge.
+        ns=self.extension.shape[1]; nh=len(self.h)
+        z=np.r_[c[self.first:self.last+1],self.h]
+        lo=np.r_[np.full(ns,1e-4),np.full(nh,-2.)]; hi=np.r_[np.full(ns,20.),np.full(nh,2.)]
+        L=sparse.block_diag((sparse.csr_matrix((0,ns)),self.L),format="csr")
+        H=(L.T@L).toarray(); grad=H@z
+        cost=float(np.sum((L@z)**2))
+        for i in ids:
+            n=len(self.geometry[i])-1; good=self.d["valid"][i,:n]; w=self.w[i,:n][good]
+            D,J=self.design(i,q[i],correction_design=c)
+            A=sparse.hstack((D@self.extension,J),format="csr")[good].multiply(w[:,None]).tocsr()
+            r=(D[good]@c-self.y[i,:n][good])*w
+            V=self.fast_prediction(i,c,q[i],True)[1][good]*w[:,None]
+            V=V[:,(q[i]>self.lo+1e-7)&(q[i]<self.hi-1e-7)]
+            if V.shape[1]:
+                U,sv,_=np.linalg.svd(V,full_matrices=False)
+                Q=U[:,sv>max(1e-12,sv[0]*1e-10)]
+            else: Q=np.empty((len(r),0))
+            X=np.asarray(A.T@Q)
+            H+=(A.T@A).toarray()-X@X.T
+            grad+=A.T@r-X@(Q.T@r); cost+=r@r
+        H=(H+H.T)/2
+        scale=np.sqrt(np.maximum(np.diag(H),1e-8))
+        H/=scale[:,None]; H/=scale[None,:]
+        g=grad/scale
+        err=kkt(z,g,lo,hi)
+        if err<1e-4: return c,q,0.,0.,err,0.
+        old=self.h.copy()
+        for damp in (1e-6,1e-4,.01,1.,100.):
+            step,_,_=dense_box(H+damp*np.eye(len(z)),g,(lo-z)*scale,(hi-z)*scale)
+            for alpha in (1.,.5,.25,.125):
+                trial=np.clip(z+alpha*step/scale,lo,hi)
+                dz=(trial-z)*scale
+                pred=float(-2*g@dz-dz@H@dz)
+                if pred<=0: continue
+                cc=self.extension@trial[:ns]; self.h=trial[ns:].copy(); qq=q.copy()
+                objective=float(np.sum((self.L@self.h)**2))
+                try:
+                    for i in ids:
+                        qq[i],v,_=self.local(i,cc,qq[i]); objective+=v
+                except RuntimeError:
+                    self.h=old.copy(); continue
+                if cost-objective>0 and (cost-objective)/pred>.1:
+                    return cc,qq,float(np.max(abs(cc-c))),float(np.max(abs(self.h-old))),err,pred
+                self.h=old.copy()
+        raise RuntimeError(f"No joint profiled descent; gradient {err:g}")
+
     def correction_step(self,ids,c,q):
         H=(self.L.T@self.L).toarray()
         g=np.asarray(H@self.h).ravel()
@@ -275,9 +324,12 @@ def main():
     p.add_argument("--iterations",type=int,default=30)
     p.add_argument("--hybrid-sigma",type=float,default=0.,help="Positive enables one shared resolved optical-depth correction; zero physical only")
     p.add_argument("--telluric-spacing",type=float,default=3.)
+    p.add_argument("--joint",action="store_true",help="Joint profiled star/correction updates; requires fast and hybrid")
+    p.add_argument("--warm",type=Path,help="Prior TSD run directory, same inputs and spacing; initialize from saved checkpoint")
     p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
     p.add_argument("--performance-only",action="store_true",help="Verify operator and report timings without fitting")
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
+    if a.joint and (not a.fast or a.hybrid_sigma<=0): raise ValueError("Joint requires fast hybrid")
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
     if a.iterations<1 or not np.isfinite(a.spacings).all() or min(a.spacings)<=0 or len(set(a.spacings))!=len(a.spacings): raise ValueError("Invalid settings")
     source=(a.source or a.manifest).resolve(); out=a.output.resolve()
@@ -303,9 +355,21 @@ def main():
         spec=dict(R=cfg["resolution"],degree=2,shifts=[0.]*len(plan["observations"]),tell_shift=0.)
         prov=dict(source=str(source),manifest_sha256=sha(source),segment=a.segment,normalization=norm,source_kind="observation_manifest")
         print(json.dumps(dict(segment=a.segment,oot_by_night=[int(np.sum(d["seed"]==n)) for n in np.unique(d["seed"])],training=len(train),validation=len(val),normalization=norm)),flush=True)
+    warm_hashes={}
+    if a.warm:
+        ws=json.loads((a.warm/"settings.json").read_text())
+        for k,v in prov.items():
+            if ws.get(k)!=v: raise ValueError(f"Warm provenance differs: {k}")
+        if ws["train"]!=train.tolist(): raise ValueError("Warm training differs")
+        if a.warm.resolve()==out: raise ValueError("Separate warm directory required")
+        for spacing in a.spacings:
+            wd=a.warm/f"spacing_{spacing:g}"
+            rr=json.loads((wd/"result.json").read_text()); digest=sha(wd/"accepted.npz")
+            if digest!=rr["checkpoint_sha256"]: raise ValueError("Warm checkpoint changed")
+            warm_hashes[str(spacing)]=digest
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=4,fast=a.fast,performance_only=a.performance_only,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
+    meta=dict(version=5,joint=a.joint,warm=str(a.warm.resolve()) if a.warm else None,warm_hashes=warm_hashes,fast=a.fast,performance_only=a.performance_only,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
         limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature. Optional shared resolved optical-depth multiplier with amplitude, curvature and mean priors; not a molecular column or exact physical correction.")
     sf=out/"settings.json"
     if sf.exists():
@@ -325,6 +389,12 @@ def main():
             if a.hybrid_sigma>0: M.configure_atmosphere(a.telluric_spacing,a.hybrid_sigma)
             c=np.ones(M.n); q=np.zeros((len(d["seed"]),M.nq+2)); history=[]; start=0
             for i in train: q[i,2]=np.log(max(np.median(M.y[i,d["valid"][i]]),1e-4))
+            if a.warm and not cp.exists():
+                with np.load(a.warm/f"spacing_{spacing:g}"/"accepted.npz",allow_pickle=False) as f:
+                    np.testing.assert_array_equal(f["knots"],M.k)
+                    c,q=f["c"].copy(),f["q"].copy()
+                    if hasattr(M,"h") and "h" in f and len(f["h"]):
+                        np.testing.assert_array_equal(f["telluric_knots"],M.tk); M.h=f["h"].copy()
             if cp.exists():
                 with np.load(cp,allow_pickle=False) as f:
                     c,q=f["c"],f["q"]; start=int(f["iteration"]); history=json.loads(str(f["history"]))
@@ -339,13 +409,16 @@ def main():
                 old=c.copy(); errs=[]
                 for i in train:
                     q[i],_,err=M.local(i,c,q[i]); errs.append(err)
-                c,support,err=M.shared(train,q)
+                if a.joint:
+                    c,q,_,hchange,err,pred=M.joint_step(train,c,q); support=M.geometric_support
+                else:
+                    c,support,err=M.shared(train,q)
                 # Gauge normalization with exact throughput compensation.
                 scale=np.exp(np.mean(np.log(c[support>1e-2*np.median(support[support>0])])))
                 trial=c/scale; tq=q[train,2]+np.log(scale)
                 if np.all((trial>=1e-4)&(trial<=20)) and np.all((tq>=M.lo[2])&(tq<=M.hi[2])):
                     c=trial; q[train,2]=tq
-                hchange=M.correction_step(train,c,q) if hasattr(M,"h") else 0.
+                if not a.joint: hchange=M.correction_step(train,c,q) if hasattr(M,"h") else 0.
                 cost=float(np.sum((M.L@M.h)**2)) if hasattr(M,"h") else 0.
                 for i in train:
                     n=len(M.geometry[i])-1; g=d["valid"][i,:n]
@@ -354,7 +427,7 @@ def main():
                 rec=dict(iteration=j+1,objective=float(cost),max_coefficient_change=change,max_correction_change=hchange,local_gradient_max=max(errs),shared_gradient=err)
                 history.append(rec); save(cp,c=c,q=q,knots=M.k,support=support,iteration=j+1,history=json.dumps(history),h=getattr(M,"h",np.empty(0)),telluric_knots=getattr(M,"tk",np.empty(0)))
                 atomic_json(folder/"history.json",history); print(json.dumps(dict(spacing=spacing,**rec)),flush=True)
-                if len(history)>1 and abs(history[-2]["objective"]-cost)<.005 and change<1e-5 and hchange<1e-5:
+                if len(history)>1 and abs(history[-2]["objective"]-cost)<.005 and change<1e-5 and hchange<1e-5 and (not a.joint or err<1e-4):
                     status="alternating_stable"; break
             rows=[]
             for i in val:
