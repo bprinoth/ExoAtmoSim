@@ -251,6 +251,7 @@ def main(argv=None):
     p.add_argument("--orbit",choices=["fixed","constrained","free"],default="fixed")
     p.add_argument("--config",type=Path,required=True); p.add_argument("--master",type=Path,required=True); p.add_argument("--output",type=Path,required=True)
     p.add_argument("--workers",type=int,default=4); p.add_argument("--resume",action="store_true"); p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--manifest-only",action="store_true",help="Validate and save observation manifest without running intrinsic extraction")
     p.add_argument("--transit-times",type=Path,help="Explicit per-observation transit epochs (JSON); legacy synthetic UTC is opt-in only")
     p.add_argument("--segments",type=int,nargs="+",help="Explicit detector segment indices; default all 21")
     p.add_argument("--obs-times-convention",choices=["midpoint_utc_berv_add_kms"],help="Only after confirming obs_times provenance")
@@ -329,6 +330,8 @@ def main(argv=None):
     if manifest.exists():
         if json.loads(manifest.read_text())!=plan: raise ValueError("Resume manifest mismatch")
     else: manifest.write_text(json.dumps(plan,indent=2))
+    if a.manifest_only:
+        print(f"Manifest saved: {manifest}",flush=True); lock.close(); return
     rows={r["segment"]:r for r in json.loads((out/"segments.json").read_text())} if (out/"segments.json").exists() else {}
     def run(k):
         old=rows.get(k,{})
