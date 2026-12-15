@@ -196,6 +196,32 @@ class Resolved(Screen):
                 scaled_projected_gradient=(gg/np.maximum(np.linalg.norm(JJ,axis=0),1e-12)).tolist())),flush=True)
             if float(rr@rr)<=float(r@r) and retry.success and np.isfinite(ee) and ee<.05:
                 ans,v,r,err=retry,vv,rr,ee
+        if (not ans.success or not np.isfinite(err) or err>=.05) and hasattr(self,"lower_water"):
+            # Explicitly test an active face, not a relaxed KKT tolerance.
+            # Only snap nearby bounds with outward objective descent.
+            J=jac(v); grad=J.T@r
+            lower=(v-self.lo<=1e-5)&(grad>0)
+            upper=(self.hi-v<=1e-5)&(grad<0)
+            active=lower|upper
+            if active.any():
+                fixed=v.copy(); fixed[lower]=self.lo[lower]; fixed[upper]=self.hi[upper]
+                free=~active
+                def unpack(u):
+                    t=fixed.copy(); t[free]=u; return t
+                face=least_squares(lambda u:fun(unpack(u)),fixed[free],
+                    jac=lambda u:jac(unpack(u))[:,free],
+                    bounds=(self.lo[free],self.hi[free]),x_scale="jac",
+                    ftol=1e-13,xtol=1e-13,gtol=1e-10,max_nfev=500) if free.any() else None
+                vv=unpack(face.x) if face is not None else fixed
+                rr=fun(vv); JJ=jac(vv); gg=JJ.T@rr
+                gg[((vv<=self.lo+1e-7)&(gg>0))|((vv>=self.hi-1e-7)&(gg<0))]=0
+                ee=float(np.max(abs(gg)/np.maximum(np.linalg.norm(JJ,axis=0),1e-12)))
+                print(json.dumps(dict(local_active_face=int(i),active_indices=np.flatnonzero(active).tolist(),
+                    objective_before=float(r@r),objective_after=float(rr@rr),gradient=ee,
+                    parameters=vv.tolist())),flush=True)
+                if (face is None or face.success) and float(rr@rr)<=float(r@r) and np.isfinite(ee) and ee<.05:
+                    v,r,err=vv,rr,ee
+                    return v,float(r@r),err
         if not ans.success or not np.isfinite(err) or err>=.05:
             raise RuntimeError(f"Exposure {i} local diagnostic convergence failed: {err:g}")
         return v,float(r@r),err
