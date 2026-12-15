@@ -49,10 +49,26 @@ class Resolved(Screen):
         n=len(self.h)
         D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
         self.L=sparse.vstack((sparse.eye(n)/sigma,4*D/sigma,sparse.csr_matrix(np.full((1,n),100./n))),format="csr")
+    def configure_vertical(self,master):
+        from .telluric_correction.optical_depth import read_library
+        w,names,tau,meta=read_library(master,np.exp(self.x[0])-.5,np.exp(self.x[-1])+.5)
+        if not {"H2O_group1","H2O_group2"}<=set(names): raise ValueError("Require two water groups")
+        # Partition the existing interpolated total, preserving the original
+        # model exactly when both group scalings agree.
+        a,b=[np.maximum(PchipInterpolator(np.log(w),tau[names.index(n)],extrapolate=False)(self.x),0) for n in ("H2O_group1","H2O_group2")]
+        frac=np.divide(a,a+b,out=np.zeros_like(a),where=a+b>0)
+        self.lower_water=self.we*frac
+        self.upper_water=self.we-self.lower_water
+        # Append the upper water parameter before the wavelength parameters.
+        self.lo=np.insert(self.lo,-2,self.lo[1]); self.hi=np.insert(self.hi,-2,self.hi[1])
+    def opacity_terms(self,i,q):
+        am=self.d["am"][i]
+        td=am*np.exp(q[0])*self.dr
+        if hasattr(self,"lower_water"):
+            return td,am*np.exp(q[1])*self.lower_water,am*np.exp(q[-3])*self.upper_water
+        return td,am*np.exp(q[1])*self.we
     def transmission(self,i,q):
-        td=self.d["am"][i]*np.exp(q[0])*self.dr
-        tw=self.d["am"][i]*np.exp(q[1])*self.we
-        T=self.broaden(np.exp(-td-tw))
+        T=self.broaden(np.exp(-sum(self.opacity_terms(i,q))))
         if hasattr(self,"h"):
             T=np.exp(np.log(np.clip(T,1e-300,1.))*np.exp(self.TB@self.h))
         return T
@@ -69,9 +85,8 @@ class Resolved(Screen):
         x=(z[1:]+z[:-1])[:,None]/2+np.diff(z)[:,None]/2*self.nodes
         wt=self.weights[None,:]*np.exp(x-x[:,:1]); wt/=wt.sum(axis=1,keepdims=True)
         xx=x.ravel()+self.mid
-        td=self.d["am"][i]*np.exp(q[0])*self.dr
-        tw=self.d["am"][i]*np.exp(q[1])*self.we
-        raw=np.exp(-td-tw); base=self.broaden(raw)
+        terms=self.opacity_terms(i,q)
+        raw=np.exp(-sum(terms)); base=self.broaden(raw)
         mult=np.exp(self.TB@self.h) if hasattr(self,"h") else np.ones_like(base)
         T=np.exp(np.log(np.clip(base,1e-300,1.))*mult)
         pol=self.polynomial(xx)
@@ -84,10 +99,13 @@ class Resolved(Screen):
         pred=avg(p)
         if not jac: return pred
         cols=[]
-        for tau in (td,tw):
+        for tau in terms[:2]:
             dt=T*mult*self.broaden(-raw*tau)/np.maximum(base,1e-300)
             cols.append(avg(S*a*np.interp(xx,self.x,dt)))
         cols.extend([avg(p)]+[avg(p*v) for v in pol])
+        if len(terms)==3:
+            dt=T*mult*self.broaden(-raw*terms[2])/np.maximum(base,1e-300)
+            cols.append(avg(S*a*np.interp(xx,self.x,dt)))
         # Only the wavelength derivatives use finite differences, retaining
         # exact interpolation and pixel normalization at shifted edges.
         for j in (-2,-1):
@@ -101,7 +119,7 @@ class Resolved(Screen):
             self.fast=True; start=perf_counter(); new,J=self.fast_prediction(i,c,q[i],True); t1=perf_counter()-start
             ref=[]
             self.fast=False; start=perf_counter()
-            for j,h in enumerate(np.r_[np.full(self.nq,1e-4),.002,.002]):
+            for j,h in enumerate(np.r_[np.full(len(self.lo)-2,1e-4),.002,.002]):
                 l=q[i].copy(); u=l.copy(); l[j]-=h; u[j]+=h
                 ref.append(((self.design(i,u)-self.design(i,l))@c)/(2*h))
             t2=perf_counter()-start; ref=np.column_stack(ref)
@@ -149,7 +167,7 @@ class Resolved(Screen):
         def jac(v):
             if getattr(self,"fast",False): return self.fast_prediction(i,c,v,True)[1][g]*w[:,None]
             cols=[]
-            for j,h in enumerate(np.r_[np.full(self.nq,1e-4),.002,.002]):
+            for j,h in enumerate(np.r_[np.full(len(self.lo)-2,1e-4),.002,.002]):
                 l=v.copy(); u=v.copy()
                 l[j]=max(self.lo[j],l[j]-h); u[j]=min(self.hi[j],u[j]+h)
                 cols.append((fun(u)-fun(l))/(u[j]-l[j]))
@@ -327,6 +345,7 @@ def main():
     p.add_argument("--iterations",type=int,default=30)
     p.add_argument("--hybrid-sigma",type=float,default=0.,help="Positive enables one shared resolved optical-depth correction; zero physical only")
     p.add_argument("--telluric-spacing",type=float,default=3.)
+    p.add_argument("--vertical-water",action="store_true")
     p.add_argument("--joint",action="store_true",help="Joint profiled star/correction updates; requires fast and hybrid")
     p.add_argument("--warm",type=Path,help="Prior TSD run directory, same inputs and spacing; initialize from saved checkpoint")
     p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
@@ -374,6 +393,7 @@ def main():
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     meta=dict(version=5,joint=a.joint,warm=str(a.warm.resolve()) if a.warm else None,warm_hashes=warm_hashes,fast=a.fast,performance_only=a.performance_only,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
         limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature. Optional shared resolved optical-depth multiplier with amplitude, curvature and mean priors; not a molecular column or exact physical correction.")
+    if a.vertical_water: meta["vertical_water"]=True
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
@@ -388,14 +408,17 @@ def main():
             records.append(rec); continue
         try:
             M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
+            if a.vertical_water: M.configure_vertical(master)
             M.configure_support(train)
             if a.hybrid_sigma>0: M.configure_atmosphere(a.telluric_spacing,a.hybrid_sigma)
-            c=np.ones(M.n); q=np.zeros((len(d["seed"]),M.nq+2)); history=[]; start=0
+            c=np.ones(M.n); q=np.zeros((len(d["seed"]),len(M.lo))); history=[]; start=0
             for i in train: q[i,2]=np.log(max(np.median(M.y[i,d["valid"][i]]),1e-4))
             if a.warm and not cp.exists():
                 with np.load(a.warm/f"spacing_{spacing:g}"/"accepted.npz",allow_pickle=False) as f:
                     np.testing.assert_array_equal(f["knots"],M.k)
                     c,q=f["c"].copy(),f["q"].copy()
+                    if a.vertical_water and q.shape[1]==len(M.lo)-1: q=np.insert(q,-2,q[:,1],axis=1)
+                    if q.shape[1]!=len(M.lo): raise ValueError("Warm nuisance dimension mismatch")
                     if hasattr(M,"h") and "h" in f and len(f["h"]):
                         np.testing.assert_array_equal(f["telluric_knots"],M.tk); M.h=f["h"].copy()
             if cp.exists():
@@ -444,6 +467,36 @@ def main():
                 rr=[r for r in rows if r["night"]==night]
                 by.append(dict(night=int(night),chi2_per_pixel=sum(r["chi2"] for r in rr)/sum(r["count"] for r in rr)))
             plots(M,c,rows,folder);
+            if a.vertical_water:
+                # Conditional diagonal information, not a marginalized
+                # uncertainty or a detector exclusion criterion.
+                info=np.zeros(M.n); per=[]
+                for night in np.unique(d["seed"][train]):
+                    hdiag=np.zeros(M.n)
+                    for i in train[d["seed"][train]==night]:
+                        n=len(M.geometry[i])-1; g=d["valid"][i,:n]
+                        A=M.design(i,q[i])[g].multiply(M.w[i,:n][g,None])
+                        hdiag+=np.asarray(A.power(2).sum(axis=0)).ravel()
+                    info+=hdiag; per.append(hdiag)
+                ref=np.median(info[info>0]); relative=info/ref
+                save(folder/"stellar_information.npz",knots=M.k,diagonal=info,nightly=np.asarray(per),relative=relative)
+                import matplotlib.pyplot as plt
+                x=np.linspace(M.k[3],M.k[-4],8*M.n)
+                S=BSpline(M.k,c,3)(x); rel=BSpline(M.k,relative,3)(x)
+                fig,ax=plt.subplots(2,1,figsize=(14,7),sharex=True,layout="constrained")
+                ax[0].plot(np.exp(x),S,color=".65",label="Full")
+                ax[0].plot(np.exp(x),np.where(rel>=.01,S,np.nan),label="Diagnostic support >=1% median")
+                ax[0].legend(); ax[0].set_ylabel("Effective stellar flux")
+                ax[1].plot(np.exp(x),rel); ax[1].axhline(.01,ls="--"); ax[1].set_yscale("log")
+                ax[1].set(xlabel="Stellar rest vacuum nm",ylabel="Relative conditional information")
+                fig.savefig(folder/"stellar_information.png",dpi=150); plt.close(fig)
+                fig,ax=plt.subplots(1,1,figsize=(12,5),layout="constrained")
+                for night in np.unique(d["seed"][train]):
+                    ii=train[d["seed"][train]==night]
+                    ax.plot(d["exposure"][ii],np.exp(q[ii,1]),".-",label=f"N{night} lower")
+                    ax.plot(d["exposure"][ii],np.exp(q[ii,-3]),".--",label=f"N{night} upper")
+                ax.set(xlabel="Exposure index",ylabel="Water group opacity multiplier"); ax.legend()
+                fig.savefig(folder/"vertical_water.png",dpi=150); plt.close(fig)
             if hasattr(M,"h"):
                 import matplotlib.pyplot as plt
                 fig,ax=plt.subplots(2,1,figsize=(14,7),sharex=True,layout="constrained")
