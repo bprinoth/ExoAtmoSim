@@ -26,6 +26,8 @@ def main():
     p.add_argument("--seeds",type=int,nargs="+",required=True)
     p.add_argument("--segment",type=int,default=16)
     p.add_argument("--samples-per-night",type=int,default=12)
+    p.add_argument("--velocity-only",action="store_true",help="Skip spectral synthesis; test all exposure velocities and weights")
+    p.add_argument("--require-rv-agreement",action="store_true",help="Fail unless all nights meet regression thresholds")
     p.add_argument("--output",type=Path,required=True)
     a=p.parse_args()
     plan=json.loads(a.manifest.read_text()); cfg=plan["config"]; master=Path(plan["master"])
@@ -79,6 +81,9 @@ def main():
             row[1].plot(hours,(r-g)*(1000 if unit=="km/s" else 1)); row[1].set_ylabel("Difference m/s" if unit=="km/s" else "Difference")
         for a1 in ax[-1]: a1.set_xlabel("Hours since first exposure")
         fig.savefig(dest/"velocity_tracks.png",dpi=150); plt.close(fig)
+        report["rv_regression_passed"]=bool(report["stellar_velocity_error_ms"]["max_abs"]<.1 and report["planet_velocity_error_ms"]["max_abs"]<.1 and report["weight_error"]["max_abs"]<1e-6 and report["transit_classification_disagreements"]==0 and report["edge_error_ms"]["max_abs"]<.1)
+        if a.velocity_only:
+            atomic_json(dest/"summary.json",report); reports.append(report); print(json.dumps(report),flush=True); continue
         # Reproduce native synthesis rotation cache and quadrature exactly.
         with np.load(src/"truth"/"stellar_intrinsic.npz",allow_pickle=False) as f:
             sw=vacuum(f["wavelength_nm"],str(f["wavelength_medium"])); sf=f["flux"]
@@ -137,5 +142,8 @@ def main():
         print(json.dumps({k:v for k,v in report.items() if k!="forward_checks"}),flush=True)
     atomic_json(out/"summary.json",dict(manifest_sha256=sha(a.manifest),segment=a.segment,nights=reports,
         limitations="Truth-only validation, no fitting. Sampled forward comparisons; all exposure velocity tracks. Resolved product uses same Gaussian and quadrature as exact model, not fitted spline or empirical atmospheric corrections. Interpret approximation errors only if saved noiseless reproduction passes. Does not test residual derivative projections or real-data calibration."))
+
+    if a.require_rv_agreement and not all(r["rv_regression_passed"] for r in reports):
+        raise RuntimeError("RV regression failed; inspect saved diagnostics before refitting")
 
 if __name__=="__main__": main()
