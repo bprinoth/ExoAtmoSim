@@ -39,11 +39,21 @@ class Resolved(Screen):
         for e in self.edges:
             z=np.log(e[np.isfinite(e)])-self.mid
             self.geometry.append(z)
+    def configure_atmosphere(self,spacing,sigma):
+        self.tk=stellar_knots(self.x,np.zeros(1),spacing)
+        self.h=np.zeros(len(self.tk)-4); self.hybrid_sigma=sigma
+        self.TB=BSpline.design_matrix(self.x,self.tk,3).tocsr()
+        n=len(self.h)
+        D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
+        self.L=sparse.vstack((sparse.eye(n)/sigma,4*D/sigma,sparse.csr_matrix(np.full((1,n),100./n))),format="csr")
     def transmission(self,i,q):
         td=self.d["am"][i]*np.exp(q[0])*self.dr
         tw=self.d["am"][i]*np.exp(q[1])*self.we
-        return gaussian_filter1d(np.exp(-td-tw),self.sig,mode="nearest",truncate=9.)
-    def design(self,i,q,components=False):
+        T=gaussian_filter1d(np.exp(-td-tw),self.sig,mode="nearest",truncate=9.)
+        if hasattr(self,"h"):
+            T=np.exp(np.log(np.clip(T,1e-300,1.))*np.exp(self.TB@self.h))
+        return T
+    def design(self,i,q,components=False,correction_design=None):
         z=self.geometry[i]; z=z+(q[-2]+q[-1]*z/self.half)/C
         # Gauss-Legendre integration in log wavelength with linear-lambda
         # Jacobian. No LSF convolution of the effective stellar spectrum.
@@ -57,6 +67,15 @@ class Resolved(Screen):
         m=len(z)-1
         W=sparse.csr_matrix(((wt.ravel()*t*a),(np.repeat(np.arange(m),len(self.nodes)),np.arange(xx.size))),shape=(m,xx.size))
         D=(W@B).tocsr()
+        if correction_design is not None:
+            # Differentiate the interpolated corrected transmission itself,
+            # rather than interpolating a product of derivatives at nodes.
+            J=self.TB.multiply((T*np.log(np.clip(T,1e-300,1.)))[:,None]).tocsr()
+            j=np.clip(np.searchsorted(self.x,xx)-1,0,len(self.x)-2)
+            f=(xx-self.x[j])/(self.x[j+1]-self.x[j])
+            JT=J[j].multiply((1-f)[:,None])+J[j+1].multiply(f[:,None])
+            U=sparse.csr_matrix(((wt.ravel()*a*(B@correction_design)),(np.repeat(np.arange(m),len(self.nodes)),np.arange(xx.size))),shape=(m,xx.size))
+            return D,(U@JT).tocsr()
         if components:
             return D,np.sum(wt*t.reshape(x.shape),axis=1),np.sum(wt*a.reshape(x.shape),axis=1),np.exp((z[1:]+z[:-1])/2+self.mid)
         return D
@@ -120,6 +139,37 @@ class Resolved(Screen):
         if not np.isfinite(err) or err>=1e-4: raise RuntimeError(f"Shared bounded KKT failed: {err:g}")
         return self.extension@c,self.geometric_support,err
 
+    def correction_step(self,ids,c,q):
+        H=(self.L.T@self.L).toarray()
+        g=np.asarray(H@self.h).ravel()
+        cost=float(np.sum((self.L@self.h)**2))
+        for i in ids:
+            n=len(self.geometry[i])-1; good=self.d["valid"][i,:n]; w=self.w[i,:n][good]
+            D,J=self.design(i,q[i],correction_design=c)
+            r=(D[good]@c-self.y[i,:n][good])*w
+            J=J[good].multiply(w[:,None]).tocsr()
+            H+=(J.T@J).toarray(); g+=J.T@r; cost+=r@r
+        scale=np.sqrt(np.maximum(np.diag(H),1e-12))
+        H/=scale[:,None]; H/=scale[None,:]
+        lo=(-2-self.h)*scale; hi=(2-self.h)*scale
+        step,_,_=dense_box(H,g/scale,lo,hi)
+        err=kkt(step,H@step+g/scale,lo,hi)
+        if err>=1e-4 or not np.isfinite(err): raise RuntimeError(f"Correction quadratic KKT failed: {err:g}")
+        old=self.h.copy()
+        for alpha in 2.**-np.arange(20):
+            self.h=np.clip(old+alpha*step/scale,-2,2)
+            trial=float(np.sum((self.L@self.h)**2))
+            for i in ids:
+                n=len(self.geometry[i])-1; good=self.d["valid"][i,:n]
+                r=(self.design(i,q[i])[good]@c-self.y[i,:n][good])*self.w[i,:n][good]
+                trial+=r@r
+            if trial<cost:
+                return float(np.max(abs(self.h-old)))
+        self.h=old
+        if np.max(abs(step/scale))>1e-5: raise RuntimeError("No descent for resolved correction")
+        return 0.
+
+
 def plots(M,c,rows,out):
     import matplotlib
     matplotlib.use("Agg")
@@ -161,15 +211,18 @@ def main():
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--spacings",nargs="+",type=float,default=[2.,3.])
     p.add_argument("--iterations",type=int,default=30)
+    p.add_argument("--hybrid-sigma",type=float,default=0.,help="Positive enables one shared resolved optical-depth correction; zero physical only")
+    p.add_argument("--telluric-spacing",type=float,default=3.)
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
+    if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
     if a.iterations<1 or not np.isfinite(a.spacings).all() or min(a.spacings)<=0 or len(set(a.spacings))!=len(a.spacings): raise ValueError("Invalid settings")
     source=a.source.resolve(); out=a.output.resolve()
     if source==out or source in out.parents or out in source.parents: raise ValueError("Separate output required")
     edges,d,cfg,master,norm,spec,_,train,val,test,score,prov=inputs(source)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=2,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
-        limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature.")
+    meta=dict(version=3,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
+        limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature. Optional shared resolved optical-depth multiplier with amplitude, curvature and mean priors; not a molecular column or exact physical correction.")
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
@@ -185,11 +238,13 @@ def main():
         try:
             M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
             M.configure_support(train)
+            if a.hybrid_sigma>0: M.configure_atmosphere(a.telluric_spacing,a.hybrid_sigma)
             c=np.ones(M.n); q=np.zeros((len(d["seed"]),M.nq+2)); history=[]; start=0
             for i in train: q[i,2]=np.log(max(np.median(M.y[i,d["valid"][i]]),1e-4))
             if cp.exists():
                 with np.load(cp,allow_pickle=False) as f:
                     c,q=f["c"],f["q"]; start=int(f["iteration"]); history=json.loads(str(f["history"]))
+                    if hasattr(M,"h"): M.h=f["h"].copy()
             status="iteration_limit"
             for j in range(start,a.iterations):
                 old=c.copy(); errs=[]
@@ -201,15 +256,16 @@ def main():
                 trial=c/scale; tq=q[train,2]+np.log(scale)
                 if np.all((trial>=1e-4)&(trial<=20)) and np.all((tq>=M.lo[2])&(tq<=M.hi[2])):
                     c=trial; q[train,2]=tq
-                cost=0.
+                hchange=M.correction_step(train,c,q) if hasattr(M,"h") else 0.
+                cost=float(np.sum((M.L@M.h)**2)) if hasattr(M,"h") else 0.
                 for i in train:
                     n=len(M.geometry[i])-1; g=d["valid"][i,:n]
                     r=(M.design(i,q[i])[g]@c-M.y[i,:n][g])*M.w[i,:n][g]; cost+=r@r
                 change=float(np.max(abs(c-old)))
-                rec=dict(iteration=j+1,objective=float(cost),max_coefficient_change=change,local_gradient_max=max(errs),shared_gradient=err)
-                history.append(rec); save(cp,c=c,q=q,knots=M.k,support=support,iteration=j+1,history=json.dumps(history))
+                rec=dict(iteration=j+1,objective=float(cost),max_coefficient_change=change,max_correction_change=hchange,local_gradient_max=max(errs),shared_gradient=err)
+                history.append(rec); save(cp,c=c,q=q,knots=M.k,support=support,iteration=j+1,history=json.dumps(history),h=getattr(M,"h",np.empty(0)),telluric_knots=getattr(M,"tk",np.empty(0)))
                 atomic_json(folder/"history.json",history); print(json.dumps(dict(spacing=spacing,**rec)),flush=True)
-                if len(history)>1 and abs(history[-2]["objective"]-cost)<.005 and change<1e-5:
+                if len(history)>1 and abs(history[-2]["objective"]-cost)<.005 and change<1e-5 and hchange<1e-5:
                     status="alternating_stable"; break
             rows=[]
             for i in val:
@@ -222,8 +278,18 @@ def main():
             for night in np.unique(d["seed"][val]):
                 rr=[r for r in rows if r["night"]==night]
                 by.append(dict(night=int(night),chi2_per_pixel=sum(r["chi2"] for r in rr)/sum(r["count"] for r in rr)))
-            plots(M,c,rows,folder); atomic_json(folder/"validation_exposures.json",rows)
-            rec=dict(spacing=spacing,status=status,coefficients=M.n,balanced=float(np.mean([r["chi2_per_pixel"] for r in by])),
+            plots(M,c,rows,folder);
+            if hasattr(M,"h"):
+                import matplotlib.pyplot as plt
+                fig,ax=plt.subplots(2,1,figsize=(14,7),sharex=True,layout="constrained")
+                ax[0].plot(np.exp(M.x),np.exp(M.TB@M.h)); ax[0].set_ylabel("Resolved optical-depth multiplier")
+                for night in np.unique(d["seed"][val]):
+                    rr=[r for r in rows if r["night"]==night]; r=rr[len(rr)//2]; i=r["id"]; v=np.array(r["q"])
+                    T=M.transmission(i,v); old=M.h.copy(); M.h[:]=0; base=M.transmission(i,v); M.h=old
+                    ax[1].plot(np.exp(M.x),T,label=f"N{night} corrected"); ax[1].plot(np.exp(M.x),base,ls="--",label=f"N{night} library")
+                ax[1].legend(); ax[1].set(xlabel="Observer vacuum nm",ylabel="Resolved transmission"); fig.savefig(folder/"telluric_correction.png",dpi=150); plt.close(fig)
+             atomic_json(folder/"validation_exposures.json",rows)
+            rec=dict(spacing=spacing,status=status,hybrid_sigma=a.hybrid_sigma,correction_bound_count=int(np.sum(abs(getattr(M,"h",np.empty(0)))>=2-1e-7)),coefficients=M.n,balanced=float(np.mean([r["chi2_per_pixel"] for r in by])),
                 by_night=by,coefficient_bounds=int(np.sum((c<=1e-4+1e-7)|(c>=20-1e-7))),
                 training_nuisance_bounds=int(np.sum((q[train]<=M.lo+1e-7)|(q[train]>=M.hi-1e-7))),geometric_support_first=M.first,geometric_support_last=M.last,independent_stellar_coefficients=M.last-M.first+1,checkpoint_sha256=sha(cp))
             atomic_json(rp,rec)
