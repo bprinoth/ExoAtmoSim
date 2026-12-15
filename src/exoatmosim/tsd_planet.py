@@ -80,11 +80,39 @@ def geometry(M,i,q):
     wt=M.weights[None,:]*np.exp(x-x[:,:1]); wt/=wt.sum(axis=1,keepdims=True)
     return z,x+M.mid,wt
 
+def attach_baseline(M,root,spacing,prov,correction):
+    """Freeze an OOT-accepted correction; verify input provenance and split."""
+    report=json.loads((correction/"summary.json").read_text())
+    for key,val in prov.items():
+        if report[key]!=val: raise ValueError(f"Baseline provenance mismatch {key}")
+    if Path(report["oot"]).resolve()!=root.resolve() or report["stellar_spacing"]!=spacing:
+        raise ValueError("Baseline stellar model mismatch")
+    if report["passed"] is not True: raise ValueError("Require successful OOT predictive gate")
+    oot=np.flatnonzero(M.d["weight"]==0)
+    train,val,test,_=partitions(M.d["seed"][oot],M.d["exposure"][oot],M.d["weight"][oot],M.y.shape[1])
+    for key,ids in (("train_ids",train),("validation_ids",val),("test_ids",test)):
+        np.testing.assert_array_equal(report[key],oot[ids])
+    alpha=float(report["selected"]["alpha"])
+    if not np.isfinite(alpha) or alpha==0 or abs(alpha)>2: raise ValueError("Invalid selected alpha")
+    M.baseline_alpha=alpha
+    return dict(baseline_source=str(correction.resolve()),baseline_summary_sha256=sha(correction/"summary.json"),baseline_alpha=alpha)
+
 def row(M,i,c,theta,v,w,k,inject=None):
     n=len(M.geometry[i])-1; g=M.d["valid"][i,:n]; ww=M.w[i,:n][g]
-    q,_,_=M.local(i,c,theta)
+    alpha=getattr(M,"baseline_alpha",0.)
+    if alpha:
+        from . import tsd_baseline as correction
+        def fit(q): return correction.local(M,i,c,q,alpha)
+        def tangent(q): return correction.jacobian(M,i,c,q,alpha)
+    else:
+        def fit(q): return M.local(i,c,q)
+        def tangent(q): return M.fast_prediction(i,c,q,True)[1]
+    q,_,_=fit(theta)
     z,x,wt=geometry(M,i,q)
     def nodes(q):
+        if alpha:
+            z,x,wt,f,gg=correction.nodes(M,i,c,q,alpha)
+            return x,wt,f+alpha*gg
         z,x,wt=geometry(M,i,q); xx=x.ravel()
         S=BSpline(M.k,c,3)(np.clip(xx-np.log1p(M.d["rv"][i]/C),M.k[3],M.k[-4]))
         T=np.interp(xx,M.x,M.transmission(i,q))
@@ -95,7 +123,7 @@ def row(M,i,c,theta,v,w,k,inject=None):
         # Analytic continuous Gaussian absorption, independent of spline.
         delta=np.sum(wt*f*(-1e-3*w*inject(x-np.log1p(v/C))),axis=1)
         original=M.y[i,:n].copy(); M.y[i,:n]+=delta
-        try: q,_,_=M.local(i,c,q)
+        try: q,_,_=fit(q)
         finally: M.y[i,:n]=original
         y=original+delta
     else: y=M.y[i,:n]
@@ -103,7 +131,9 @@ def row(M,i,c,theta,v,w,k,inject=None):
     B=BSpline.design_matrix(x.ravel()-np.log1p(v/C),k,3).tocsr()
     W=sparse.csr_matrix(((wt*f*(-1e-3*w)).ravel(),(np.repeat(np.arange(n),len(M.nodes)),np.arange(x.size))),shape=(n,x.size))
     A=(W@B)[g].multiply(ww[:,None]).tocsr()
-    V=M.fast_prediction(i,c,q,True)[1][g]*ww[:,None]
+    if alpha and (not np.isfinite(f[g]).all() or np.any(f[g]<=0)):
+        raise ValueError(f"Nonpositive corrected subpixel baseline in exposure {i}")
+    V=tangent(q)[g]*ww[:,None]
     active=(q<=M.lo+1e-7)|(q>=M.hi-1e-7)
     V=V[:,~active]
     if V.shape[1]:
@@ -153,11 +183,16 @@ def run(M,c,theta,ids,v,w,k,out,inject=None):
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument("--oot",type=Path,required=True); p.add_argument("--output",type=Path,required=True)
     p.add_argument("--stellar-spacing",type=float,default=3.); p.add_argument("--planet-spacing",type=float,default=3.)
+    p.add_argument("--baseline-correction",type=Path,help="Accepted OOT gradient correction directory")
     p.add_argument("--amplitude",type=float,default=300.); p.add_argument("--actual",action="store_true"); a=p.parse_args()
     if min(a.stellar_spacing,a.planet_spacing,a.amplitude)<=0: raise ValueError("Positive settings required")
     root=a.oot.resolve(); out=a.output.resolve()
     if root==out or root in out.parents or out in root.parents: raise ValueError("Separate output required")
     M,c,theta,oot,it,prov=load_model(root,a.stellar_spacing)
+    if a.baseline_correction:
+        correction=a.baseline_correction.resolve()
+        if correction==out or correction in out.parents or out in correction.parents: raise ValueError("Separate correction output required")
+        prov.update(attach_baseline(M,root,a.stellar_spacing,prov,correction))
     v,w=fake_geometry(M.d,oot); vr,wr=fake_geometry(M.d,oot,reverse=True)
     k=stellar_knots(M.x,np.r_[v,vr,M.d["vp"][it]],a.planet_spacing)
     out.mkdir(); lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
