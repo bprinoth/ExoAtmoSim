@@ -132,7 +132,7 @@ def main():
             cov=np.linalg.inv(A.T@A); coef=np.linalg.lstsq(A,residual[g]*M.w[i,:n][g],rcond=None)[0]
             lines.append(dict(night=r["night"],exposure=i,wavelength_nm=float(wave[j]),shift_kms=float(coef[0]),sigma_kms=float(np.sqrt(cov[0,0])),depth=float(1-T[j]),pixels=int(g.sum())))
     atomic_json(out/"local_shifts.json",lines)
-    atomic_json(out/"summary.json",dict(**settings,validation=[{k:v for k,v in r.items() if k!="rows"} for r in candidates],selected_degree=selected["degree"],baseline_test={k:v for k,v in baseline.items() if k!="rows"},selected_test={k:v for k,v in chosen.items() if k!="rows"},local_shift_count=len(lines)))
+    atomic_json(out/"summary.json",dict(**settings,validation_candidates=[{k:v for k,v in r.items() if k!="rows"} for r in candidates],selected_degree=selected["degree"],baseline_test={k:v for k,v in baseline.items() if k!="rows"},selected_test={k:v for k,v in chosen.items() if k!="rows"},local_shift_count=len(lines)))
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
