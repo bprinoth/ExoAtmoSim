@@ -107,7 +107,7 @@ class Resolved(Screen):
             z=self.geometry[i]; xx=((z[1:]+z[:-1])[:,None]/2+np.diff(z)[:,None]/2*self.nodes).ravel()+self.mid
             B=BSpline.design_matrix(xx-np.log1p(self.d["rv"][i]/C),self.k,3)
             n=len(z)-1; good=self.d["valid"][i,:n]
-            B=B[np.repeat(good,len(self.nodes))]
+            B=B.tocsr()[np.repeat(good,len(self.nodes))]
             raw+=np.asarray(B.power(2).sum(axis=0)).ravel()
         ref=np.median(raw[raw>0]); strong=np.flatnonzero(raw>=.01*ref)
         if len(strong)<4: raise ValueError("Insufficient geometric support")
@@ -288,7 +288,7 @@ def main():
                     T=M.transmission(i,v); old=M.h.copy(); M.h[:]=0; base=M.transmission(i,v); M.h=old
                     ax[1].plot(np.exp(M.x),T,label=f"N{night} corrected"); ax[1].plot(np.exp(M.x),base,ls="--",label=f"N{night} library")
                 ax[1].legend(); ax[1].set(xlabel="Observer vacuum nm",ylabel="Resolved transmission"); fig.savefig(folder/"telluric_correction.png",dpi=150); plt.close(fig)
-             atomic_json(folder/"validation_exposures.json",rows)
+            atomic_json(folder/"validation_exposures.json",rows)
             rec=dict(spacing=spacing,status=status,hybrid_sigma=a.hybrid_sigma,correction_bound_count=int(np.sum(abs(getattr(M,"h",np.empty(0)))>=2-1e-7)),coefficients=M.n,balanced=float(np.mean([r["chi2_per_pixel"] for r in by])),
                 by_night=by,coefficient_bounds=int(np.sum((c<=1e-4+1e-7)|(c>=20-1e-7))),
                 training_nuisance_bounds=int(np.sum((q[train]<=M.lo+1e-7)|(q[train]>=M.hi-1e-7))),geometric_support_first=M.first,geometric_support_last=M.last,independent_stellar_coefficients=M.last-M.first+1,checkpoint_sha256=sha(cp))
