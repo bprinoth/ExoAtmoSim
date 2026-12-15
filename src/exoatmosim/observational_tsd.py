@@ -19,7 +19,8 @@ from .observing.native_linear import stellar_knots
 from .observing.native_pixel_forward import C
 from .observational_oot_diagnostics import atomic_json
 from .observational_planet_tests import save
-from .observational_extract import sha
+from .observational_extract import sha,load
+from .observing.native_predictive import partitions
 from .observational_telluric_performance import dense_box,kkt
 
 class Resolved(Screen):
@@ -207,7 +208,10 @@ def plots(M,c,rows,out):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--source",type=Path,required=True)
+    g=p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--source",type=Path,help="Existing REAL01c provenance")
+    g.add_argument("--manifest",type=Path,help="Existing observation extraction manifest; no previous fit required")
+    p.add_argument("--segment",type=int,default=16)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--spacings",nargs="+",type=float,default=[2.,3.])
     p.add_argument("--iterations",type=int,default=30)
@@ -216,9 +220,29 @@ def main():
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
     if a.iterations<1 or not np.isfinite(a.spacings).all() or min(a.spacings)<=0 or len(set(a.spacings))!=len(a.spacings): raise ValueError("Invalid settings")
-    source=a.source.resolve(); out=a.output.resolve()
-    if source==out or source in out.parents or out in source.parents: raise ValueError("Separate output required")
-    edges,d,cfg,master,norm,spec,_,train,val,test,score,prov=inputs(source)
+    source=(a.source or a.manifest).resolve(); out=a.output.resolve()
+    parent=source if a.source else source.parent
+    if parent==out or parent in out.parents or out in parent.parents: raise ValueError("Separate output required")
+    if a.source:
+        edges,d,cfg,master,norm,spec,_,train,val,test,score,prov=inputs(source)
+    else:
+        plan=json.loads(source.read_text())
+        if plan["orbit"]!="fixed": raise ValueError("Require fixed orbit")
+        cfg=plan["config"]; master=Path(plan["master"])
+        if sha(master)!=plan["master_sha256"]: raise ValueError("Master changed")
+        if a.segment not in plan.get("segments",list(range(21))): raise ValueError("Segment not in manifest")
+        for path,digest in plan["input_sha256"].items():
+            if sha(Path(path))!=digest: raise ValueError(f"Input changed: {path}")
+        edges,d=load([Path(v) for v in plan["observations"]],cfg,a.segment)
+        oot=np.flatnonzero(d["weight"]==0)
+        if edges.ndim==2: edges=edges[oot]
+        d={k:v[oot] for k,v in d.items()}
+        train,val,test,score=partitions(d["seed"],d["exposure"],d["weight"],d["y"].shape[1])
+        norm=float(np.median(d["y"][train][d["valid"][train]]))
+        if not np.isfinite(norm) or norm<=0: raise ValueError("Invalid training normalization")
+        spec=dict(R=cfg["resolution"],degree=2,shifts=[0.]*len(plan["observations"]),tell_shift=0.)
+        prov=dict(source=str(source),manifest_sha256=sha(source),segment=a.segment,normalization=norm,source_kind="observation_manifest")
+        print(json.dumps(dict(segment=a.segment,oot_by_night=[int(np.sum(d["seed"]==n)) for n in np.unique(d["seed"])],training=len(train),validation=len(val),normalization=norm)),flush=True)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     meta=dict(version=3,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
