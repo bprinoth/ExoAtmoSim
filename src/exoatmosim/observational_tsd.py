@@ -177,6 +177,25 @@ class Resolved(Screen):
         v=ans.x; r=fun(v); J=jac(v); grad=J.T@r
         grad[((v<=self.lo+1e-7)&(grad>0))|((v>=self.hi-1e-7)&(grad<0))]=0
         err=float(np.max(abs(grad)/np.maximum(np.linalg.norm(J,axis=0),1e-12)))
+        if (not ans.success or not np.isfinite(err) or err>=.05) and hasattr(self,"lower_water"):
+            # Retry from the best current point with tighter termination
+            # and more evaluations. Keep the original acceptance criterion.
+            print(json.dumps(dict(local_retry=int(i),night=int(self.d["seed"][i]),
+                source_exposure=int(self.d["exposure"][i]),gradient=err,
+                optimizer_status=int(ans.status),nfev=int(ans.nfev),
+                objective=float(r@r),parameters=v.tolist())),flush=True)
+            retry=least_squares(fun,v,jac=jac,bounds=(self.lo,self.hi),x_scale="jac",
+                ftol=1e-13,xtol=1e-13,gtol=1e-10,max_nfev=500)
+            vv=retry.x; rr=fun(vv); JJ=jac(vv); gg=JJ.T@rr
+            gg[((vv<=self.lo+1e-7)&(gg>0))|((vv>=self.hi-1e-7)&(gg<0))]=0
+            ee=float(np.max(abs(gg)/np.maximum(np.linalg.norm(JJ,axis=0),1e-12)))
+            sv=np.linalg.svd(JJ/np.maximum(np.linalg.norm(JJ,axis=0),1e-12),compute_uv=False)
+            print(json.dumps(dict(local_retry_result=int(i),gradient=ee,
+                optimizer_status=int(retry.status),nfev=int(retry.nfev),objective=float(rr@rr),
+                parameters=vv.tolist(),scaled_singular_values=sv.tolist(),
+                scaled_projected_gradient=(gg/np.maximum(np.linalg.norm(JJ,axis=0),1e-12)).tolist())),flush=True)
+            if float(rr@rr)<=float(r@r) and retry.success and np.isfinite(ee) and ee<.05:
+                ans,v,r,err=retry,vv,rr,ee
         if not ans.success or not np.isfinite(err) or err>=.05:
             raise RuntimeError(f"Exposure {i} local diagnostic convergence failed: {err:g}")
         return v,float(r@r),err
