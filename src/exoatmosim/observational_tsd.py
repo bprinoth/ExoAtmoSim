@@ -49,11 +49,12 @@ class Resolved(Screen):
         n=len(self.h)
         D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
         self.L=sparse.vstack((sparse.eye(n)/sigma,4*D/sigma,sparse.csr_matrix(np.full((1,n),100./n))),format="csr")
-    def configure_wave(self,degree):
+    def configure_wave(self,degree,bound=.5):
         if degree not in (1,2,3): raise ValueError("Invalid wavelength degree")
+        if not np.isfinite(bound) or not 0<bound<=1.: raise ValueError("Invalid higher-order wavelength bound")
         self.wave_degree=degree
-        self.lo=np.r_[self.lo,np.full(degree-1,-.5)]
-        self.hi=np.r_[self.hi,np.full(degree-1,.5)]
+        self.lo=np.r_[self.lo,np.full(degree-1,-bound)]
+        self.hi=np.r_[self.hi,np.full(degree-1,bound)]
     def corrected_edges(self,i,q):
         z=self.geometry[i]; degree=getattr(self,"wave_degree",1)
         if degree==1: return z+(q[-2]+q[-1]*z/self.half)/C
@@ -403,6 +404,7 @@ def main():
     p.add_argument("--telluric-spacing",type=float,default=3.)
     p.add_argument("--vertical-water",action="store_true")
     p.add_argument("--wave-degree",type=int,choices=(1,2,3),default=1)
+    p.add_argument("--wave-bound",type=float,default=.5,help="Absolute higher-order Legendre coefficient bound in km/s (up to 1)")
     p.add_argument("--joint",action="store_true",help="Joint profiled star/correction updates; requires fast and hybrid")
     p.add_argument("--warm",type=Path,help="Prior TSD run directory, same inputs and spacing; initialize from saved checkpoint")
     p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
@@ -453,6 +455,9 @@ def main():
         limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature. Optional shared resolved optical-depth multiplier with amplitude, curvature and mean priors; not a molecular column or exact physical correction.")
     if a.vertical_water: meta["vertical_water"]=True
     if a.wave_degree>1: meta["wave_degree"]=a.wave_degree
+    if a.wave_bound!=.5:
+        if a.wave_degree==1 or not np.isfinite(a.wave_bound) or not 0<a.wave_bound<=1.: raise ValueError("Invalid higher-order wavelength bound")
+        meta["wave_bound"]=a.wave_bound
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
@@ -468,7 +473,7 @@ def main():
         try:
             M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
             if a.vertical_water: M.configure_vertical(master)
-            if a.wave_degree>1: M.configure_wave(a.wave_degree)
+            if a.wave_degree>1: M.configure_wave(a.wave_degree,a.wave_bound)
             M.configure_support(train)
             if a.hybrid_sigma>0: M.configure_atmosphere(a.telluric_spacing,a.hybrid_sigma)
             c=np.ones(M.n); q=np.zeros((len(d["seed"]),len(M.lo))); history=[]; start=0
@@ -573,7 +578,7 @@ def main():
                 stats=[]
                 for night in np.unique(d["seed"][train]):
                     ii=train[d["seed"][train]==night]; values=q[ii,-a.wave_degree-1:]*1000
-                    stats.append(dict(night=int(night),median_mps=np.median(values,axis=0).tolist(),p16_mps=np.percentile(values,16,axis=0).tolist(),p84_mps=np.percentile(values,84,axis=0).tolist()))
+                    stats.append(dict(night=int(night),exposures=len(ii),lower_bound_counts=np.sum(q[ii,-a.wave_degree-1:]<=M.lo[-a.wave_degree-1:]+1e-7,axis=0).tolist(),upper_bound_counts=np.sum(q[ii,-a.wave_degree-1:]>=M.hi[-a.wave_degree-1:]-1e-7,axis=0).tolist(),median_mps=np.median(values,axis=0).tolist(),p16_mps=np.percentile(values,16,axis=0).tolist(),p84_mps=np.percentile(values,84,axis=0).tolist()))
                     for j in range(a.wave_degree+1):
                         ax[j].plot(d["exposure"][ii],values[:,j],".-",label=f"N{night}")
                         ax[j].set(ylabel=f"P{j} coefficient m/s",xlabel="Source exposure index"); ax[j].legend()
