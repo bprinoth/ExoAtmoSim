@@ -71,7 +71,7 @@ from exoatmosim.observing.obs_times import read_obs_times_mjd
 
 def orbital_trace(times, *, period_days, epoch_jd, eccentricity, omega_deg,
                   stellar_k_kms, mass_ratio, inclination_deg, a_over_stellar_radius,
-                  radius_ratio):
+                  radius_ratio, stellar_mass_solar, planet_mass_jupiter, semimajor_axis_au):
     """Shared legacy simulation convention, using the original RV backends.
 
     Times and epoch must already be on the same explicitly selected scale.
@@ -104,7 +104,11 @@ def orbital_trace(times, *, period_days, epoch_jd, eccentricity, omega_deg,
     depth=np.clip(1.-light,0.,1.)
     weight=depth/np.max(depth) if np.max(depth)>0 else np.zeros_like(depth)
     rv=ms.KeplerRVModel()
-    rv.assignValue({"per1":period_days,"K1":stellar_k_kms,"e1":e,"tau1":tau,"w1":omega,"c0":0.})
+    if not np.isfinite([stellar_mass_solar,planet_mass_jupiter,semimajor_axis_au]).all() or min(stellar_mass_solar,planet_mass_jupiter,semimajor_axis_au)<=0:
+        raise ValueError("Invalid masses or semimajor axis")
+    rv.assignValue({"per1":period_days,"K1":stellar_k_kms,"e1":e,"tau1":tau,"w1":omega,"c0":0.,
+                    "mstar":stellar_mass_solar*u.Msun,"a1":semimajor_axis_au,
+                    "msini1":planet_mass_jupiter*u.Mjup*np.sin(inc)})
     star=np.asarray(rv.evaluate(t),float)
     return star,-star*mass_ratio,weight
 
