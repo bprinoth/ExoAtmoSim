@@ -11,6 +11,8 @@ import numpy as np
 from scipy import sparse
 from scipy.interpolate import BSpline,PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import fftconvolve
+from time import perf_counter
 from scipy.optimize import least_squares,lsq_linear
 from numpy.polynomial.legendre import leggauss
 from .observational_resolution import inputs
@@ -50,10 +52,65 @@ class Resolved(Screen):
     def transmission(self,i,q):
         td=self.d["am"][i]*np.exp(q[0])*self.dr
         tw=self.d["am"][i]*np.exp(q[1])*self.we
-        T=gaussian_filter1d(np.exp(-td-tw),self.sig,mode="nearest",truncate=9.)
+        T=self.broaden(np.exp(-td-tw))
         if hasattr(self,"h"):
             T=np.exp(np.log(np.clip(T,1e-300,1.))*np.exp(self.TB@self.h))
         return T
+    def broaden(self,f):
+        if not getattr(self,"fast",False):
+            return gaussian_filter1d(f,self.sig,mode="nearest",truncate=9.)
+        radius=int(9*self.sig+.5)
+        if not hasattr(self,"kernel"):
+            u=np.arange(-radius,radius+1)/self.sig
+            self.kernel=np.exp(-.5*u*u); self.kernel/=self.kernel.sum()
+        return fftconvolve(np.pad(f,radius,mode="edge"),self.kernel,mode="valid")
+    def fast_prediction(self,i,c,q,jac=False):
+        z=self.geometry[i]; z=z+(q[-2]+q[-1]*z/self.half)/C
+        x=(z[1:]+z[:-1])[:,None]/2+np.diff(z)[:,None]/2*self.nodes
+        wt=self.weights[None,:]*np.exp(x-x[:,:1]); wt/=wt.sum(axis=1,keepdims=True)
+        xx=x.ravel()+self.mid
+        td=self.d["am"][i]*np.exp(q[0])*self.dr
+        tw=self.d["am"][i]*np.exp(q[1])*self.we
+        raw=np.exp(-td-tw); base=self.broaden(raw)
+        mult=np.exp(self.TB@self.h) if hasattr(self,"h") else np.ones_like(base)
+        T=np.exp(np.log(np.clip(base,1e-300,1.))*mult)
+        pol=self.polynomial(xx)
+        a=np.exp(q[2]+q[3:self.nq]@pol)
+        spl=BSpline(self.k,c,3); xr=xx-np.log1p(self.d["rv"][i]/C)
+        S=spl(xr); t=np.interp(xx,self.x,T)
+        p=S*t*a
+        def avg(v): return np.sum(wt*v.reshape(x.shape),axis=1)
+        pred=avg(p)
+        if not jac: return pred
+        cols=[]
+        for tau in (td,tw):
+            dt=T*mult*self.broaden(-raw*tau)/np.maximum(base,1e-300)
+            cols.append(avg(S*a*np.interp(xx,self.x,dt)))
+        cols.extend([avg(p)]+[avg(p*v) for v in pol])
+        # Only the wavelength derivatives use finite differences, retaining
+        # exact interpolation and pixel normalization at shifted edges.
+        for j in (-2,-1):
+            h=.002; l=q.copy(); u=q.copy(); l[j]-=h; u[j]+=h
+            cols.append((self.fast_prediction(i,c,u)-self.fast_prediction(i,c,l))/(2*h))
+        return pred,np.column_stack(cols)
+    def performance(self,ids,c,q):
+        rows=[]
+        for i in ids:
+            self.fast=False; start=perf_counter(); old=self.design(i,q[i])@c; t0=perf_counter()-start
+            self.fast=True; start=perf_counter(); new,J=self.fast_prediction(i,c,q[i],True); t1=perf_counter()-start
+            ref=[]
+            self.fast=False; start=perf_counter()
+            for j,h in enumerate(np.r_[np.full(self.nq,1e-4),.002,.002]):
+                l=q[i].copy(); u=l.copy(); l[j]-=h; u[j]+=h
+                ref.append(((self.design(i,u)-self.design(i,l))@c)/(2*h))
+            t2=perf_counter()-start; ref=np.column_stack(ref)
+            delta=new-old; errors=np.linalg.norm(J-ref,axis=0)/np.maximum(np.linalg.norm(ref,axis=0),1e-12)
+            rows.append(dict(exposure=int(i),max_ppm=float(np.max(abs(delta))*1e6),rms_ppm=float(np.sqrt(np.mean(delta**2))*1e6),
+                derivative_relative_errors=errors.tolist(),old_prediction_seconds=t0,old_jacobian_seconds=t2,fast_prediction_and_jacobian_seconds=t1))
+        self.fast=True
+        if any(r["max_ppm"]>1 or max(r["derivative_relative_errors"])>1e-3 for r in rows):
+            raise RuntimeError("Fast operator failed equivalence check")
+        return rows
     def design(self,i,q,components=False,correction_design=None):
         z=self.geometry[i]; z=z+(q[-2]+q[-1]*z/self.half)/C
         # Gauss-Legendre integration in log wavelength with linear-lambda
@@ -85,8 +142,9 @@ class Resolved(Screen):
         if mask is not None: g &= mask[:n]
         if g.sum()<10: raise ValueError("Insufficient calibration pixels")
         w=self.w[i,:n][g]; y=self.y[i,:n][g]
-        def fun(v): return (self.design(i,v)[g]@c-y)*w
+        def fun(v): return ((self.fast_prediction(i,c,v) if getattr(self,"fast",False) else self.design(i,v)@c)[g]-y)*w
         def jac(v):
+            if getattr(self,"fast",False): return self.fast_prediction(i,c,v,True)[1][g]*w[:,None]
             cols=[]
             for j,h in enumerate(np.r_[np.full(self.nq,1e-4),.002,.002]):
                 l=v.copy(); u=v.copy()
@@ -217,6 +275,8 @@ def main():
     p.add_argument("--iterations",type=int,default=30)
     p.add_argument("--hybrid-sigma",type=float,default=0.,help="Positive enables one shared resolved optical-depth correction; zero physical only")
     p.add_argument("--telluric-spacing",type=float,default=3.)
+    p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
+    p.add_argument("--performance-only",action="store_true",help="Verify operator and report timings without fitting")
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
     if a.iterations<1 or not np.isfinite(a.spacings).all() or min(a.spacings)<=0 or len(set(a.spacings))!=len(a.spacings): raise ValueError("Invalid settings")
@@ -245,7 +305,7 @@ def main():
         print(json.dumps(dict(segment=a.segment,oot_by_night=[int(np.sum(d["seed"]==n)) for n in np.unique(d["seed"])],training=len(train),validation=len(val),normalization=norm)),flush=True)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=3,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
+    meta=dict(version=4,fast=a.fast,performance_only=a.performance_only,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
         limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature. Optional shared resolved optical-depth multiplier with amplitude, curvature and mean priors; not a molecular column or exact physical correction.")
     sf=out/"settings.json"
     if sf.exists():
@@ -269,6 +329,11 @@ def main():
                 with np.load(cp,allow_pickle=False) as f:
                     c,q=f["c"],f["q"]; start=int(f["iteration"]); history=json.loads(str(f["history"]))
                     if hasattr(M,"h"): M.h=f["h"].copy()
+            if a.fast or a.performance_only:
+                sample=[int(train[d["seed"][train]==night][0]) for night in np.unique(d["seed"][train])]
+                checks=M.performance(sample,c,q); atomic_json(folder/"performance.json",checks); print(json.dumps(checks),flush=True)
+                if a.performance_only:
+                    records.append(dict(spacing=spacing,status="performance_verified",checks=checks)); continue
             status="iteration_limit"
             for j in range(start,a.iterations):
                 old=c.copy(); errs=[]
