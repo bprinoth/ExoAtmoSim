@@ -14,7 +14,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import fftconvolve
 from time import perf_counter
 from scipy.optimize import least_squares,lsq_linear
-from numpy.polynomial.legendre import leggauss
+from numpy.polynomial.legendre import leggauss,legval
 from .observational_resolution import inputs
 from .observational_calibration_screen import Screen,CAL_LO,CAL_HI,SQ
 from .observing.native_linear import stellar_knots
@@ -49,6 +49,17 @@ class Resolved(Screen):
         n=len(self.h)
         D=sparse.diags([np.ones(n-2),-2*np.ones(n-2),np.ones(n-2)],[0,1,2],shape=(n-2,n))
         self.L=sparse.vstack((sparse.eye(n)/sigma,4*D/sigma,sparse.csr_matrix(np.full((1,n),100./n))),format="csr")
+    def configure_wave(self,degree):
+        if degree not in (1,2,3): raise ValueError("Invalid wavelength degree")
+        self.wave_degree=degree
+        self.lo=np.r_[self.lo,np.full(degree-1,-.5)]
+        self.hi=np.r_[self.hi,np.full(degree-1,.5)]
+    def corrected_edges(self,i,q):
+        z=self.geometry[i]; degree=getattr(self,"wave_degree",1)
+        if degree==1: return z+(q[-2]+q[-1]*z/self.half)/C
+        zz=z+legval(z/self.half,q[-degree-1:])/C
+        if np.any(np.diff(zz)<=0): raise ValueError("Nonmonotonic corrected wavelength edges")
+        return zz
     def configure_vertical(self,master):
         from .telluric_correction.optical_depth import read_library
         w,names,tau,meta=read_library(master,np.exp(self.x[0])-.5,np.exp(self.x[-1])+.5)
@@ -81,7 +92,7 @@ class Resolved(Screen):
             self.kernel=np.exp(-.5*u*u); self.kernel/=self.kernel.sum()
         return fftconvolve(np.pad(f,radius,mode="edge"),self.kernel,mode="valid")
     def fast_prediction(self,i,c,q,jac=False):
-        z=self.geometry[i]; z=z+(q[-2]+q[-1]*z/self.half)/C
+        z=self.corrected_edges(i,q)
         x=(z[1:]+z[:-1])[:,None]/2+np.diff(z)[:,None]/2*self.nodes
         wt=self.weights[None,:]*np.exp(x-x[:,:1]); wt/=wt.sum(axis=1,keepdims=True)
         xx=x.ravel()+self.mid
@@ -108,7 +119,7 @@ class Resolved(Screen):
             cols.append(avg(S*a*np.interp(xx,self.x,dt)))
         # Only the wavelength derivatives use finite differences, retaining
         # exact interpolation and pixel normalization at shifted edges.
-        for j in (-2,-1):
+        for j in range(-getattr(self,"wave_degree",1)-1,0):
             h=.002; l=q.copy(); u=q.copy(); l[j]-=h; u[j]+=h
             cols.append((self.fast_prediction(i,c,u)-self.fast_prediction(i,c,l))/(2*h))
         return pred,np.column_stack(cols)
@@ -119,7 +130,7 @@ class Resolved(Screen):
             self.fast=True; start=perf_counter(); new,J=self.fast_prediction(i,c,q[i],True); t1=perf_counter()-start
             ref=[]
             self.fast=False; start=perf_counter()
-            for j,h in enumerate(np.r_[np.full(len(self.lo)-2,1e-4),.002,.002]):
+            for j,h in enumerate(np.r_[np.full(len(self.lo)-getattr(self,"wave_degree",1)-1,1e-4),np.full(getattr(self,"wave_degree",1)+1,.002)]):
                 l=q[i].copy(); u=l.copy(); l[j]-=h; u[j]+=h
                 ref.append(((self.design(i,u)-self.design(i,l))@c)/(2*h))
             t2=perf_counter()-start; ref=np.column_stack(ref)
@@ -131,7 +142,7 @@ class Resolved(Screen):
             raise RuntimeError("Fast operator failed equivalence check")
         return rows
     def design(self,i,q,components=False,correction_design=None):
-        z=self.geometry[i]; z=z+(q[-2]+q[-1]*z/self.half)/C
+        z=self.corrected_edges(i,q)
         # Gauss-Legendre integration in log wavelength with linear-lambda
         # Jacobian. No LSF convolution of the effective stellar spectrum.
         x=(z[1:]+z[:-1])[:,None]/2+np.diff(z)[:,None]/2*self.nodes
@@ -167,7 +178,7 @@ class Resolved(Screen):
         def jac(v):
             if getattr(self,"fast",False): return self.fast_prediction(i,c,v,True)[1][g]*w[:,None]
             cols=[]
-            for j,h in enumerate(np.r_[np.full(len(self.lo)-2,1e-4),.002,.002]):
+            for j,h in enumerate(np.r_[np.full(len(self.lo)-getattr(self,"wave_degree",1)-1,1e-4),np.full(getattr(self,"wave_degree",1)+1,.002)]):
                 l=v.copy(); u=v.copy()
                 l[j]=max(self.lo[j],l[j]-h); u[j]=min(self.hi[j],u[j]+h)
                 cols.append((fun(u)-fun(l))/(u[j]-l[j]))
@@ -177,7 +188,7 @@ class Resolved(Screen):
         v=ans.x; r=fun(v); J=jac(v); grad=J.T@r
         grad[((v<=self.lo+1e-7)&(grad>0))|((v>=self.hi-1e-7)&(grad<0))]=0
         err=float(np.max(abs(grad)/np.maximum(np.linalg.norm(J,axis=0),1e-12)))
-        if (not ans.success or not np.isfinite(err) or err>=.05) and hasattr(self,"lower_water"):
+        if (not ans.success or not np.isfinite(err) or err>=.05) and (hasattr(self,"lower_water") or getattr(self,"wave_degree",1)>1):
             # Retry from the best current point with tighter termination
             # and more evaluations. Keep the original acceptance criterion.
             print(json.dumps(dict(local_retry=int(i),night=int(self.d["seed"][i]),
@@ -196,7 +207,7 @@ class Resolved(Screen):
                 scaled_projected_gradient=(gg/np.maximum(np.linalg.norm(JJ,axis=0),1e-12)).tolist())),flush=True)
             if float(rr@rr)<=float(r@r) and retry.success and np.isfinite(ee) and ee<.05:
                 ans,v,r,err=retry,vv,rr,ee
-        if (not ans.success or not np.isfinite(err) or err>=.05) and hasattr(self,"lower_water"):
+        if (not ans.success or not np.isfinite(err) or err>=.05) and (hasattr(self,"lower_water") or getattr(self,"wave_degree",1)>1):
             # Explicitly test an active face, not a relaxed KKT tolerance.
             # Only snap nearby bounds with outward objective descent.
             J=jac(v); grad=J.T@r
@@ -391,11 +402,13 @@ def main():
     p.add_argument("--hybrid-sigma",type=float,default=0.,help="Positive enables one shared resolved optical-depth correction; zero physical only")
     p.add_argument("--telluric-spacing",type=float,default=3.)
     p.add_argument("--vertical-water",action="store_true")
+    p.add_argument("--wave-degree",type=int,choices=(1,2,3),default=1)
     p.add_argument("--joint",action="store_true",help="Joint profiled star/correction updates; requires fast and hybrid")
     p.add_argument("--warm",type=Path,help="Prior TSD run directory, same inputs and spacing; initialize from saved checkpoint")
     p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
     p.add_argument("--performance-only",action="store_true",help="Verify operator and report timings without fitting")
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
+    if a.wave_degree>1 and (a.vertical_water or a.hybrid_sigma>0): raise ValueError("WAVE02 isolates physical combined-column calibration")
     if a.joint and (not a.fast or a.hybrid_sigma<=0): raise ValueError("Joint requires fast hybrid")
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
     if a.iterations<1 or not np.isfinite(a.spacings).all() or min(a.spacings)<=0 or len(set(a.spacings))!=len(a.spacings): raise ValueError("Invalid settings")
@@ -439,6 +452,7 @@ def main():
     meta=dict(version=5,joint=a.joint,warm=str(a.warm.resolve()) if a.warm else None,warm_hashes=warm_hashes,fast=a.fast,performance_only=a.performance_only,hybrid_sigma=a.hybrid_sigma,telluric_spacing=a.telluric_spacing,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
         limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature. Optional shared resolved optical-depth multiplier with amplitude, curvature and mean priors; not a molecular column or exact physical correction.")
     if a.vertical_water: meta["vertical_water"]=True
+    if a.wave_degree>1: meta["wave_degree"]=a.wave_degree
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
@@ -454,6 +468,7 @@ def main():
         try:
             M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
             if a.vertical_water: M.configure_vertical(master)
+            if a.wave_degree>1: M.configure_wave(a.wave_degree)
             M.configure_support(train)
             if a.hybrid_sigma>0: M.configure_atmosphere(a.telluric_spacing,a.hybrid_sigma)
             c=np.ones(M.n); q=np.zeros((len(d["seed"]),len(M.lo))); history=[]; start=0
@@ -463,6 +478,7 @@ def main():
                     np.testing.assert_array_equal(f["knots"],M.k)
                     c,q=f["c"].copy(),f["q"].copy()
                     if a.vertical_water and q.shape[1]==len(M.lo)-1: q=np.insert(q,-2,q[:,1],axis=1)
+                    if a.wave_degree>1 and q.shape[1]==len(M.lo)-(a.wave_degree-1): q=np.pad(q,((0,0),(0,a.wave_degree-1)))
                     if q.shape[1]!=len(M.lo): raise ValueError("Warm nuisance dimension mismatch")
                     if hasattr(M,"h") and "h" in f and len(f["h"]):
                         np.testing.assert_array_equal(f["telluric_knots"],M.tk); M.h=f["h"].copy()
@@ -551,6 +567,30 @@ def main():
                     T=M.transmission(i,v); old=M.h.copy(); M.h[:]=0; base=M.transmission(i,v); M.h=old
                     ax[1].plot(np.exp(M.x),T,label=f"N{night} corrected"); ax[1].plot(np.exp(M.x),base,ls="--",label=f"N{night} library")
                 ax[1].legend(); ax[1].set(xlabel="Observer vacuum nm",ylabel="Resolved transmission"); fig.savefig(folder/"telluric_correction.png",dpi=150); plt.close(fig)
+            if a.wave_degree>1:
+                import matplotlib.pyplot as plt
+                fig,ax=plt.subplots(a.wave_degree+1,1,figsize=(12,10),layout="constrained")
+                stats=[]
+                for night in np.unique(d["seed"][train]):
+                    ii=train[d["seed"][train]==night]; values=q[ii,-a.wave_degree-1:]*1000
+                    stats.append(dict(night=int(night),median_mps=np.median(values,axis=0).tolist(),p16_mps=np.percentile(values,16,axis=0).tolist(),p84_mps=np.percentile(values,84,axis=0).tolist()))
+                    for j in range(a.wave_degree+1):
+                        ax[j].plot(d["exposure"][ii],values[:,j],".-",label=f"N{night}")
+                        ax[j].set(ylabel=f"P{j} coefficient m/s",xlabel="Source exposure index"); ax[j].legend()
+                fig.savefig(folder/"wavelength_tracks.png",dpi=150); plt.close(fig)
+                atomic_json(folder/"wavelength_tracks.json",stats)
+                testrows=[]
+                for i in test:
+                    i=int(i); initial=np.median(q[train[d["seed"][train]==d["seed"][i]]],axis=0)
+                    v,_,err=M.local(i,c,initial,~score[i]); n=len(M.geometry[i])-1
+                    hold=d["valid"][i,:n]&score[i,:n]
+                    r=(M.design(i,v)[hold]@c-M.y[i,:n][hold])*M.w[i,:n][hold]
+                    testrows.append(dict(id=i,night=int(d["seed"][i]),q=v.tolist(),count=int(hold.sum()),chi2=float(r@r),gradient=err))
+                testby=[]
+                for night in np.unique(d["seed"][test]):
+                    rr=[r for r in testrows if r["night"]==night]
+                    testby.append(dict(night=int(night),chi2_per_pixel=sum(r["chi2"] for r in rr)/sum(r["count"] for r in rr)))
+                atomic_json(folder/"heldout_test.json",dict(by_night=testby,balanced=float(np.mean([r["chi2_per_pixel"] for r in testby])),rows=testrows))
             atomic_json(folder/"validation_exposures.json",rows)
             rec=dict(spacing=spacing,status=status,hybrid_sigma=a.hybrid_sigma,correction_bound_count=int(np.sum(abs(getattr(M,"h",np.empty(0)))>=2-1e-7)),coefficients=M.n,balanced=float(np.mean([r["chi2_per_pixel"] for r in by])),
                 by_night=by,coefficient_bounds=int(np.sum((c<=1e-4+1e-7)|(c>=20-1e-7))),
