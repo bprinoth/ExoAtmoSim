@@ -44,7 +44,15 @@ def main():
     reports=[]
     for night,(root,seed) in enumerate(zip(roots,a.seeds)):
         src=a.campaign/f"seed_{seed:04d}"; dest=out/f"night_{night}"; dest.mkdir()
-        m=json.loads((src/"campaign_manifest.json").read_text())
+        manifests=[src/name for name in ("campaign_manifest.json","manifest.json") if (src/name).is_file()]
+        if not manifests: raise FileNotFoundError(f"No campaign_manifest.json or manifest.json in {src}")
+        m=json.loads(manifests[0].read_text())
+        if len(manifests)>1 and json.loads(manifests[1].read_text())!=m:
+            raise ValueError(f"Conflicting campaign manifests in {src}")
+        required=("master_sha256","source_config_sha256","wavelength_medium","resolution","forward_oversampling","vsini_kms")
+        missing=[key for key in required if key not in m]
+        if missing: raise ValueError(f"{manifests[0]} lacks native campaign fields {missing}; available keys: {sorted(m)}")
+        print(f"Using generating manifest {manifests[0]}",flush=True)
         if m["master_sha256"]!=sha(master) or sha(src/"source_config")!=m["source_config_sha256"]: raise ValueError("Generating provenance mismatch")
         rv=np.atleast_1d(np.genfromtxt(src/"rv_kms.csv",delimiter=",",names=True))
         cond=read_observing_conditions(src/"observing_conditions.ecsv")
