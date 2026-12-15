@@ -171,6 +171,77 @@ class Resolved(Screen):
             return D,np.sum(wt*t.reshape(x.shape),axis=1),np.sum(wt*a.reshape(x.shape),axis=1),np.exp((z[1:]+z[:-1])/2+self.mid)
         return D
     def local(self,i,c,q,mask=None):
+        if getattr(self,"night_share",0):
+            return self.local_shared_wave(i,c,q,mask)
+        return self.local_unshared(i,c,q,mask)
+    def local_shared_wave(self,i,c,q,mask=None):
+        # Higher-order coefficients are fixed at training-derived nightly values.
+        n=len(self.geometry[i])-1; g=self.d["valid"][i,:n].copy()
+        if mask is not None: g &= mask[:n]
+        if g.sum()<10: raise ValueError("Insufficient calibration pixels")
+        w=self.w[i,:n][g]; y=self.y[i,:n][g]
+        k=len(q)-self.night_share
+        fixed=q.copy()
+        def unpack(v): return np.r_[v,fixed[k:]]
+        def fun(v): return (self.fast_prediction(i,c,unpack(v))[g]-y)*w
+        def jac(v): return self.fast_prediction(i,c,unpack(v),True)[1][g,:k]*w[:,None]
+        lo,hi=self.lo[:k],self.hi[:k]
+        ans=least_squares(fun,np.clip(q[:k],lo,hi),jac=jac,bounds=(lo,hi),x_scale="jac",
+            ftol=1e-12,xtol=1e-12,gtol=1e-10,max_nfev=300)
+        v=ans.x; r=fun(v); J=jac(v); grad=J.T@r
+        lower=(v-lo<1e-5)&(grad>0); upper=(hi-v<1e-5)&(grad<0)
+        active=lower|upper
+        if active.any() and (~active).any():
+            f=v.copy(); f[lower]=lo[lower]; f[upper]=hi[upper]
+            def face_unpack(u):
+                t=f.copy(); t[~active]=u; return t
+            face=least_squares(lambda u:fun(face_unpack(u)),f[~active],
+                jac=lambda u:jac(face_unpack(u))[:,~active],bounds=(lo[~active],hi[~active]),
+                x_scale="jac",ftol=1e-12,xtol=1e-12,gtol=1e-10,max_nfev=300)
+            vv=face_unpack(face.x); rr=fun(vv)
+            if face.success and rr@rr<=r@r: v,r,ans=vv,rr,face
+        J=jac(v); grad=J.T@r
+        grad[((v<=lo+1e-7)&(grad>0))|((v>=hi-1e-7)&(grad<0))]=0
+        err=float(np.max(abs(grad)/np.maximum(np.linalg.norm(J,axis=0),1e-12)))
+        if not ans.success or not np.isfinite(err) or err>=.05:
+            raise RuntimeError(f"Exposure {i} shared-wave local convergence failed: {err:g}")
+        return unpack(v),float(r@r),err
+    def nightly_wave_step(self,ids,c,q):
+        # Optimize shared night parameters conditional on current star and
+        # local nuisance values, using a small stacked residual problem.
+        k=len(self.lo)-self.night_share
+        maxchange=0.; maxerr=0.
+        for night in np.unique(self.d["seed"][ids]):
+            ii=ids[self.d["seed"][ids]==night]
+            old=q[ii[0],k:].copy()
+            def fun(v):
+                rows=[]
+                for i in ii:
+                    n=len(self.geometry[i])-1; g=self.d["valid"][i,:n]
+                    p=self.fast_prediction(i,c,np.r_[q[i,:k],v])
+                    rows.append((p[g]-self.y[i,:n][g])*self.w[i,:n][g])
+                return np.concatenate(rows)
+            def jac(v):
+                rows=[]
+                for i in ii:
+                    n=len(self.geometry[i])-1; g=self.d["valid"][i,:n]
+                    J=self.fast_prediction(i,c,np.r_[q[i,:k],v],True)[1]
+                    rows.append(J[g,k:]*self.w[i,:n][g,None])
+                return np.vstack(rows)
+            lo,hi=self.lo[k:],self.hi[k:]
+            ans=least_squares(fun,old,jac=jac,bounds=(lo,hi),x_scale="jac",
+                ftol=1e-12,xtol=1e-12,gtol=1e-10,max_nfev=300)
+            v=ans.x; r=fun(v); J=jac(v); grad=J.T@r
+            grad[((v<=lo+1e-7)&(grad>0))|((v>=hi-1e-7)&(grad<0))]=0
+            err=float(np.max(abs(grad)/np.maximum(np.linalg.norm(J,axis=0),1e-12)))
+            if not ans.success or not np.isfinite(err) or err>=.05:
+                raise RuntimeError(f"Night {night} shared wavelength convergence failed: {err:g}")
+            before=fun(old)
+            if r@r>before@before: raise RuntimeError("Nightly wavelength objective increased")
+            q[ii,k:]=v
+            maxchange=max(maxchange,float(np.max(abs(v-old)))); maxerr=max(maxerr,err)
+        return maxchange,maxerr
+    def local_unshared(self,i,c,q,mask=None):
         n=len(self.geometry[i])-1; g=self.d["valid"][i,:n].copy()
         if mask is not None: g &= mask[:n]
         if g.sum()<10: raise ValueError("Insufficient calibration pixels")
@@ -404,12 +475,14 @@ def main():
     p.add_argument("--telluric-spacing",type=float,default=3.)
     p.add_argument("--vertical-water",action="store_true")
     p.add_argument("--wave-degree",type=int,choices=(1,2,3),default=1)
+    p.add_argument("--night-share",type=int,choices=(0,2,3),default=0,help="Share last two or three wavelength coefficients per night")
     p.add_argument("--wave-bound",type=float,default=.5,help="Absolute higher-order Legendre coefficient bound in km/s (up to 1)")
     p.add_argument("--joint",action="store_true",help="Joint profiled star/correction updates; requires fast and hybrid")
     p.add_argument("--warm",type=Path,help="Prior TSD run directory, same inputs and spacing; initialize from saved checkpoint")
     p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
     p.add_argument("--performance-only",action="store_true",help="Verify operator and report timings without fitting")
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
+    if a.night_share and (a.wave_degree!=3 or not a.fast or a.joint or not a.warm): raise ValueError("Night sharing requires cubic physical fast warm-start fit")
     if a.wave_degree>1 and (a.vertical_water or a.hybrid_sigma>0): raise ValueError("WAVE02 isolates physical combined-column calibration")
     if a.joint and (not a.fast or a.hybrid_sigma<=0): raise ValueError("Joint requires fast hybrid")
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
@@ -458,6 +531,7 @@ def main():
     if a.wave_bound!=.5:
         if a.wave_degree==1 or not np.isfinite(a.wave_bound) or not 0<a.wave_bound<=1.: raise ValueError("Invalid higher-order wavelength bound")
         meta["wave_bound"]=a.wave_bound
+    if a.night_share: meta["night_share"]=a.night_share
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
@@ -474,6 +548,7 @@ def main():
             M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
             if a.vertical_water: M.configure_vertical(master)
             if a.wave_degree>1: M.configure_wave(a.wave_degree,a.wave_bound)
+            M.night_share=a.night_share
             M.configure_support(train)
             if a.hybrid_sigma>0: M.configure_atmosphere(a.telluric_spacing,a.hybrid_sigma)
             c=np.ones(M.n); q=np.zeros((len(d["seed"]),len(M.lo))); history=[]; start=0
@@ -491,6 +566,11 @@ def main():
                 with np.load(cp,allow_pickle=False) as f:
                     c,q=f["c"],f["q"]; start=int(f["iteration"]); history=json.loads(str(f["history"]))
                     if hasattr(M,"h"): M.h=f["h"].copy()
+            if a.night_share:
+                for night in np.unique(d["seed"][train]):
+                    ii=train[d["seed"][train]==night]
+                    if cp.exists(): np.testing.assert_allclose(q[ii,-a.night_share:],np.broadcast_to(q[ii[0],-a.night_share:],(len(ii),a.night_share)),rtol=0,atol=0)
+                    else: q[ii,-a.night_share:]=np.median(q[ii,-a.night_share:],axis=0)
             if a.fast or a.performance_only:
                 sample=[int(train[d["seed"][train]==night][0]) for night in np.unique(d["seed"][train])]
                 checks=M.performance(sample,c,q); atomic_json(folder/"performance.json",checks); print(json.dumps(checks),flush=True)
@@ -501,6 +581,8 @@ def main():
                 old=c.copy(); errs=[]
                 for i in train:
                     q[i],_,err=M.local(i,c,q[i]); errs.append(err)
+                wavechange=0.; waveerr=0.
+                if a.night_share: wavechange,waveerr=M.nightly_wave_step(train,c,q)
                 if a.joint:
                     c,q,_,hchange,err,pred=M.joint_step(train,c,q); support=M.geometric_support
                 else:
@@ -517,9 +599,10 @@ def main():
                     r=(M.design(i,q[i])[g]@c-M.y[i,:n][g])*M.w[i,:n][g]; cost+=r@r
                 change=float(np.max(abs(c-old)))
                 rec=dict(iteration=j+1,objective=float(cost),max_coefficient_change=change,max_correction_change=hchange,local_gradient_max=max(errs),shared_gradient=err)
+                if a.night_share: rec.update(max_nightly_wave_change=wavechange,nightly_wave_gradient=waveerr)
                 history.append(rec); save(cp,c=c,q=q,knots=M.k,support=support,iteration=j+1,history=json.dumps(history),h=getattr(M,"h",np.empty(0)),telluric_knots=getattr(M,"tk",np.empty(0)))
                 atomic_json(folder/"history.json",history); print(json.dumps(dict(spacing=spacing,**rec)),flush=True)
-                if len(history)>1 and abs(history[-2]["objective"]-cost)<.005 and change<1e-5 and hchange<1e-5 and (not a.joint or err<1e-4):
+                if len(history)>1 and abs(history[-2]["objective"]-cost)<.005 and change<1e-5 and hchange<1e-5 and wavechange<1e-5 and (not a.joint or err<1e-4):
                     status="alternating_stable"; break
             rows=[]
             for i in val:
