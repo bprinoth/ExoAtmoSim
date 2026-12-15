@@ -34,7 +34,8 @@ def system_config(path,planet):
     return dict(planet=planet,period_days=p,eccentricity=e,inclination_deg=inc,
         omega_deg=c.get_float("omega"),a_over_stellar_radius=c.get_float("aRstar"),
         radius_ratio=c.get_float("RpRstar"),transit_epoch_jd=c.get_float("Tc"),
-        transit_epoch_scale="BJD_TDB",kp_kms=float(kp),vsys_kms=c.get_float("vsys"),
+        transit_epoch_scale="BJD_TDB",orbital_model="rvtrace_v1",stellar_k_kms=c.get_float("K"),
+        mass_ratio_star_to_planet=float(1/ratio),kp_kms=float(c.get_float("K")/ratio),vsys_kms=c.get_float("vsys"),
         vsini_kms=c.get_float("vsini"),resolution=c.get_float("resolution"),
         ra=c["RA"],dec=c["DEC"],latitude_deg=c.get_float("lat"),
         longitude_deg=c.get_float("long"),elevation_m=c.get_float("elev"),
@@ -58,6 +59,18 @@ def geometry(t,berv,cfg):
     Epoch must be a midpoint transit ephemeris in the same time scale as t.
     Uniform stellar disk: weight is occulted fraction of full planet disk.
     """
+    model=cfg.get("orbital_model","legacy_projected_conjunction_v1")
+    if model=="rvtrace_v1":
+        from .rvtrace import orbital_trace
+        vs,vp,w=orbital_trace(t,period_days=cfg["period_days"],epoch_jd=cfg["transit_epoch_jd"],
+            eccentricity=cfg["eccentricity"],omega_deg=cfg["omega_deg"],stellar_k_kms=cfg["stellar_k_kms"],
+            mass_ratio=cfg["mass_ratio_star_to_planet"],inclination_deg=cfg["inclination_deg"],
+            a_over_stellar_radius=cfg["a_over_stellar_radius"],radius_ratio=cfg["radius_ratio"])
+        if not np.isclose(cfg["kp_kms"],cfg["stellar_k_kms"]*cfg["mass_ratio_star_to_planet"],rtol=1e-12,atol=0):
+            raise ValueError("Inconsistent Kp for rvtrace_v1; change stellar K or mass ratio explicitly")
+        offset=cfg["vsys_kms"]-berv
+        return vs+offset,vp+offset,w
+    if model!="legacy_projected_conjunction_v1": raise ValueError(f"Unknown orbital model {model}")
     from scipy.optimize import minimize_scalar
     e=cfg["eccentricity"]; omega=np.deg2rad(cfg["omega_deg"]); inc=np.deg2rad(cfg["inclination_deg"])
     if not 0<=e<1 or not 0<inc<=np.pi/2: raise ValueError("Invalid orbit")
@@ -279,7 +292,7 @@ def main(argv=None):
             files[str(r/n)]=sha(r/n)
     files[str(a.config.resolve())]=sha(a.config)
     if a.transit_times is not None: files[str(a.transit_times.resolve())]=sha(a.transit_times)
-    plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, no stellar reflex, independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
+    plan=dict(config=cfg,observations=list(map(str,roots)),master=str(a.master.resolve()),master_sha256=sha(a.master),output=str(out),input_sha256=files,orbit="fixed",limitations="Common native detector grid only; uniform stellar disk, midpoint geometry, versioned orbital model (rvtrace_v1 includes stellar reflex; legacy does not), independent provided detector noise, fixed Gaussian LSF. Planet regularization fixed; stellar selected on OOT.")
     if cfg.get('fit_throughput',False): plan['limitations']+=' Scalar throughput profiled per exposure; absolute stellar and broadband transit normalization not measured.'
     if segments!=list(range(21)): plan["segments"]=segments
     if a.bounded_stellar: cfg['bounded_stellar']=True
