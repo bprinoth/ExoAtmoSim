@@ -24,6 +24,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for key in ("oot","extraction","campaign","output"): p.add_argument("--"+key,type=Path,required=True)
     p.add_argument("--seeds",type=int,nargs="+",required=True)
+    p.add_argument("--reference",type=Path,help="Previous SIM02 comparison directory for fixed-mask paired comparison")
     a=p.parse_args()
     settings=json.loads((a.extraction/"settings.json").read_text())
     meta=json.loads((a.oot/"settings.json").read_text())
@@ -32,6 +33,12 @@ def main():
     M,c,theta,oot,it,prov=load_model(a.oot,settings["stellar_spacing"])
     for key,val in prov.items():
         if settings[key]!=val: raise ValueError(f"Extraction provenance mismatch {key}")
+    if "baseline_source" in settings:
+        from .tsd_planet import attach_baseline
+        correction=attach_baseline(M,a.oot,settings["stellar_spacing"],prov,Path(settings["baseline_source"]))
+        for key,val in correction.items():
+            if settings[key]!=val: raise ValueError(f"Correction provenance mismatch {key}")
+        prov.update(correction)
     folder=a.extraction/"actual"; meas=folder/"measurement.npz"
     rec=json.loads((folder/"summary.json").read_text())
     if sha(meas)!=rec["measurement_sha256"]: raise ValueError("Measurement changed")
@@ -39,6 +46,15 @@ def main():
         k=f["knots"]; cc=f["coefficients"]; H=f["H"]; R=f["response"]; V=f["sampling_covariance"]; prior=f["prior"]
     with np.load(folder/"spectral_quality.npz",allow_pickle=False) as f:
         wave=f["wavelength_nm"]; keep=f["mask"]; sigma=f["sampling_sigma_ppm"]
+    current_keep=keep.copy()
+    reference=None
+    if a.reference:
+        with np.load(a.reference/"comparison.npz",allow_pickle=False) as f:
+            np.testing.assert_array_equal(f["knots"],k)
+            np.testing.assert_array_equal(f["wavelength_nm"],wave)
+            keep=f["original_quality_mask"].copy()
+            reference=f["observed_coefficients"]-f["expected"]
+        if not keep.any(): raise ValueError("Empty reference mask")
     x=np.log(wave); B=BSpline.design_matrix(np.clip(x,k[3],k[-4]),k,3).toarray()
     n=len(cc); roots=[Path(v) for v in plan["observations"]]
     if len(roots)!=len(a.seeds): raise ValueError("Seed count mismatch")
@@ -115,13 +131,19 @@ def main():
     save(out/"comparison.npz",knots=k,truth_coefficients=truth_coeff,truth_unprojected=truth_grid,
         observed_coefficients=cc,expected=expected,control_observed=observed,control_noiseless=noiseless,
         control_noise=noise,control_expected=expected_control,control_H=hc,control_response=RC,control_covariance=VC,
-        wavelength_nm=wave,original_quality_mask=keep)
+        wavelength_nm=wave,original_quality_mask=keep,current_quality_mask=current_keep)
     export(k,observed,hc,prior,RC,VC,out,nights)
     report=dict(provenance=prov,measurement_sha256=sha(meas),seeds=records,
         physical_recovery=metrics(cc-expected),exact_baseline_noisy=metrics(observed-expected_control),
         exact_baseline_noiseless=metrics(noiseless-expected_control),exact_baseline_noise_only=metrics(noise),
         spline_representation_rms_ppm=float(np.sqrt(np.mean((B@truth_coeff-(truth_grid-(truth_grid-B@truth_coeff).mean()))**2))*1000),
         limitations="Validation only. Exact baseline control uses pixel-constant null flux times pixel-averaged planet depth, not the original subpixel TSD design; only scalar throughput projected, other nuisance fixed. Different information response, not an exact paired decomposition of baseline contamination. Original QC mask used for all reported retained comparisons. No full uncertainty coverage or real-data inference.")
+    if reference is not None:
+        old=metrics(reference); new=metrics(cc-expected)
+        report["paired_comparison"]=dict(reference=str(a.reference.resolve()),reference_sha256=sha(a.reference/"comparison.npz"),
+            previous=old,corrected=new,retained_fraction=float(keep.mean()),
+            corrected_current_mask_fraction=float(current_keep.mean()),
+            retained_rms_reduction_fraction=1-new["retained_rms_ppm"]/old["retained_rms_ppm"])
     atomic_json(out/"summary.json",report)
     import matplotlib
     matplotlib.use("Agg")
