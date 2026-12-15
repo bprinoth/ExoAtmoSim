@@ -35,6 +35,7 @@ def system_config(path,planet):
         omega_deg=c.get_float("omega"),a_over_stellar_radius=c.get_float("aRstar"),
         radius_ratio=c.get_float("RpRstar"),transit_epoch_jd=c.get_float("Tc"),
         transit_epoch_scale="BJD_TDB",orbital_model="rvtrace_v1",stellar_k_kms=c.get_float("K"),
+        stellar_mass_solar=c.get_float("Ms"),planet_mass_jupiter=c.get_float("Mp"),semimajor_axis_au=c.get_float("a"),
         mass_ratio_star_to_planet=float(1/ratio),kp_kms=float(c.get_float("K")/ratio),vsys_kms=c.get_float("vsys"),
         vsini_kms=c.get_float("vsini"),resolution=c.get_float("resolution"),
         ra=c["RA"],dec=c["DEC"],latitude_deg=c.get_float("lat"),
@@ -65,7 +66,8 @@ def geometry(t,berv,cfg):
         vs,vp,w=orbital_trace(t,period_days=cfg["period_days"],epoch_jd=cfg["transit_epoch_jd"],
             eccentricity=cfg["eccentricity"],omega_deg=cfg["omega_deg"],stellar_k_kms=cfg["stellar_k_kms"],
             mass_ratio=cfg["mass_ratio_star_to_planet"],inclination_deg=cfg["inclination_deg"],
-            a_over_stellar_radius=cfg["a_over_stellar_radius"],radius_ratio=cfg["radius_ratio"])
+            a_over_stellar_radius=cfg["a_over_stellar_radius"],radius_ratio=cfg["radius_ratio"],
+            stellar_mass_solar=cfg["stellar_mass_solar"],planet_mass_jupiter=cfg["planet_mass_jupiter"],semimajor_axis_au=cfg["semimajor_axis_au"])
         if not np.isclose(cfg["kp_kms"],cfg["stellar_k_kms"]*cfg["mass_ratio_star_to_planet"],rtol=1e-12,atol=0):
             raise ValueError("Inconsistent Kp for rvtrace_v1; change stellar K or mass ratio explicitly")
         offset=cfg["vsys_kms"]-berv
