@@ -20,6 +20,7 @@ from .observing.native_pixel_forward import C
 from .observational_oot_diagnostics import atomic_json
 from .observational_planet_tests import save
 from .observational_extract import sha
+from .observational_telluric_performance import dense_box,kkt
 
 class Resolved(Screen):
     def __init__(self,edges,d,norm,spec,master,os,spacing):
@@ -80,6 +81,23 @@ class Resolved(Screen):
         if not ans.success or not np.isfinite(err) or err>=.05:
             raise RuntimeError(f"Exposure {i} local diagnostic convergence failed: {err:g}")
         return v,float(r@r),err
+    def configure_support(self,ids):
+        # Fixed, nominal geometry only; never use flux or planet truth.
+        raw=np.zeros(self.n)
+        for i in ids:
+            z=self.geometry[i]; xx=((z[1:]+z[:-1])[:,None]/2+np.diff(z)[:,None]/2*self.nodes).ravel()+self.mid
+            B=BSpline.design_matrix(xx-np.log1p(self.d["rv"][i]/C),self.k,3)
+            n=len(z)-1; good=self.d["valid"][i,:n]
+            B=B[np.repeat(good,len(self.nodes))]
+            raw+=np.asarray(B.power(2).sum(axis=0)).ravel()
+        ref=np.median(raw[raw>0]); strong=np.flatnonzero(raw>=.01*ref)
+        if len(strong)<4: raise ValueError("Insufficient geometric support")
+        self.first,self.last=int(strong[0]),int(strong[-1])
+        # Exterior coefficients tied to nearest supported endpoint, not
+        # independently fitted. Interior low support is retained.
+        j=np.clip(np.arange(self.n),self.first,self.last)-self.first
+        self.extension=sparse.csr_matrix((np.ones(self.n),(np.arange(self.n),j)),shape=(self.n,self.last-self.first+1))
+        self.geometric_support=raw/ref
     def shared(self,ids,q):
         A=[]; b=[]
         for i in ids:
@@ -87,27 +105,29 @@ class Resolved(Screen):
             A.append(self.design(i,q[i])[g].multiply(w[:,None]))
             b.append(self.y[i,:n][g]*w)
         A=sparse.vstack(A,format="csr"); b=np.concatenate(b)
-        # No curvature penalty or deconvolution. Tiny reference ridge only
-        # for completely unsupported coefficients; reported explicitly.
+        # Solve the reduced bounded quadratic in column-scaled coordinates.
+        # Exact constant extension avoids artificial unsupported edge spikes.
+        A=(A@self.extension).tocsr()
         support=np.asarray(A.power(2).sum(axis=0)).ravel()
         ridge=1e-6
-        AA=sparse.vstack((A,sparse.eye(self.n)*ridge),format="csr")
-        bb=np.r_[b,np.full(self.n,ridge)]
-        fit=lsq_linear(AA,bb,bounds=(1e-4,20.),tol=1e-10,lsmr_tol=1e-12,max_iter=200)
-        if not fit.success: raise RuntimeError("Shared bounded linear fit failed")
-        c=fit.x; rr=AA@c-bb; grad=AA.T@rr
-        grad[((c<=1e-4+1e-7)&(grad>0))|((c>=20-1e-7)&(grad<0))]=0
-        err=float(np.max(abs(grad)/np.maximum(np.sqrt(support+ridge**2),1e-12)))
-        if not np.isfinite(err) or err>=.05: raise RuntimeError(f"Shared diagnostic KKT failed: {err:g}")
-        return c,support,err
+        H=(A.T@A).toarray(); H.flat[::len(H)+1]+=ridge**2
+        scale=np.sqrt(np.diag(H)); H/=scale[:,None]; H/=scale[None,:]
+        ref=np.ones(len(scale)); g=(A.T@(A@ref-b))/scale
+        step,_,_=dense_box(H,g,(1e-4-ref)*scale,(20.-ref)*scale)
+        c=ref+step/scale
+        grad=(A.T@(A@c-b)+ridge**2*(c-1))/scale
+        err=kkt(c,grad,np.full(len(c),1e-4),np.full(len(c),20.))
+        if not np.isfinite(err) or err>=1e-4: raise RuntimeError(f"Shared bounded KKT failed: {err:g}")
+        return self.extension@c,self.geometric_support,err
 
 def plots(M,c,rows,out):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     x=np.linspace(M.k[3],M.k[-4],8*M.n); S=BSpline(M.k,c,3)(x)
+    support=BSpline(M.k,M.geometric_support,3)(x)
     fig,ax=plt.subplots(figsize=(13,4),layout="constrained")
-    ax.plot(np.exp(x),S,lw=.8); ax.set(xlabel="Stellar rest vacuum nm",ylabel="Effective stellar flux",title="Instrumental-resolution representation (no deconvolution)")
+    ax.plot(np.exp(x),S,lw=.8,color=".65",label="Including boundary extension"); ax.plot(np.exp(x),np.where(support>=.01,S,np.nan),lw=.8,label="Geometric support >= 1% reference"); ax.legend(); ax.set(xlabel="Stellar rest vacuum nm",ylabel="Effective stellar flux",title="Instrumental-resolution representation (no deconvolution)")
     fig.savefig(out/"effective_star.png",dpi=150); plt.close(fig)
     nights=np.unique(M.d["seed"])
     for label,lo,hi in [("full",0,np.inf),("2261.5",2261.15,2261.85),("2268.3",2267.8,2268.8),("2274.5",2274.15,2274.85)]:
@@ -148,8 +168,8 @@ def main():
     edges,d,cfg,master,norm,spec,_,train,val,test,score,prov=inputs(source)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    meta=dict(version=1,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
-        limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Independent pixel weights. Eight-point pixel quadrature.")
+    meta=dict(version=2,**prov,spacings=a.spacings,iterations=a.iterations,train=train.tolist(),validation=val.tolist(),
+        limitations="TSD-inspired approximate resolved product; physical Gaussian-broadened transmission, independently interpolated dry/wet optical depth. Flat initialization, no intrinsic reconstruction. Fixed R, no planet. Reused validation partition. Alternating diagnostic convergence, not production certification. Fixed nominal geometric exterior extension; shared scaled KKT 1e-4. Independent pixel weights. Eight-point pixel quadrature.")
     sf=out/"settings.json"
     if sf.exists():
         if json.loads(sf.read_text())!=meta: raise ValueError("Resume settings changed")
@@ -164,6 +184,7 @@ def main():
             records.append(rec); continue
         try:
             M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
+            M.configure_support(train)
             c=np.ones(M.n); q=np.zeros((len(d["seed"]),M.nq+2)); history=[]; start=0
             for i in train: q[i,2]=np.log(max(np.median(M.y[i,d["valid"][i]]),1e-4))
             if cp.exists():
@@ -204,7 +225,7 @@ def main():
             plots(M,c,rows,folder); atomic_json(folder/"validation_exposures.json",rows)
             rec=dict(spacing=spacing,status=status,coefficients=M.n,balanced=float(np.mean([r["chi2_per_pixel"] for r in by])),
                 by_night=by,coefficient_bounds=int(np.sum((c<=1e-4+1e-7)|(c>=20-1e-7))),
-                training_nuisance_bounds=int(np.sum((q[train]<=M.lo+1e-7)|(q[train]>=M.hi-1e-7))),checkpoint_sha256=sha(cp))
+                training_nuisance_bounds=int(np.sum((q[train]<=M.lo+1e-7)|(q[train]>=M.hi-1e-7))),geometric_support_first=M.first,geometric_support_last=M.last,independent_stellar_coefficients=M.last-M.first+1,checkpoint_sha256=sha(cp))
             atomic_json(rp,rec)
         except (ValueError,RuntimeError,np.linalg.LinAlgError) as exc:
             rec=dict(spacing=spacing,status="failed",error=str(exc)); atomic_json(folder/"failure.json",rec)
