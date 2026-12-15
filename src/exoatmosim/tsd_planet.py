@@ -97,7 +97,7 @@ def attach_baseline(M,root,spacing,prov,correction):
     M.baseline_alpha=alpha
     return dict(baseline_source=str(correction.resolve()),baseline_summary_sha256=sha(correction/"summary.json"),baseline_alpha=alpha)
 
-def row(M,i,c,theta,v,w,k,inject=None):
+def row(M,i,c,theta,v,w,k,inject=None,return_operator=False):
     n=len(M.geometry[i])-1; g=M.d["valid"][i,:n]; ww=M.w[i,:n][g]
     alpha=getattr(M,"baseline_alpha",0.)
     if alpha:
@@ -143,8 +143,10 @@ def row(M,i,c,theta,v,w,k,inject=None):
     H=(A.T@A).toarray()-X@X.T
     score=-A.T@(r-Q@(Q.T@r))
     wave=np.exp((z[1:]+z[:-1])/2+M.mid)
-    return H,np.asarray(score).ravel(),q,dict(wave=wave,y=y,pred=pred,g=g,residual=(y-pred)*M.w[i,:n],
+    details=dict(wave=wave,y=y,pred=pred,g=g,residual=(y-pred)*M.w[i,:n],
         night=int(M.d["seed"][i]),v=float(v),chi2=float(r@r/len(r)),active=int(active.sum()))
+    if return_operator: details.update(A=A,Q=Q)
+    return H,np.asarray(score).ravel(),q,details
 
 def run(M,c,theta,ids,v,w,k,out,inject=None):
     out.mkdir(exist_ok=True); n=len(k)-4; H=np.zeros((n,n)); s=np.zeros(n); nights={}; rows=[]
