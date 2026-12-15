@@ -17,8 +17,13 @@ def main():
     p.add_argument("--planet-spacing",type=float,default=3.)
     p.add_argument("--iterations",type=int,default=30)
     p.add_argument("--oot-only",action="store_true")
+    p.add_argument("--wave-degree",type=int,choices=(1,2,3),default=1)
+    p.add_argument("--wave-bound",type=float,default=.5)
+    p.add_argument("--night-share",type=int,choices=(0,2,3),default=0)
     p.add_argument("--resume",action="store_true")
     a=p.parse_args()
+    if a.wave_degree>1 and not a.oot_only: p.error("Nonlinear wavelength campaign currently OOT only")
+    if a.night_share and a.wave_degree!=3: p.error("Night sharing requires cubic calibration")
     manifest=a.manifest.resolve(); out=a.output.resolve()
     plan=json.loads(manifest.read_text())
     available=plan.get("segments",list(range(21)))
@@ -34,6 +39,7 @@ def main():
     if sha(Path(plan["master"]))!=plan["master_sha256"]: raise ValueError("Master changed")
     settings=dict(manifest=str(manifest),manifest_sha256=sha(manifest),segments=segments,stellar_spacing=a.stellar_spacing,
         planet_spacing=a.planet_spacing,iterations=a.iterations,oot_only=a.oot_only,version=1)
+    if a.wave_degree>1: settings.update(wave_degree=a.wave_degree,wave_bound=a.wave_bound,night_share=a.night_share)
     out.mkdir(parents=True,exist_ok=a.resume)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     sf=out/"settings.json"
@@ -53,7 +59,8 @@ def main():
             for path,digest in rec["hashes"].items():
                 if sha(folder/path)!=digest: raise ValueError("Completed artifact changed")
             return rec
-        launch("exoatmosim.observational_tsd",["--manifest",manifest,"--segment",k,"--output",oot,"--spacings",a.stellar_spacing,"--iterations",a.iterations,"--fast","--resume"],folder/"oot.log")
+        extra=["--wave-degree",a.wave_degree,"--wave-bound",a.wave_bound,"--night-share",a.night_share] if a.wave_degree>1 else []
+        launch("exoatmosim.observational_tsd",["--manifest",manifest,"--segment",k,"--output",oot,"--spacings",a.stellar_spacing,"--iterations",a.iterations,"--fast","--resume",*extra],folder/"oot.log")
         fit=oot/f"spacing_{a.stellar_spacing:g}"
         result=json.loads((fit/"result.json").read_text())
         if result["status"]!="alternating_stable" or sha(fit/"accepted.npz")!=result["checkpoint_sha256"]: raise RuntimeError("OOT not stable")
