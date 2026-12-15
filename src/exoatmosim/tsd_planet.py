@@ -45,6 +45,7 @@ def load_model(root,spacing):
     np.testing.assert_array_equal(val,meta["validation"])
     spec=dict(R=cfg["resolution"],degree=2,shifts=[0.]*len(plan["observations"]),tell_shift=0.)
     M=Resolved(edges,d,norm,spec,master,cfg["oversampling"],spacing)
+    if meta.get("vertical_water",False): M.configure_vertical(master)
     with np.load(cp,allow_pickle=False) as f:
         # Keep the OOT-trained stellar spline exactly, even if the full
         # campaign grid has a slightly different wavelength extent.
@@ -67,7 +68,7 @@ def load_model(root,spacing):
     # Constant extension is for computation only, never scored there.
     M.clamp_star=True
     M.fast=True
-    theta=np.zeros((len(d["seed"]),M.nq+2))
+    theta=np.zeros((len(d["seed"]),len(M.lo)))
     for night in np.unique(d["seed"]):
         ii=train[d["seed"][oot[train]]==night]
         theta[d["seed"]==night]=np.median(q[ii],axis=0)
