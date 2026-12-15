@@ -69,6 +69,45 @@ from exoatmosim.observing.geometry import occulted_fraction
 from exoatmosim.config import Config
 from exoatmosim.observing.obs_times import read_obs_times_mjd
 
+def orbital_trace(times, *, period_days, epoch_jd, eccentricity, omega_deg,
+                  stellar_k_kms, mass_ratio, inclination_deg, a_over_stellar_radius,
+                  radius_ratio):
+    """Shared legacy simulation convention, using the original RV backends.
+
+    Times and epoch must already be on the same explicitly selected scale.
+    Returns orbital (not observer-frame) km/s and fractional planet overlap.
+    No I/O, BERV calculation, scheduling, or simulation truth.
+    """
+    t=np.asarray(times,float)
+    if t.ndim!=1 or not np.isfinite(t).all():
+        raise ValueError("Invalid orbital times")
+    e=float(eccentricity); omega=float(omega_deg)
+    if e==0 and not np.isfinite(omega): omega=90.
+    if not np.isfinite([period_days,epoch_jd,e,omega,stellar_k_kms,mass_ratio,inclination_deg,a_over_stellar_radius,radius_ratio]).all():
+        raise ValueError("Invalid orbital parameters")
+    if not (period_days>0 and 0<=e<1 and stellar_k_kms>=0 and mass_ratio>0 and 0<inclination_deg<=180 and a_over_stellar_radius>0 and 0<radius_ratio<1):
+        raise ValueError("Nonphysical orbital parameters")
+    tau=radvel.orbit.timetrans_to_timeperi(epoch_jd,period_days,e,np.radians(omega))
+    ke=pyasl.KeplerEllipse(a=a_over_stellar_radius,per=period_days,e=e,i=inclination_deg,Omega=0.,w=omega,tau=tau)
+    E=np.asarray(ke.eccentricAnomaly(t),float)
+    angle=np.radians(omega)-np.pi/2
+    X=a_over_stellar_radius*(np.cos(E)-e)
+    Y=a_over_stellar_radius*np.sqrt(1-e*e)*np.sin(E)
+    X1=np.cos(angle)*X-np.sin(angle)*Y
+    Y1=np.sin(angle)*X+np.cos(angle)*Y
+    inc=np.radians(inclination_deg)
+    rho=np.hypot(Y1,-np.cos(inc)*X1)
+    zp=np.sin(inc)*X1
+    # Match the original simulation light-curve arithmetic, including
+    # subtraction from unity before conversion to fractional planet overlap.
+    light=1.-np.array([occulted_fraction(r,radius_ratio,z) for r,z in zip(rho,zp)])
+    weight=np.clip((1.-light)/radius_ratio**2,0.,1.)
+    rv=ms.KeplerRVModel()
+    rv.assignValue({"per1":period_days,"K1":stellar_k_kms,"e1":e,"tau1":tau,"w1":omega,"c0":0.})
+    star=np.asarray(rv.evaluate(t),float)
+    return star,-star*mass_ratio,weight
+
+
 class RVTraceEstimator:
     
     
