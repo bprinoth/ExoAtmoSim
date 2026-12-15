@@ -77,6 +77,7 @@ class Resolved(Screen):
         pol=self.polynomial(xx)
         a=np.exp(q[2]+q[3:self.nq]@pol)
         spl=BSpline(self.k,c,3); xr=xx-np.log1p(self.d["rv"][i]/C)
+        if getattr(self,"clamp_star",False): xr=np.clip(xr,self.k[3],self.k[-4])
         S=spl(xr); t=np.interp(xx,self.x,T)
         p=S*t*a
         def avg(v): return np.sum(wt*v.reshape(x.shape),axis=1)
@@ -121,7 +122,9 @@ class Resolved(Screen):
         T=self.transmission(i,q)
         t=np.interp(xx,self.x,T)
         a=np.exp(q[2]+q[3:self.nq]@self.polynomial(xx))
-        B=sparse.csr_matrix(BSpline.design_matrix(xx-np.log1p(self.d["rv"][i]/C),self.k,3))
+        xr=xx-np.log1p(self.d["rv"][i]/C)
+        if getattr(self,"clamp_star",False): xr=np.clip(xr,self.k[3],self.k[-4])
+        B=sparse.csr_matrix(BSpline.design_matrix(xr,self.k,3))
         m=len(z)-1
         W=sparse.csr_matrix(((wt.ravel()*t*a),(np.repeat(np.arange(m),len(self.nodes)),np.arange(xx.size))),shape=(m,xx.size))
         D=(W@B).tocsr()
