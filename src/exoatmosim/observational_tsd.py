@@ -482,7 +482,7 @@ def main():
     p.add_argument("--fast",action="store_true",help="Verify then use FFT and analytical local derivatives")
     p.add_argument("--performance-only",action="store_true",help="Verify operator and report timings without fitting")
     p.add_argument("--resume",action="store_true"); a=p.parse_args()
-    if a.night_share and (a.wave_degree!=3 or not a.fast or a.joint or not a.warm): raise ValueError("Night sharing requires cubic physical fast warm-start fit")
+    if a.night_share and (a.wave_degree!=3 or not a.fast or a.joint): raise ValueError("Night sharing requires cubic physical fast fit")
     if a.wave_degree>1 and (a.vertical_water or a.hybrid_sigma>0): raise ValueError("WAVE02 isolates physical combined-column calibration")
     if a.joint and (not a.fast or a.hybrid_sigma<=0): raise ValueError("Joint requires fast hybrid")
     if not np.isfinite([a.hybrid_sigma,a.telluric_spacing]).all() or a.hybrid_sigma<0 or a.telluric_spacing<=0: raise ValueError("Invalid atmosphere settings")
@@ -616,7 +616,7 @@ def main():
                 rr=[r for r in rows if r["night"]==night]
                 by.append(dict(night=int(night),chi2_per_pixel=sum(r["chi2"] for r in rr)/sum(r["count"] for r in rr)))
             plots(M,c,rows,folder);
-            if a.vertical_water:
+            if a.vertical_water or a.wave_degree>1:
                 # Conditional diagonal information, not a marginalized
                 # uncertainty or a detector exclusion criterion.
                 info=np.zeros(M.n); per=[]
@@ -639,13 +639,14 @@ def main():
                 ax[1].plot(np.exp(x),rel); ax[1].axhline(.01,ls="--"); ax[1].set_yscale("log")
                 ax[1].set(xlabel="Stellar rest vacuum nm",ylabel="Relative conditional information")
                 fig.savefig(folder/"stellar_information.png",dpi=150); plt.close(fig)
-                fig,ax=plt.subplots(1,1,figsize=(12,5),layout="constrained")
-                for night in np.unique(d["seed"][train]):
-                    ii=train[d["seed"][train]==night]
-                    ax.plot(d["exposure"][ii],np.exp(q[ii,1]),".-",label=f"N{night} lower")
-                    ax.plot(d["exposure"][ii],np.exp(q[ii,-3]),".--",label=f"N{night} upper")
-                ax.set(xlabel="Exposure index",ylabel="Water group opacity multiplier"); ax.legend()
-                fig.savefig(folder/"vertical_water.png",dpi=150); plt.close(fig)
+                if a.vertical_water:
+                    fig,ax=plt.subplots(1,1,figsize=(12,5),layout="constrained")
+                    for night in np.unique(d["seed"][train]):
+                        ii=train[d["seed"][train]==night]
+                        ax.plot(d["exposure"][ii],np.exp(q[ii,1]),".-",label=f"N{night} lower")
+                        ax.plot(d["exposure"][ii],np.exp(q[ii,-3]),".--",label=f"N{night} upper")
+                    ax.set(xlabel="Exposure index",ylabel="Water group opacity multiplier"); ax.legend()
+                    fig.savefig(folder/"vertical_water.png",dpi=150); plt.close(fig)
             if hasattr(M,"h"):
                 import matplotlib.pyplot as plt
                 fig,ax=plt.subplots(2,1,figsize=(14,7),sharex=True,layout="constrained")
