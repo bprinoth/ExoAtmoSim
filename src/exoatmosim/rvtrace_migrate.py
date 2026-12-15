@@ -26,7 +26,7 @@ def main():
     keys=("period_days","eccentricity","inclination_deg","omega_deg","a_over_stellar_radius","radius_ratio","transit_epoch_jd","vsys_kms","transit_epoch_scale")
     for k in keys:
         if old[k]!=new[k]: raise ValueError(f"Physical config differs: {k}")
-    cfg=dict(old,**{k:new[k] for k in ("orbital_model","stellar_k_kms","mass_ratio_star_to_planet","kp_kms")})
+    cfg=dict(old,**{k:new[k] for k in ("orbital_model","stellar_k_kms","mass_ratio_star_to_planet","kp_kms","stellar_mass_solar","planet_mass_jupiter","semimajor_axis_au")})
     diagnostics=[]
     for path in plan["observations"]:
         r=Path(path); t,am,vs,vp,w=metadata(r,cfg); inside=w>0
