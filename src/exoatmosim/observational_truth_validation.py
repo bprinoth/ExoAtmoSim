@@ -187,12 +187,15 @@ def verify(extraction,campaign,seeds,segment,plan,record):
         for name in ("order","sigma","wave"):
             filename=f"{name}_{segment}.fits"
             obs=root/filename
-            original=src/"N5_noisy_planet"/filename
+            # Native simulations call the uncertainty array noise_N.fits;
+            # observational copies expose the identical array as sigma_N.fits.
+            native_name=f"noise_{segment}.fits" if name=="sigma" else filename
+            original=src/"N5_noisy_planet"/native_name
             digest=sha(obs)
             if plan["input_sha256"].get(str(obs))!=digest:
                 raise ValueError(f"Changed blind input: {obs}")
             np.testing.assert_array_equal(fits.getdata(obs),fits.getdata(original))
-            files[filename]=dict(observation_sha256=digest,generator_sha256=sha(original))
+            files[filename]=dict(observation_sha256=digest,generator_sha256=sha(original),generator_filename=native_name)
         obsmeta=root/("observing_conditions.ecsv" if (root/"observing_conditions.ecsv").is_file() else "obs_times")
         if plan["input_sha256"].get(str(obsmeta))!=sha(obsmeta):
             raise ValueError("Changed observing metadata")
