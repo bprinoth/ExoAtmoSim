@@ -12,7 +12,7 @@ from scipy.optimize import lsq_linear,least_squares
 from scipy.ndimage import gaussian_filter1d
 from .observational_overnight import guarded_loader,atomic,read
 from .observational_extract import sha
-from .observational_joint_calibration import Model,regularization,optimize,validation,atlas
+from .observational_joint_calibration import Model,regularization,optimize,validation,atlas,detector_response,dense_box,kkt,pixel_average,edge_derivative
 from .observational_resolution import smooth_basis
 from .observational_calibration_screen import SQ
 from .observing.native_predictive import partitions
@@ -34,6 +34,115 @@ class Real03(Model):
         x=self.centered_edges(i,cal)
         if np.any(np.diff(x)<=0): raise ValueError("Nonmonotonic wavelength solution")
         return np.exp(x+self.mid)
+
+    def row(self,i,z,q,variable=True,mask=None,design=True):
+        n=int(np.isfinite(self.edges[i]).sum()-1)
+        good=self.g[i,:n].copy()
+        if mask is not None: good &= mask[:n]
+        if good.sum()<10: raise ValueError("Insufficient calibration pixels")
+        w=self.w[i,:n][good]; y=self.y[i,:n][good]
+        S=self.B[i]@np.exp(z[:self.ns])
+        mults=None
+        if self.mode=="hybrid": mults=(np.exp(self.T@z[self.ns:self.ns+self.nt0]),np.exp(self.T@z[self.ns+self.nt0:]))
+        free=np.arange(len(q)) if self.mode!="empirical" else np.delete(np.arange(len(q)),1)
+        if getattr(self,"fixed_resolution",False): free=free[free!=len(q)-1]
+        lo=self.ql[free]; hi=self.qh[free]
+        fixed=q.copy()
+        if getattr(self,"fixed_resolution",False): fixed[-1]=0.
+        if self.mode=="empirical": fixed[1]=0.
+        def unpack(v):
+            a=fixed.copy(); a[free]=v; return a
+        def residual(v):
+            a=unpack(v); r=(self.prediction(i,z,a,S,mults)[good]-y)*w
+            if self.mode=="empirical": r=np.r_[r,a[0]] # proper unit-sigma log-column prior
+            return r
+        def jac(v):
+            a=unpack(v)
+            _,dr,we,_,f=self.terms(i,z,a,S,mults); p=S*f
+            le=self.centered_edges(i,a[self.nq:]); R=self.R0*np.exp(a[-1])
+            cols=[]
+            # Exact linear response to throughput and empirical column.
+            # Physical PCHIP column derivatives use a fourth-order stencil
+            # in intrinsic flux, before integration (no pixel subtraction).
+            for j in free:
+                if j<2:
+                    if self.mode=="empirical": dp=-p*dr
+                    elif getattr(self,"separable_opacity",False): dp=-p*(dr if j==0 else we)
+                    else:
+                        h=1e-3
+                        def flux(offset):
+                            b=a.copy(); b[j]+=offset
+                            return S*self.terms(i,z,b,S,mults)[-1]
+                        dp=(flux(-2*h)-8*flux(-h)+8*flux(h)-flux(2*h))/(12*h)
+                    col=self.stable_integrate(dp,le,R)
+                elif j<self.nq:
+                    col=self.stable_integrate(p*self.poly[j-2],le,R)
+                elif j<self.nq+2:
+                    spl=self.flux_spline(p,R)
+                    pred=pixel_average(spl,le)
+                    nominal=np.log(self.edges[i][np.isfinite(self.edges[i])])-self.mid
+                    velocity=np.ones_like(le) if j==self.nq else nominal/self.half
+                    col=edge_derivative(spl,le,velocity/C,pred)
+                else:
+                    col=pixel_average(self.flux_spline(p,R,derivative=True),le)
+                col=col[good]*w
+                if self.mode=="empirical": col=np.r_[col,float(j==0)]
+                cols.append(col)
+            return np.column_stack(cols)
+        ans=least_squares(residual,np.clip(fixed[free],lo,hi),jac=jac,bounds=(lo,hi),x_scale="jac",
+            ftol=1e-12,xtol=1e-12,gtol=1e-9,max_nfev=150)
+        v=ans.x.copy()
+        # Polish the small bounded nuisance problem in scaled coordinates.
+        # Acceptance uses the actual nonlinear objective, not the quadratic.
+        for polish in range(25):
+            r=residual(v); V=jac(v)
+            scale=np.maximum(np.linalg.norm(V,axis=0),1e-12)
+            W=V/scale; grad=W.T@r
+            lower=(lo-v)*scale; upper=(hi-v)*scale
+            err=kkt(v,grad,lo,hi)
+            if err<=1e-4: break
+            step,_,_=dense_box(W.T@W,grad,lower,upper)
+            accepted=False
+            for alpha in 2.**-np.arange(20):
+                trial=np.clip(v+alpha*step/scale,lo,hi)
+                rt=residual(trial)
+                # Difference of squares avoids loss of tiny objective decreases.
+                if (rt-r)@(rt+r)<0:
+                    v=trial; accepted=True; break
+            if not accepted: break
+        q=unpack(v); r=residual(v); V=jac(v)
+        scale=np.maximum(np.linalg.norm(V,axis=0),1e-12)
+        err=kkt(v,(V.T@r)/scale,lo,hi)
+        if not np.isfinite(err) or err>1e-4:
+            raise RuntimeError(f"Exposure {i} nuisance fit uncertified after polish: {err:g}; {ans.message}; gradient={(V.T@r/scale).tolist()}; parameters={q.tolist()}")
+        if not design: return q,r,None,None
+        S,dr,we,a,f=self.terms(i,z,q,S,mults); p=S*f
+        e=self.native(i,q[self.nq:]); R=self.R0*np.exp(q[-1])
+        K=detector_response(e,R,self.os,model_grid=self.x)[1][good]
+        # Verify actual current prediction and a joint directional derivative.
+        delta=K@p-self.stable_integrate(p,self.centered_edges(i,q[self.nq:]),R)[good]
+        if not np.isfinite(delta).all() or np.max(abs(delta))>5e-6 or np.sqrt(np.mean(delta**2))>1e-6: raise RuntimeError(f"Exposure {i} sparse/fast prediction mismatch")
+        As=(K@self.B[i].multiply(f[:,None]).tocsr()).multiply(np.exp(z[:self.ns])[None,:])
+        blocks=[As]
+        if self.mode=="hybrid":
+            blocks.extend([K@self.T.multiply((-p*t)[:,None]).tocsr() for t in (dr,we)])
+        elif self.mode=="empirical":
+            blocks.append(K@self.T.multiply((-p*self.am[i]*np.exp(q[0]))[:,None]).tocsr())
+        A=sparse.hstack(blocks,format="csr").multiply(w[:,None]).tocsr()
+        if self.mode=="empirical": A=sparse.vstack((A,sparse.csr_matrix((1,A.shape[1]))),format="csr")
+        if i==self.check_id:
+            probe=np.random.default_rng(42).normal(size=len(z)); probe/=max(np.max(abs(probe)),1.)
+            h=1e-5
+            fd=(self.prediction(i,z+h*probe,q)[good]-self.prediction(i,z-h*probe,q)[good])*w/(2*h)
+            if self.mode=="empirical": fd=np.r_[fd,0.]
+            exact=A@probe
+            mismatch=np.linalg.norm(fd-exact)/max(np.linalg.norm(fd),1e-30)
+            if not np.isfinite(mismatch) or mismatch>1e-5: raise RuntimeError(f"Shared derivative mismatch {mismatch:g}")
+        V=V[:,(v>lo+1e-7)&(v<hi-1e-7)]
+        if V.shape[1]:
+            U,s,_=np.linalg.svd(V,full_matrices=False); Q=U[:,s>max(1e-12,s[0]*1e-10)]
+        else: Q=np.empty((len(r),0))
+        return q,r,A,Q
 
 def high_update(M,z,q,train,degree):
     """Fit shared coefficients on training pixels only, holding local state fixed."""
@@ -161,9 +270,9 @@ def main():
         worker(source,overnight,out,mode,float(width),float(sigma),int(degree),a.iterations,a.cycles); return
     out.mkdir(parents=True,exist_ok=True)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    grid=[("physical_nominal","physical",0,1,0),
-          ("hybrid_centered","hybrid",0,1,0),
+    grid=[("hybrid_centered","hybrid",0,1,0),
           ("hybrid_cubic","hybrid",0,1,2),
+          ("physical_nominal","physical",0,1,0),
           ("physical_cubic","physical",0,1,2),
           ("hybrid_width1","hybrid",1,1,2),
           ("hybrid_width2","hybrid",2,1,2),
