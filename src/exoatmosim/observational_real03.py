@@ -199,7 +199,13 @@ def worker(source,overnight,out,mode,width,sigma,degree,iterations,cycles):
     B=BSpline.design_matrix(x,M.sk,3)@M.mix
     y=BSpline(knots,c,3)(np.clip(x,knots[3],knots[-4]))
     ans=lsq_linear(B,y,bounds=(1e-4,20.),tol=1e-11,lsmr_tol=1e-11,max_iter=200)
-    if not ans.success: raise RuntimeError("Stellar initialization failed")
+    if not ans.success:
+        if width!=3: raise RuntimeError("Stellar initialization failed")
+        # Do not invert the smoothing operator to reproduce unsupported wiggles.
+        # A bounded projection into the unmixed basis gives a smooth initial model.
+        ans=lsq_linear(BSpline.design_matrix(x,M.sk,3),y,bounds=(1e-4,20.),tol=1e-10,lsmr_tol=1e-10,max_iter=400)
+        if not ans.success: raise RuntimeError("Fallback stellar initialization failed")
+        print("Using bounded unmixed initialization for width 3",flush=True)
     z=np.r_[np.log(ans.x),np.zeros(M.nt)]
     q=np.zeros((len(d["seed"]),M.nq+3)); q[train,:M.nq]=q0[train]
     if degree:
@@ -242,7 +248,7 @@ def worker(source,overnight,out,mode,width,sigma,degree,iterations,cycles):
     np.savez_compressed(out/"fit.npz",z=z,q=q,high=M.high,stellar_knots=M.sk,telluric_knots=M.tk,
                         physical_coefficients=physical,relative_support=relative)
     bounds=int(np.sum((z<=M.zlo+1e-8)|(z>=M.zhi-1e-8)))
-    result=dict(**meta,validation=v,status=history[-1]["status"],history=history,
+    result=dict(**{k:v for k,v in meta.items() if k!="validation"},validation_ids=meta["validation"],validation=v,status=history[-1]["status"],history=history,
                 fine_rms=float(np.sqrt(np.mean((s[inner]-broad[inner])**2))),
                 high=M.high.tolist(),shared_bound_count=bounds,
                 training_local_bound_counts=np.sum((q[train]<=M.ql+1e-7)|(q[train]>=M.qh-1e-7),axis=0).tolist(),
@@ -281,7 +287,13 @@ def main():
           ("hybrid_intermediate","hybrid",0,.6,2)]
     meta=dict(source=str(source),overnight=str(overnight),iterations=a.iterations,cycles=a.cycles,
               grid=[list(v) for v in grid],driver_sha256=sha(Path(__file__)))
-    if (out/"settings.json").exists() and read(out/"settings.json")!=meta: raise ValueError("Changed campaign settings")
+    if (out/"settings.json").exists() and read(out/"settings.json")!=meta:
+        previous=read(out/"settings.json")
+        # Explicit migration for the original REAL03 driver: summary-only fix
+        # for completed candidates; initialization fallback for failed width 3.
+        expected=dict(meta,driver_sha256="a40776f84f954996e7161b41eaf48c6b9bc6b5ea4a62943807dc195b9e92b0bf")
+        if previous!=expected: raise ValueError("Changed campaign settings")
+        atomic(out/"settings_before_summary_fix.json",previous)
     atomic(out/"settings.json",meta)
     path=out/"campaign_status.json"; records=read(path) if path.exists() else {}
     deadline=time.monotonic()+3600*a.hours
