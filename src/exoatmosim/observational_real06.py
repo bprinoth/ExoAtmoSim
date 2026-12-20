@@ -22,7 +22,42 @@ from .observing.native_predictive import partitions
 from .observational_calibration_screen import SQ
 from .observational_empirical_tellurics import profile
 
-class PlanetModel(BlazeModel):
+class LazyStellar:
+    # Construct only the current exposure's sparse basis. Hundreds of
+    # oversampled matrices would otherwise exhaust laptop memory.
+    def __init__(self,M):
+        self.M=M; self.i=None; self.value=None
+    def __getitem__(self,i):
+        if i!=self.i:
+            M=self.M
+            self.value=(BSpline.design_matrix(M.x-np.log1p(M.d["rv"][i]/C),M.sk,3)@M.mix).tocsr()
+            self.i=i
+        return self.value
+
+class CompactBlaze(BlazeModel):
+    def __init__(self,edges,d,knots,c,norm,spec,master,os,mode,spacing,ts,*,width,blaze):
+        from .observational_calibration_screen import Screen,CAL_LO,CAL_HI
+        from scipy.interpolate import PchipInterpolator
+        if mode!="hybrid": raise ValueError("Hybrid only")
+        Screen.__init__(self,edges,d,knots,c,norm,spec,master,os)
+        self.mode=mode; self.g=d["valid"].copy(); self.am=d["am"]
+        self.sk=stellar_knots(self.x,d["rv"],spacing); self.ns=len(self.sk)-4
+        self.tk=stellar_knots(self.x,np.zeros(1),ts); self.nt0=len(self.tk)-4; self.nt=2*self.nt0
+        self.T=sparse.csr_matrix(BSpline.design_matrix(self.x,self.tk,3))
+        self.mix=smooth_basis(type("Basis",(),{"n":self.ns,"knots":self.sk})(),width)
+        self.B=LazyStellar(self)
+        self.poly=np.vstack((np.ones(len(self.x)),self.poly))
+        self.base_d=PchipInterpolator(self.lw,self.dry,extrapolate=False)(self.x)
+        self.base_w=PchipInterpolator(self.lw,self.wet,extrapolate=False)(self.x)
+        self.ql=np.r_[self.loq,CAL_LO]; self.qh=np.r_[self.hiq,CAL_HI]
+        self.zlo=np.r_[np.full(self.ns,np.log(1e-4)),np.full(self.nt,-3.)]
+        self.zhi=np.r_[np.full(self.ns,np.log(20.)),np.full(self.nt,3.)]
+        self.separable_opacity=True
+        self.high=np.zeros((len(np.unique(d["seed"])),2))
+        self.blaze=np.asarray(blaze)
+        if self.blaze.shape!=self.y.shape or np.any(self.blaze<=0) or not np.isfinite(self.blaze).all(): raise ValueError("Invalid blaze")
+
+class PlanetModel(CompactBlaze):
     def __init__(self,*args,planet_spacing,planet_width,**kwargs):
         super().__init__(*args,**kwargs)
         inside=self.d["weight"]>0
@@ -205,7 +240,7 @@ def fit_segment(plan,k,out):
     if not np.isfinite(norm) or norm<=0: raise ValueError("Invalid normalization")
     args,spec=base_model(edges,d,b,cfg,master,norm,plan["stellar_spacing"],plan["stellar_width"])
     out.mkdir(parents=True,exist_ok=True)
-    M=BlazeModel(*args,width=plan["stellar_width"],blaze=b)
+    M=CompactBlaze(*args,width=plan["stellar_width"],blaze=b)
     z=np.zeros(M.ns+M.nt); q=np.zeros((len(d["seed"]),M.nq+3))
     for i in range(len(q)):
         g=M.g[i]; q[i,2]=np.log(max(float(np.median(M.y[i,g]/b[i,g])),1e-4))
@@ -227,6 +262,8 @@ def fit_segment(plan,k,out):
     P.high=M.high.copy()
     # Existing optimizer expects ns+nt; use the same algorithm with generalized
     # state-length validation in a local wrapper defined below.
+    oot_z=z.copy()
+    del M
     z=np.r_[z,np.zeros(P.np)]
     D=sparse.diags([np.ones(P.np-2),-2*np.ones(P.np-2),np.ones(P.np-2)],[0,1,2],shape=(P.np-2,P.np))
     # Strong but explicit grey convention: mean depth is not measured with
@@ -237,7 +274,7 @@ def fit_segment(plan,k,out):
     ids=np.sort(np.r_[train,inside])
     j=out/"joint"; j.mkdir(exist_ok=True)
     z,q,h,status=joint_optimize(P,ids,z,q,Lp,j,plan["joint_iterations"],True)
-    P.check_id=int(ids[0])
+    P.check_id=int(inside[0])
     cost,q,A,Q,r=profile(P,ids,z,q,True,Lp)
     H=(A.T@A).toarray(); V=A.T@Q
     for start in range(0,V.shape[1],32):
@@ -247,7 +284,9 @@ def fit_segment(plan,k,out):
     # Noise floor is checked; if active, nominal covariance is not actual noise.
     floor_active=int(np.sum(P.g[ids]&(d["sigma"][ids]/norm<1e-6)))
     # Full dense Schur, detector-noise approximation equals curvature if floor inactive.
+    if floor_active: print("WARNING: active sigma floor; covariance uses effective weights",flush=True)
     info=information(H,R,H,P.ns+P.nt)
+    del A,Q,V,H
     depth=z[P.ns+P.nt:]
     x=np.arange(P.pk[3],P.pk[-4],.5/C)
     # Report only common in-transit detector coverage with 20 km/s guard.
@@ -260,6 +299,9 @@ def fit_segment(plan,k,out):
     # Reporting transform from latent coefficients, not claimed effective LSF.
     sx=np.linspace(P.sk[3],P.sk[-4],8*P.ns)
     star=BSpline(P.sk,P.mix@np.exp(z[:P.ns]),3)(sx)
+    oot_star=BSpline(P.sk,P.mix@np.exp(oot_z[:P.ns]),3)(sx)
+    star_interior=(sx>sx[0]+20/C)&(sx<sx[-1]-20/C)
+    oot_broad=gaussian_filter1d(oot_star,1/(P.R0*SQ)/(sx[1]-sx[0]))
     sb=gaussian_filter1d(star,1/(P.R0*SQ)/(sx[1]-sx[0]))
     pred=np.full_like(P.y,np.nan)
     for i in ids: pred[i]=P.prediction(i,z,q[i])
@@ -267,13 +309,14 @@ def fit_segment(plan,k,out):
     save_npz(out/"measurement.npz",planet_knots=P.pk,planet_mixing=P.pm.toarray(),
              planet_coefficients_ppm=depth*1000,planet_precision=R[P.ns+P.nt:,P.ns+P.nt:],
              stellar_knots=P.sk,stellar_coefficients=P.mix@np.exp(z[:P.ns]),telluric_knots=P.tk,
+             stellar_wavelength_nm=np.exp(sx),stellar_flux=star,oot_stellar_flux=oot_star,
              shared=z,local=q,high=P.high,seed=d["seed"],exposure=d["exposure"],transit_weight=d["weight"],fit_ids=ids,
              residual_sigma=resid,valid=P.g,**info)
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(3,1,figsize=(14,9),layout="constrained")
-    ax[0].plot(np.exp(sx),star,label="Intrinsic"); ax[0].plot(np.exp(sx),sb,label="Gaussian broadened"); ax[0].legend()
+    ax[0].plot(np.exp(sx),oot_star,label="OOT intrinsic",alpha=.7); ax[0].plot(np.exp(sx),star,label="Joint intrinsic"); ax[0].plot(np.exp(sx),sb,label="Gaussian broadened"); ax[0].legend()
     ax[1].plot(np.exp(sx),1e3*(star-sb)); ax[1].set_ylabel("Difference [ppt]")
     for Rtarget in (100000,50000):
         # Additional Gaussian display convolution; not an exact target response.
@@ -296,6 +339,9 @@ def fit_segment(plan,k,out):
     ax[-1,0].set_xlabel("Native detector pixel")
     fig.savefig(out/"transit_residuals.png",dpi=150); plt.close(fig)
     summary=dict(segment=k,status=status,oot=osummary,history=h,chi2_per_pixel=float(np.mean(resid[ids][P.g[ids]]**2)),
+                 oot_fine_rms=float(np.sqrt(np.mean(((oot_star-oot_broad)[star_interior]/np.maximum(oot_broad[star_interior],1e-8))**2))),
+                 joint_fine_rms=float(np.sqrt(np.mean(((star-sb)[star_interior]/np.maximum(sb[star_interior],1e-8))**2))),
+                 shared_bounds=int(np.sum((z<=P.zlo+1e-8)|(z>=P.zhi-1e-8))),
                  response_trace=float(np.trace(info["response"])),planet_coefficients=P.np,noise_floor_active=floor_active,
                  transit_exposures=int(len(inside)),training_oot=int(len(train)),fit_sha256=sha(out/"measurement.npz"),
                  limitations="Exploratory. Fixed reference RV, Gaussian LSF, fixed high-order calibration (zero), fixed orbit and blaze. Local Gauss-Newton response conditional on priors and active nuisance treatment; floor-active covariance approximate; no null/truth certification. Grey transit depth not identified. Nominal reporting labels not measured resolution.")
@@ -318,7 +364,7 @@ def joint_optimize(M,ids,z,q,L,out,iterations,resume):
     if np.any(z<M.zlo-1e-12) or np.any(z>M.zhi+1e-12): raise ValueError("Checkpoint outside shared coefficient bounds")
     z=np.clip(z,M.zlo,M.zhi)
     if not cp.exists(): save(0)
-    M.check_id=int(ids[0]); status="iteration_limit"
+    M.check_id=int(next((i for i in ids if M.d["weight"][i]>0),ids[0])); status="iteration_limit"
     for j in range(j0,iterations+1):
         tic=time.perf_counter(); print(json.dumps(dict(stage="profile",iteration=j)),flush=True)
         cost,q,A,Q,r=profile(M,ids,z,q,True,L)
@@ -381,12 +427,13 @@ def main():
     p.add_argument("--oot-iterations",type=int,default=30)
     p.add_argument("--joint-iterations",type=int,default=30)
     p.add_argument("--hours",type=float,default=12)
+    p.add_argument("--segment-hours",type=float,default=None,help="Optional per-segment timeout; continue with next segment")
     p.add_argument("--worker",type=int)
     a=p.parse_args()
     out=a.output.resolve()
     roots=[r.resolve() for r in a.observations]
     if any(out==r or out in r.parents or r in out.parents for r in roots): p.error("Separate outputs")
-    if min(a.stellar_spacing,a.planet_spacing,a.hours,a.oot_iterations,a.joint_iterations)<=0 or min(a.stellar_width,a.planet_width)<0: p.error("Invalid settings")
+    if (a.segment_hours is not None and a.segment_hours<=0) or min(a.stellar_spacing,a.planet_spacing,a.hours,a.oot_iterations,a.joint_iterations)<=0 or min(a.stellar_width,a.planet_width)<0: p.error("Invalid settings")
     if any(k not in range(21) for k in a.segments): p.error("Invalid segments")
     if a.worker is not None:
         plan=read(out/"settings.json")
@@ -396,6 +443,8 @@ def main():
         fit_segment(plan,a.worker,out/f"segment_{a.worker:02d}")
         return
     cfg=read(a.config)
+    if len(set(roots))!=len(roots): p.error("Repeated observation roots")
+    if cfg.get("time_convention")!="midpoint_jd_utc" or cfg.get("berv_convention")!="add_to_observed": p.error("Invalid time convention")
     if cfg.get("orbital_model")!="rvtrace_v1": p.error("Require explicit rvtrace_v1 geometry")
     hashes={}
     for r in roots:
@@ -425,10 +474,10 @@ def main():
         print("Starting segment",k,flush=True)
         with (out/f"segment_{k:02d}.log").open("a") as log:
             try:
-                r=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,timeout=remaining)
+                r=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,timeout=min(remaining,3600*a.segment_hours) if a.segment_hours is not None else remaining)
                 status[key]=dict(status="completed" if r.returncode==0 and (dest/"summary.json").exists() else "failed",returncode=r.returncode)
                 if status[key]["status"]=="completed": status[key]["hash"]=sha(dest/"measurement.npz")
-            except subprocess.TimeoutExpired: status[key]=dict(status="budget_exhausted")
+            except subprocess.TimeoutExpired: status[key]=dict(status="budget_exhausted" if time.monotonic()>=deadline else "segment_timeout")
         atomic(statuspath,status)
         if status[key]["status"]=="budget_exhausted": break
     print(json.dumps(status,indent=2),flush=True)
