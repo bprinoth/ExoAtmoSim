@@ -36,7 +36,14 @@ def prepare_order(o):
         valid_flux_sigma=int(np.sum(np.isfinite(y)&np.isfinite(s)&(s>0))))
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description=__doc__)
+    import sys
+    dispatch=argparse.ArgumentParser(add_help=False)
+    dispatch.add_argument('--format',choices=['viper','excalibuhr'],default='viper')
+    fmt,argv=dispatch.parse_known_args(sys.argv[1:] if argv is None else argv)
+    if fmt.format=='excalibuhr':
+        from .observational_ingest_excalibuhr import main as exc_main
+        return exc_main(argv)
+    p=argparse.ArgumentParser(description=__doc__,epilog='Use --format excalibuhr --help for Excalibuhr input.')
     p.add_argument("--planet",required=True); p.add_argument("--date",required=True)
     p.add_argument("--input",type=Path,required=True); p.add_argument("--data-dir",type=Path,default=Path(os.environ.get("EXOATMOSIM_DATA_ROOT","data")))
     p.add_argument("--pattern",default="VIPER_Extr1D_PRIMARY__STARE_*.fits")
