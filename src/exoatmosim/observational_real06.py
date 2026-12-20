@@ -9,6 +9,7 @@ import numpy as np
 from scipy import sparse
 from scipy.interpolate import BSpline
 from scipy.linalg import cho_factor,cho_solve
+from scipy.optimize import least_squares
 from scipy.ndimage import gaussian_filter1d
 from astropy.io import fits
 from .observational_real04 import BlazeModel,high_update
@@ -428,6 +429,7 @@ def main():
     p.add_argument("--joint-iterations",type=int,default=30)
     p.add_argument("--hours",type=float,default=12)
     p.add_argument("--segment-hours",type=float,default=None,help="Optional per-segment timeout; continue with next segment")
+    p.add_argument("--resume-import-fix",action="store_true",help="Explicitly permit driver-only checkpoint migration after missing import fix")
     p.add_argument("--worker",type=int)
     a=p.parse_args()
     out=a.output.resolve()
@@ -458,7 +460,16 @@ def main():
     out.mkdir(parents=True,exist_ok=True)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     path=out/"settings.json"
-    if path.exists() and read(path)!=plan: raise ValueError("Changed settings")
+    if path.exists() and read(path)!=plan:
+        previous=read(path)
+        comparable=dict(previous); comparable["driver_sha256"]=plan["driver_sha256"]
+        if comparable==plan and a.resume_import_fix:
+            backup=out/"settings.before_import_fix.json"
+            if backup.exists(): raise ValueError("Migration backup already exists")
+            atomic(backup,previous)
+            print("Explicit driver-only migration; preserving checkpoints",flush=True)
+        else:
+            raise ValueError("Changed settings")
     atomic(path,plan)
     statuspath=out/"campaign_status.json"; status=read(statuspath) if statuspath.exists() else {}
     deadline=time.monotonic()+3600*a.hours
