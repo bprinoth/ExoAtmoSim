@@ -6,7 +6,7 @@ from scipy import sparse
 from scipy.interpolate import BSpline
 from scipy.optimize import lsq_linear
 from scipy.ndimage import gaussian_filter1d
-from .observational_sim07 import GRID, precision, plot_checkpoint, kkt
+from .observational_sim07 import Model as ReferenceModel, GRID, precision, plot_checkpoint, kkt
 from .observational_fast09 import FastModel as Model, assemble, objective, fast_box as dense_box, check_kernels
 from .observational_real06 import get_inputs, base_model, save_npz
 from .observational_extract import sha
@@ -176,6 +176,8 @@ def fit(plan,k,out):
         with np.load(cp,allow_pickle=False) as f: z,q=f["z"],f["q"]
     checks=[check_kernels(M,z,q,int(i)) for i in (oot[0],inside[0],inside[-1])]
     atomic(out/"kernel_checks.json",checks)
+    if plan["benchmark_rows"] and not (out/"benchmark.json").exists():
+        benchmark(M,args,b,flags,sw,ps,pw,z,q,ids,out,plan["benchmark_rows"])
     if plan["checkpoint_only"]:
         if not cp.exists(): raise ValueError("Checkpoint-only requires an accepted joint state")
         h=[]; status="provisional_checkpoint"
@@ -241,6 +243,33 @@ def fit(plan,k,out):
         limitations="Exploratory local response; shared active bounds not projected. Fixed orbital geometry and stellar RV; Gaussian LSF; no independent holdout, null test or empirical response certification. Reporting resolutions nominal.")
     atomic(out/"summary.json",summary)
 
+def benchmark(M,args,b,flags,sw,ps,pw,z,q,ids,out,count):
+    # Compare the original serial exposure profiler against the parallel
+    # implementation on identical initial states and evenly spaced rows.
+    sample=np.unique(ids[np.linspace(0,len(ids)-1,min(count,len(ids)),dtype=int)])
+    ref=ReferenceModel(*args,width=sw,blaze=b,planet_spacing=ps,planet_width=pw,flags=flags)
+    ref.check_id=int(sample[0]); M.check_id=int(sample[0])
+    probe=np.random.default_rng(91).normal(size=len(z))
+    def reduced(result):
+        qi,r,A,Q=result; v=A@probe
+        return qi,r,v-Q@(Q.T@v)
+    tic=time.monotonic()
+    old=[reduced(ref.row(int(i),z,q[i],True,design=True)) for i in sample]
+    slow=time.monotonic()-tic
+    tic=time.monotonic()
+    new=[reduced(result) for i,result in M.rows(sample,z,q,True)]
+    fast=time.monotonic()-tic
+    comparisons=[]
+    for i,(qo,ro,vo),(qn,rn,vn) in zip(sample,old,new):
+        comparisons.append(dict(exposure=int(i),nuisance_max_abs=float(np.max(abs(qo-qn))),
+            residual_relative=float(np.linalg.norm(ro-rn)/max(np.linalg.norm(ro),1e-30)),
+            objective_relative=float(abs(ro@ro-rn@rn)/max(ro@ro,1.)),
+            projected_derivative_relative=float(np.linalg.norm(vo-vn)/max(np.linalg.norm(vo),1e-30))))
+    result=dict(rows=len(sample),threads=M.workers,reference_seconds=slow,fast_seconds=fast,speedup=slow/max(fast,1e-30),comparisons=comparisons)
+    atomic(out/"benchmark.json",result); print(json.dumps(result),flush=True)
+    if any(r["objective_relative"]>1e-5 or r["residual_relative"]>1e-3 or r["projected_derivative_relative"]>1e-3 for r in comparisons):
+        raise RuntimeError("Fast/reference exposure benchmark mismatch; inspect benchmark.json")
+
 def import_checkpoints(plan,k,out):
     source=plan.get("resume_from")
     if not source: return
@@ -272,6 +301,7 @@ def main():
     p.add_argument("--oot-iterations",type=int,default=20)
     p.add_argument("--hours",type=float,default=12.)
     p.add_argument("--segment-hours",type=float,default=3.)
+    p.add_argument("--benchmark-rows",type=int,default=0,help="Optional original-versus-fast exposure profiler comparison per segment")
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--cache-mb",type=int,default=512)
     p.add_argument("--resume-from",type=Path)
@@ -279,7 +309,7 @@ def main():
     p.add_argument("--worker",type=int)
     a=p.parse_args(); out=a.output.resolve(); ref=a.reference.resolve()
     if len(set(a.segments))!=len(a.segments) or any(k not in range(21) for k in a.segments): p.error("Invalid segments")
-    if min(a.hours,a.segment_hours,a.iterations,a.oot_iterations,a.threads)<=0 or a.cache_mb<0: p.error("Invalid budget")
+    if min(a.hours,a.segment_hours,a.iterations,a.oot_iterations,a.threads)<=0 or min(a.cache_mb,a.benchmark_rows)<0: p.error("Invalid budget")
     m=read(ref/"extraction_manifest.json")
     prior=read(ref/"segment_16"/"fit_settings.json")
     if read(ref/"segment_16"/"summary.json")["status"]!="stationarity_verified": raise ValueError("Uncertified reference")
@@ -307,7 +337,7 @@ def main():
                 warm[str(k)]=sha(f)
     from . import observational_sim07, observational_real06, observational_fast09
     plan=dict(kind=a.kind,config=cfg,observations=list(map(str,roots)),master=str(master),master_sha256=masterhash,
-        threads=a.threads,cache_mb=a.cache_mb,checkpoint_only=a.checkpoint_only,resume_from=str(a.resume_from.resolve()) if a.resume_from else None,
+        threads=a.threads,cache_mb=a.cache_mb,benchmark_rows=a.benchmark_rows,checkpoint_only=a.checkpoint_only,resume_from=str(a.resume_from.resolve()) if a.resume_from else None,
         reference=str(ref),reference_manifest_sha256=sha(ref/"extraction_manifest.json"),stellar_penalty=prior["stellar_penalty"],
         case=a.case,segments=a.segments,iterations=a.iterations,oot_iterations=a.oot_iterations,warm_segments=warm,
         input_sha256=hashes,code_sha256={str(Path(f).name):sha(Path(f)) for f in (__file__,observational_sim07.__file__,observational_real06.__file__,observational_fast09.__file__)})
