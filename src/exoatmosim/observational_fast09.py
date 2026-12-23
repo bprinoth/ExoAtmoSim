@@ -118,6 +118,9 @@ class FastModel(Model):
             a=unpack(v)
             _,dr,we,_,f=self.terms(i,z,a,S,mults); p=S*f
             le=self.centered_edges(i,a[self.nq:]); R=self.R0*np.exp(a[-1])
+            sig=1/(R*SQ)
+            if le[0]-9*sig<self.x[0]-self.mid or le[-1]+9*sig>self.x[-1]-self.mid:
+                raise ValueError("Insufficient convolution padding")
             spl=self.flux_spline(p,R)
             pred=pixel_average(spl,le)
             r=(pred[good]*self.blaze[i,:n][good]-y)*w
@@ -225,14 +228,15 @@ class FastModel(Model):
     def close(self): self._pool.shutdown(wait=True)
 
 def assemble(M,ids,z,q,L,noise=False):
-    n=len(z); H=np.zeros((n,n)); G=np.zeros_like(H) if noise else None
+    need_noise=bool(noise and np.any(M.g[ids]&(M.d["sigma"][ids]/M.norm<1e-6)))
+    n=len(z); H=np.zeros((n,n)); G=np.zeros_like(H) if need_noise else None
     grad=np.zeros(n); cost=float(np.sum((L@z)**2)); q=q.copy()
     Vlist=[]; Wlist=[]; Jlist=[]; tic=time.monotonic()
     def flush():
         if not Vlist: return
         V=np.concatenate(Vlist,axis=1)
         H[:]-=V@V.T
-        if noise:
+        if need_noise:
             W=np.concatenate(Wlist,axis=1); J=np.concatenate(Jlist,axis=1)
             cross=W@V.T; G[:]+=-cross-cross.T+J@V.T
         Vlist.clear(); Wlist.clear(); Jlist.clear()
@@ -241,7 +245,7 @@ def assemble(M,ids,z,q,L,noise=False):
         S=(A.T@A).tocoo(); np.add.at(H,(S.row,S.col),S.data)
         grad+=np.asarray(A.T@r).ravel()-V@(Q.T@r)
         cost+=float(r@r); Vlist.append(V)
-        if noise:
+        if need_noise:
             ratio=(M.d["sigma"][i,M.g[i]]/M.norm*M.w[i,M.g[i]])**2
             S=(A.T@A.multiply(ratio[:,None])).tocoo(); np.add.at(G,(S.row,S.col),S.data)
             Wlist.append(np.asarray(A.T@(ratio[:,None]*Q)))
@@ -250,7 +254,11 @@ def assemble(M,ids,z,q,L,noise=False):
     flush()
     M.timings.append(dict(stage="assemble",noise=noise,exposures=len(ids),seconds=time.monotonic()-tic))
     print(json.dumps(M.timings[-1]),flush=True)
-    return cost,q,(H+H.T)/2,grad,None if G is None else (G+G.T)/2
+    H=(H+H.T)/2
+    # If the numerical sigma floor is inactive, true whitened noise is
+    # identity, so the projected detector-noise normal matrix equals H.
+    if noise: G=(G+G.T)/2 if need_noise else H.copy()
+    return cost,q,H,grad,G
 
 def objective(M,ids,z,q,L):
     q=q.copy(); cost=float(np.sum((L@z)**2)); tic=time.monotonic()
