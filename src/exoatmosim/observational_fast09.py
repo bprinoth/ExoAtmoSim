@@ -8,6 +8,7 @@ from scipy.interpolate import BSpline,CubicSpline
 from scipy.signal import fftconvolve
 from scipy.special import ndtr
 from scipy.optimize import least_squares
+from scipy.linalg import cho_factor,cho_solve
 from .observational_sim07 import Model,dense_box,kkt,pixel_average,edge_derivative
 from .observing.native_pixel_forward import C
 from .observing.native_linear import detector_response
@@ -77,7 +78,6 @@ class FastModel(Model):
         kernels=np.stack((kernel,kernel,deriv))
         sm=fftconvolve(f,kernels,mode="same",axes=-1)
         x=self.x-self.mid
-        spl=CubicSpline(x,sm*np.exp(x)[None,:],axis=-1)
         # Use the exact existing stable pixel averaging implementation.
         # CubicSpline vector output is handled one column at a time below.
         return np.stack([pixel_average(CubicSpline(x,sm[j]*np.exp(x)),le) for j in range(3)])
@@ -125,17 +125,38 @@ class FastModel(Model):
             return cache
         def residual(v):
             return evaluate(v)[0]
+        jac_v=None; jac_value=None
         def jac(v):
+            nonlocal jac_v,jac_value
+            if jac_v is not None and np.array_equal(v,jac_v): return jac_value
             _,dr,we,p,le,R,spl,pred=evaluate(v)
             batch=self.batch_columns(p,dr,we,le,R)
             nominal=np.log(self.edges[i][np.isfinite(self.edges[i])])-self.mid
             cols=[batch[0],batch[1],pred,
                   edge_derivative(spl,le,np.ones_like(le)/C,pred),
                   edge_derivative(spl,le,nominal/self.half/C,pred),batch[2]]
-            return np.column_stack([cols[j][good] for j in free])*self.blaze[i,:n][good,None]*w[:,None]
-        ans=least_squares(residual,np.clip(fixed[free],lo,hi),jac=jac,bounds=(lo,hi),x_scale="jac",
-            ftol=1e-12,xtol=1e-12,gtol=1e-9,max_nfev=150)
-        v=ans.x.copy()
+            jac_v=v.copy(); jac_value=np.column_stack([cols[j][good] for j in free])*self.blaze[i,:n][good,None]*w[:,None]
+            return jac_value
+        v=np.clip(fixed[free],lo,hi)
+        # A small warm-start GN solve usually suffices after the first outer
+        # step. Retain the original least-squares fallback and certificate.
+        for _ in range(4):
+            r=residual(v); V=jac(v)
+            scale=np.maximum(np.linalg.norm(V,axis=0),1e-12)
+            W=V/scale; grad=W.T@r
+            if kkt(v,grad,lo,hi)<=1e-4: break
+            step,_,_=fast_box(W.T@W,grad,(lo-v)*scale,(hi-v)*scale)
+            for alpha in (1.,.5,.25,.125):
+                trial=np.clip(v+alpha*step/scale,lo,hi); rt=residual(trial)
+                if (rt-r)@(rt+r)<0:
+                    v=trial; break
+            else: break
+        r=residual(v); V=jac(v)
+        ans_message="warm GN"
+        if kkt(v,(V.T@r)/np.maximum(np.linalg.norm(V,axis=0),1e-12),lo,hi)>1e-4:
+            ans=least_squares(residual,v,jac=jac,bounds=(lo,hi),x_scale="jac",
+                ftol=1e-12,xtol=1e-12,gtol=1e-9,max_nfev=150)
+            v=ans.x.copy(); ans_message=str(ans.message)
         # Polish the small bounded nuisance problem in scaled coordinates.
         # Acceptance uses the actual nonlinear objective, not the quadratic.
         for polish in range(25):
@@ -145,7 +166,7 @@ class FastModel(Model):
             lower=(lo-v)*scale; upper=(hi-v)*scale
             err=kkt(v,grad,lo,hi)
             if err<=1e-4: break
-            step,_,_=dense_box(W.T@W,grad,lower,upper)
+            step,_,_=fast_box(W.T@W,grad,lower,upper)
             accepted=False
             for alpha in 2.**-np.arange(20):
                 trial=np.clip(v+alpha*step/scale,lo,hi)
@@ -159,7 +180,7 @@ class FastModel(Model):
         err=kkt(v,(V.T@r)/scale,lo,hi)
         if np.isfinite(err) and 1e-4<err<=1e-3:
             W=V/scale; grad=W.T@r
-            step,_,_=dense_box(W.T@W,grad,(lo-v)*scale,(hi-v)*scale)
+            step,_,_=fast_box(W.T@W,grad,(lo-v)*scale,(hi-v)*scale)
             decrease=float(-2*grad@step-np.sum((W@step)**2))
             certificate=kkt(step,W.T@(r+W@step),(lo-v)*scale,(hi-v)*scale)
             if certificate<=1e-4 and -1e-10<=decrease<=1e-7:
@@ -168,7 +189,7 @@ class FastModel(Model):
                     self.marginal_max=max(self.marginal_max,decrease)
                 err=0.
         if not np.isfinite(err) or err>1e-4:
-            raise RuntimeError(f"Exposure {i} nuisance fit uncertified after polish: {err:g}; {ans.message}; gradient={(V.T@r/scale).tolist()}; parameters={q.tolist()}")
+            raise RuntimeError(f"Exposure {i} nuisance fit uncertified after polish: {err:g}; {ans_message}; gradient={(V.T@r/scale).tolist()}; parameters={q.tolist()}")
         if not design: return q,r,None,None
         S,dr,we,a,f=self.terms(i,z,q,S,mults); p=S*f
         e=self.native(i,q[self.nq:]); R=self.R0*np.exp(q[-1])
@@ -251,3 +272,37 @@ def check_kernels(M,z,q,i):
     ferr=float(np.max(abs(fast-slow)))
     if kerr>1e-12 or ferr>1e-8: raise RuntimeError(f"Fast kernel mismatch {kerr:g}, {ferr:g}")
     return dict(detector_kernel_max_abs=kerr,batched_derivative_max_abs=ferr)
+
+def fast_box(H,g,lo,hi):
+    """Exact free-block solution when feasible; original solver fallback.
+    The caller still verifies the same undamped quadratic KKT certificate.
+    """
+    fixed=lo==hi; free=np.flatnonzero(~fixed)
+    x=np.clip(np.zeros(len(g)),lo,hi); x[fixed]=lo[fixed]
+    try:
+        if len(free):
+            rhs=-(g+H@x)[free]
+            x[free]+=cho_solve(cho_factor(H[np.ix_(free,free)]),rhs)
+        if np.all(x>=lo-1e-10) and np.all(x<=hi+1e-10):
+            x=np.clip(x,lo,hi); err=kkt(x,H@x+g,lo,hi)
+            if err<=1e-6: return x,[err],"direct free-block Cholesky"
+    except np.linalg.LinAlgError:
+        pass
+    # For a bounded optimum, initialize at the clipped unconstrained
+    # solution and polish on the active set before falling back.
+    x=np.clip(x,lo,hi)
+    for j in range(12):
+        v=H@x+g; err=kkt(x,v,lo,hi)
+        if err<=1e-6: return x,[err],"active-set Cholesky"
+        active=fixed|((x<=lo+1e-8)&(v>=0))|((x>=hi-1e-8)&(v<=0))
+        free=np.flatnonzero(~active)
+        if not len(free): break
+        try:
+            step=np.zeros(len(g)); step[free]=cho_solve(cho_factor(H[np.ix_(free,free)]),-v[free])
+        except np.linalg.LinAlgError: break
+        for alpha in 2.**-np.arange(20):
+            trial=np.clip(x+alpha*step,lo,hi); d=trial-x
+            if v@d+.5*d@H@d<0:
+                x=trial; break
+        else: break
+    return dense_box(H,g,lo,hi)
