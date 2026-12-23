@@ -279,11 +279,15 @@ def import_checkpoints(plan,k,out):
     for name in ("oot/fit.npz","oot/summary.json","oot/accepted.npz","joint/accepted.npz"):
         old=src/name; new=out/name
         if not old.is_file(): continue
-        if new.exists(): raise ValueError("Refuse to overwrite destination checkpoint")
-        new.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copy2(old,new)
         digest=sha(old)
-        if sha(new)!=digest: raise ValueError("Checkpoint copy mismatch")
+        if new.exists():
+            if sha(new)!=digest: raise ValueError("Refuse to overwrite destination checkpoint")
+        else:
+            new.parent.mkdir(parents=True,exist_ok=True)
+            tmp=new.with_name(new.name+".transfer.tmp")
+            shutil.copy2(old,tmp)
+            if sha(tmp)!=digest: raise ValueError("Checkpoint copy mismatch")
+            tmp.replace(new)
         copied[name]=digest
     atomic(out/"checkpoint_transfer.json",copied)
 
@@ -310,6 +314,30 @@ def main():
     a=p.parse_args(); out=a.output.resolve(); ref=a.reference.resolve()
     if len(set(a.segments))!=len(a.segments) or any(k not in range(21) for k in a.segments): p.error("Invalid segments")
     if min(a.hours,a.segment_hours,a.iterations,a.oot_iterations,a.threads)<=0 or min(a.cache_mb,a.benchmark_rows)<0: p.error("Invalid budget")
+    if a.worker is not None:
+        # The parent already validated the frozen full campaign plan. Check
+        # only this worker's data and shared inputs, not all 21 segments.
+        plan=read(out/"settings.json")
+        if a.worker not in plan["segments"]: raise ValueError("Unplanned worker")
+        from . import observational_sim07, observational_real06, observational_fast09
+        code={str(Path(f).name):sha(Path(f)) for f in (__file__,observational_sim07.__file__,observational_real06.__file__,observational_fast09.__file__)}
+        if code!=plan["code_sha256"]: raise ValueError("Worker code changed")
+        if sha(Path(plan["master"]))!=plan["master_sha256"]: raise ValueError("Changed master")
+        if sha(Path(plan["reference"])/"extraction_manifest.json")!=plan["reference_manifest_sha256"]: raise ValueError("Changed reference")
+        for root in map(Path,plan["observations"]):
+            names=["observing_conditions.ecsv"]+[f"{key}_{a.worker}.fits" for key in ("order","sigma","wave")+(("blaze",) if plan["kind"]=="real" else ())]
+            if plan["kind"]=="real": names.append("manifest.json")
+            for name in names:
+                path=root/name
+                if sha(path)!=plan["input_sha256"][str(path)]: raise ValueError("Changed observation "+str(path))
+        source_lock=None
+        if plan.get("resume_from"):
+            source_lock=(Path(plan["resume_from"])/".lock").open("a")
+            fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        try: fit(plan,a.worker,out/f"segment_{a.worker:02d}")
+        finally:
+            if source_lock is not None: source_lock.close()
+        return
     m=read(ref/"extraction_manifest.json")
     prior=read(ref/"segment_16"/"fit_settings.json")
     if read(ref/"segment_16"/"summary.json")["status"]!="stationarity_verified": raise ValueError("Uncertified reference")
@@ -350,15 +378,13 @@ def main():
             if old[key]!=plan[key]: raise ValueError("Resume source mismatch: "+key)
         for name,digest in hashes.items():
             if old["input_sha256"].get(name)!=digest: raise ValueError("Resume source input mismatch: "+name)
+        for name in ("observational_sim07.py","observational_real06.py"):
+            if old["code_sha256"].get(name)!=plan["code_sha256"][name]: raise ValueError("Resume source physics code mismatch: "+name)
         # Parent holds source lock across all workers. Shared lock prevents a
         # still-running old campaign from changing the copied checkpoints.
-        if a.worker is None:
-            source_lock=(src/".lock").open("a")
-            fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        source_lock=(src/".lock").open("a")
+        fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
     path=out/"settings.json"
-    if a.worker is not None:
-        if read(path)!=plan: raise ValueError("Changed settings")
-        fit(plan,a.worker,out/f"segment_{a.worker:02d}"); return
     out.mkdir(parents=True,exist_ok=True)
     lock=(out/".lock").open("a"); fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if path.exists() and read(path)!=plan: raise ValueError("Changed settings; use new output")
