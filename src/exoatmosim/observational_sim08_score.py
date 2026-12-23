@@ -58,31 +58,37 @@ def score(folder,out,truth):
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(2,1,figsize=(13,7),layout="constrained")
     result=dict(segment=meta["segment"],optimizer=meta["status"],shared_bounds=meta["shared_bounds"],
-        truth_coverage=float(g.mean()),fit_sha256=meta["fit_sha256"],truth_sha256=[v[2] for v in truth],reports={},
-        limitations="Conditional local response; minimum-norm continuation about truth mean where padded domain uncovered. One realization, no null or injection certification. Nominal reporting scales.")
+        scoring_version="fixed_injected_grey_v2",truth_coverage=float(g.mean()),fit_sha256=meta["fit_sha256"],truth_sha256=[v[2] for v in truth],reports={},
+        limitations="Conditional on known injected grey depth; no unbounded grey profiling. Local response; minimum-norm continuation about truth mean where padded domain uncovered. One realization, no null or injection certification. Nominal reporting scales.")
     for rr,a in zip((100000,50000),ax):
         with np.load(folder/f"report_R{rr}.npz",allow_pickle=False) as f:
             w=f["wavelength_nm"]; T=f["reporting_matrix"]; y=f["depth_ppm"]
         if not np.all((w>=max(t[0].min() for t in truth))&(w<=min(t[0].max() for t in truth))): raise ValueError("Report outside truth coverage")
         pred=T@R@coef
         Cn=T@cov@T.T; Cn=(Cn+Cn.T)/2
-        # Project the response to a constant intrinsic depth as nuisance,
-        # not merely the arithmetic mean of the final spectrum.
-        e,U=eigh(Cn); keep=e>e[-1]*1e-8
+        # The free-throughput estimator has a nearly unidentifiable grey
+        # direction. Unbounded GLS profiling of that direction can remove
+        # the actual differential signal (the local grey derivative at a
+        # nonzero fitted spectrum need not be exactly zero).
+        # In simulation validation the injected grey level is KNOWN, so
+        # condition on that level instead of fitting an arbitrary offset.
+        e,U=eigh(Cn)
+        if e[-1]<=0 or e[0]<-1e-8*e[-1]: raise ValueError("Invalid report covariance")
+        keep=e>e[-1]*1e-8
         W=U[:,keep].T/np.sqrt(e[keep])[:,None]
         grey=T@R@np.ones(len(coef)); shape=T@R@(coef-mu)
-        A=W@np.column_stack((grey,shape))
-        # Remove grey mode only if numerically supported.
-        v=A[:,0]; s=A[:,1]; obs=W@y
-        if np.linalg.norm(v)>1e-8:
-            s=s-v*(v@s)/(v@v); obs=obs-v*(v@obs)/(v@v)
-            err=W@(y-pred); err=err-v*(v@err)/(v@v); dof=int(keep.sum())-1
-        else: err=W@(y-pred); dof=int(keep.sum())
+        v=W@grey; s=W@shape; obs=W@(y-mu*grey)
+        err=W@(y-pred); dof=int(keep.sum())
+        if not np.isfinite(s).all() or s@s<=0: raise ValueError("No identifiable truth shape")
         amp=float(s@obs/(s@s)); ampse=float(1/np.linalg.norm(s))
+        # Report sensitivity to a 1000 ppm change in assumed grey depth,
+        # without projecting out the weak direction.
+        grey_sensitivity=float(1000*(s@v)/(s@s))
+        grey_norm=float(np.linalg.norm(v))
         rms=lambda x:float(np.sqrt(np.mean(x*x)))
         se=np.sqrt(np.maximum(np.diag(Cn),0))
         result["reports"][str(rr)]=dict(amplitude=amp,amplitude_sigma=ampse,whitened_chi2_per_mode=float(err@err/dof),
-            rank=dof,residual_rms_ppm=rms(y-pred),noise_rms_ppm=rms(se))
+            rank=dof,grey_reference_ppm=mu,grey_whitened_norm_per_ppm=grey_norm,amplitude_change_per_1000ppm_grey=grey_sensitivity,residual_rms_ppm=rms(y-pred),noise_rms_ppm=rms(se))
         a.plot(w,y,label="Recovered",lw=.8); a.fill_between(w,y-se,y+se,alpha=.15)
         a.plot(w,pred,label="Response-matched truth",lw=1); a.set(ylabel="Differential ppm",title=f"Nominal R{rr}"); a.legend()
     ax[-1].set_xlabel("Vacuum rest wavelength nm")
