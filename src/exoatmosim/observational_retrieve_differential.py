@@ -55,16 +55,23 @@ class DifferentialMeasurement:
         # projection and response. Never invert the response itself.
         u,s,v=svd(B,full_matrices=False,check_finite=False)
         good=s>s[0]*1e-10
-        self.projection=(v[good].T/s[good])@u[:,good].T
+        # Precompose the response with the pseudoinverse; avoid storing
+        # a second huge dense matrix per segment. Project the centered
+        # model through a sparse cubic interpolation of the physical grid.
+        self.projection_left=v[good].T/s[good]
+        self.projection_right=u[:,good].T.copy(order="C")
         self.projection_rank=int(good.sum())
+        del B,u,s,v
         self.segment=int(meta["segment"]); self.hash=digest
         self.report_hash=sha(rp)
     def project(self,flux):
         y=(1-interpolator(self.w,flux)(self.x))*1e6
         mu=float(y.mean())
-        return self.projection@(y-mu)+mu
+        return self.projection_left@(self.projection_right@(y-mu))+mu
     def evaluate(self,c):
         r=self.z-self.Aw@c
+        return self.evaluate_residual(r)
+    def evaluate_residual(self,r):
         # A finite physically motivated Gaussian grey uncertainty is safe;
         # do NOT freely profile a nearly null grey mode.
         b=float(self.grey@r/self.prec)
@@ -133,7 +140,7 @@ def main(argv=None):
     settings=dict(config=cfg,parameters=parameters,bounds=bounds.tolist(),extraction=str(extraction),extraction_settings_sha256=sha(extraction/"settings.json"),
         segments=[dict(segment=M.segment,measurement_sha256=M.hash,report_sha256=M.report_hash,rank=M.rank,projection_rank=M.projection_rank,grey_whitened_norm_per_ppm=float(np.linalg.norm(M.grey))) for M in Ms],
         report_resolution=a.report_resolution,covariance_cutoff=a.covariance_cutoff,grid_samples=len(w),live=a.live,
-        limitations="Exploratory local linear response; no empirical response/null certification. Independent segments, detector-noise covariance only; bounded Gaussian grey uncertainty, model supplies absolute depth. Fixed radius/pressure, isothermal constant VMR cloud-free model; no absolute depth constraint from high-resolution data. No truth inputs.")
+        limitations="Exploratory local linear response; no empirical response/null certification. Independent segments, detector-noise covariance only; finite Gaussian grey uncertainty, model supplies absolute depth. Fixed radius/pressure, isothermal constant VMR cloud-free model; no absolute depth constraint from high-resolution data. No truth inputs.")
     out.mkdir(parents=True,exist_ok=False)
     atomic(out/"sampling_settings.json",settings)
     if a.preflight_only: return
