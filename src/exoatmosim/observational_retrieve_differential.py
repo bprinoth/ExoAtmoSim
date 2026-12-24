@@ -49,25 +49,41 @@ class DifferentialMeasurement:
         self.x=np.linspace(self.k[3],self.k[-4],max(24000,40*len(d)))
         self.w=w
         if np.log(w[0])>self.x[0] or np.log(w[-1])<self.x[-1]: raise ValueError("Incomplete physical wavelength coverage")
+        # Exact cubic interpolation on the fixed physical grid is linear.
+        # Compress the dense-grid least-squares projection onto physical
+        # samples once, using batched cubic interpolation.
         B=np.asarray(BSpline.design_matrix(self.x,self.k,3)@mix)
-        # The mixed basis can be very ill-conditioned. Match the truth
-        # scorer's relative singular-value cutoff, then precompute the
-        # projection and response. Never invert the response itself.
         u,s,v=svd(B,full_matrices=False,check_finite=False)
         good=s>s[0]*1e-10
-        # Precompose the response with the pseudoinverse; avoid storing
-        # a second huge dense matrix per segment. Project the centered
-        # model through a sparse cubic interpolation of the physical grid.
-        self.projection_left=v[good].T/s[good]
-        self.projection_right=u[:,good].T.copy(order="C")
+        left=v[good].T/s[good]
+        P=u[:,good].T.copy(order="C")
+        # Center the dense-grid truth before applying the pseudoinverse.
+        P-=P.mean(axis=1,keepdims=True)
+        # Interpolation is evaluated in small batches of physical basis
+        # vectors, preserving SciPy's exact cubic boundary convention.
+        # This avoids retaining a ~rank x 24000 matrix per segment.
+        mean=np.empty(len(w)); compressed=np.empty((len(s[good]),len(w)))
+        for j in range(0,len(w),32):
+            end=min(j+32,len(w)); eye=np.zeros((len(w),end-j))
+            eye[np.arange(j,end),np.arange(end-j)]=1.
+            values=CubicSpline(np.log(w),eye,axis=0,extrapolate=False)(self.x)
+            compressed[:,j:end]=P@values
+            mean[j:end]=values.mean(axis=0)
+        self.projection=left@compressed+mean[None,:]
         self.projection_rank=int(good.sum())
-        del B,u,s,v
+        self.fast_response=self.Aw@self.projection
+        # Check the compressed projection against direct cubic evaluation
+        # on a deterministic, nonconstant test spectrum.
+        test=np.sin(np.arange(len(w))*.37)+.2*np.cos(np.arange(len(w))*.91)
+        direct=CubicSpline(np.log(w),test)(self.x)
+        expected=left@(P@direct)+direct.mean()
+        np.testing.assert_allclose(self.projection@test,expected,rtol=1e-6,atol=1e-6)
         self.segment=int(meta["segment"]); self.hash=digest
         self.report_hash=sha(rp)
     def project(self,flux):
-        y=(1-interpolator(self.w,flux)(self.x))*1e6
-        mu=float(y.mean())
-        return self.projection_left@(self.projection_right@(y-mu))+mu
+        return self.projection@((1-np.asarray(flux))*1e6)
+    def evaluate_flux(self,flux):
+        return self.evaluate_residual(self.z-self.fast_response@((1-np.asarray(flux))*1e6))
     def evaluate(self,c):
         r=self.z-self.Aw@c
         return self.evaluate_residual(r)
@@ -152,7 +168,9 @@ def main(argv=None):
         configure_backend_path(safe,key="poseidon_path",package="POSEIDON",config_dir=site.parent)
     F=AbsoluteForward(cfg,w,bounds)
     def project(y): return [M.project(y[ix]) for M,ix in zip(Ms,indices)]
-    def loglike(theta): return sum(M.evaluate(c)[0] for M,c in zip(Ms,project(F(theta))))
+    def loglike(theta):
+        flux=F(theta)
+        return sum(M.evaluate_flux(flux[ix])[0] for M,ix in zip(Ms,indices))
     # Midpoint and one-at-a-time endpoints, rather than exponential corners.
     center=bounds.mean(axis=1); tests=[center.copy(),bounds[:,0].copy(),bounds[:,1].copy()]
     for j in range(len(center)):
