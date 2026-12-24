@@ -57,7 +57,14 @@ class AbsoluteForward:
         return y
 
 def main(argv=None):
+    import sys
+    argv=list(sys.argv[1:] if argv is None else argv)
+    if "--differential" in argv:
+        from .observational_retrieve_differential import main as differential_main
+        argv.remove("--differential")
+        return differential_main(argv)
     p=argparse.ArgumentParser(prog="exoatmosim retrieve",description=__doc__)
+    p.add_argument("--differential",action="store_true",help="Use differential SIM08/09 or REAL08/09 response-aware products (see --differential --help)")
     p.add_argument("--planet",required=True)
     p.add_argument("--data-dir","--data-root",type=Path,default=Path("data"))
     p.add_argument("--extraction",type=Path)
