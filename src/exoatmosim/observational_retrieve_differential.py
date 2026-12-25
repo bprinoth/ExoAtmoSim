@@ -17,14 +17,25 @@ from .backend_paths import configure_backend_path,configure_poseidon_environment
 from .config import Config
 
 class DifferentialMeasurement:
-    def __init__(self,folder,record,w,resolution,offset_sigma_ppm,cutoff=1e-8):
+    def __init__(self,folder,record,w,resolution,offset_sigma_ppm,cutoff=1e-8,allow_conditional=False):
         meta=read(folder/"summary.json")
         path=folder/"measurement.npz"
         digest=sha(path)
         if digest!=record["sha256"] or digest!=meta["fit_sha256"]: raise ValueError("Measurement hash mismatch")
         if meta["status"]!="stationarity_verified" or record["optimizer"]!=meta["status"]:
             raise ValueError("Require stationarity-verified measurement")
-        if meta["shared_bounds"]: raise ValueError("Active shared bounds not handled by this likelihood")
+        conditional=meta.get("active_set")
+        if conditional is not None:
+            if not allow_conditional: raise ValueError("Conditional active-set products require --allow-conditional-active-set")
+            screen=folder/"active_set_screen.json"
+            if conditional.get("method")!="fixed_active_nuisance_v1" or conditional.get("planet_bounds")!=0:
+                raise ValueError("Unsupported active-set response")
+            if sha(screen)!=conditional.get("screen_sha256") or not read(screen).get("passed") or not conditional.get("screen_passed") or not record.get("active_set_screen_passed"):
+                raise ValueError("Active-set screen not passed or changed")
+            if sum(conditional[k] for k in ("stellar_bounds","dry_bounds","wet_bounds"))!=meta["shared_bounds"]:
+                raise ValueError("Active-set bounds count mismatch")
+        elif meta["shared_bounds"]: raise ValueError("Active shared bounds not handled by this likelihood")
+        self.conditional=conditional is not None
         with np.load(path,allow_pickle=False) as f:
             self.k=f["planet_knots"]; mix=f["planet_mixing"]; d=f["planet_coefficients_ppm"]
             R=f["response"]; cov=f["detector_noise_covariance"]*1e6
@@ -123,6 +134,7 @@ def main(argv=None):
     p.add_argument("--live",type=int,default=400)
     p.add_argument("--draws",type=int,default=32)
     p.add_argument("--validate-only",action="store_true")
+    p.add_argument("--allow-conditional-active-set",action="store_true",help="Explicitly accept exploratory fixed-active-nuisance response products that passed the local quadratic screen")
     p.add_argument("--preflight-only",action="store_true",help="Validate measurement products and likelihood matrices without loading POSEIDON")
     a=p.parse_args(argv)
     if len(set(a.segments))!=len(a.segments) or any(k not in range(21) for k in a.segments+a.exclude_segments): p.error("Invalid segments")
@@ -150,13 +162,14 @@ def main(argv=None):
     indices=[np.searchsorted(union,i) for i in ids]
     Ms=[]
     for k,ix in zip(chosen,indices):
-        M=DifferentialMeasurement(extraction/f"segment_{k:02d}",status[str(k)],w[ix],a.report_resolution,cfg["offset_sigma_ppm"],a.covariance_cutoff)
+        M=DifferentialMeasurement(extraction/f"segment_{k:02d}",status[str(k)],w[ix],a.report_resolution,cfg["offset_sigma_ppm"],a.covariance_cutoff,a.allow_conditional_active_set)
         Ms.append(M); print("Loaded segment",k,"rank",M.rank,"projection rank",M.projection_rank,flush=True)
     parameters=["temperature_K"]+["log10_VMR_"+k for k in cfg["species"]]
     settings=dict(config=cfg,parameters=parameters,bounds=bounds.tolist(),extraction=str(extraction),extraction_settings_sha256=sha(extraction/"settings.json"),
         segments=[dict(segment=M.segment,measurement_sha256=M.hash,report_sha256=M.report_hash,rank=M.rank,projection_rank=M.projection_rank,grey_whitened_norm_per_ppm=float(np.linalg.norm(M.grey))) for M in Ms],
         report_resolution=a.report_resolution,covariance_cutoff=a.covariance_cutoff,grid_samples=len(w),live=a.live,
-        limitations="Exploratory local linear response; no empirical response/null certification. Independent segments, detector-noise covariance only; finite Gaussian grey uncertainty, model supplies absolute depth. Fixed radius/pressure, isothermal constant VMR cloud-free model; no absolute depth constraint from high-resolution data. No truth inputs.")
+        conditional_active_set_segments=[M.segment for M in Ms if M.conditional],
+        limitations="Exploratory local linear response; conditional active-set products assume locally fixed nuisance constraints and have passed only a quadratic perturbation screen. No empirical response/null certification. Independent segments, detector-noise covariance only; finite Gaussian grey uncertainty, model supplies absolute depth. Fixed radius/pressure, isothermal constant VMR cloud-free model; no absolute depth constraint from high-resolution data. No truth inputs.")
     out.mkdir(parents=True,exist_ok=False)
     atomic(out/"sampling_settings.json",settings)
     if a.preflight_only: return
